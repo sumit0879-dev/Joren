@@ -1069,7 +1069,7 @@ pub fn get_recent_browser_history(
     let mut stmt = conn.prepare(
         "SELECT id, url, title, visited_at, tab_id, visit_count, last_visited_at 
          FROM browser_history 
-         ORDER BY last_visited_at DESC 
+         ORDER BY last_visited_at DESC, rowid DESC 
          LIMIT ?1",
     )?;
 
@@ -1103,7 +1103,7 @@ pub fn search_browser_history(
         "SELECT id, url, title, visited_at, tab_id, visit_count, last_visited_at 
          FROM browser_history 
          WHERE LOWER(url) LIKE ?1 OR LOWER(title) LIKE ?1 
-         ORDER BY last_visited_at DESC 
+         ORDER BY last_visited_at DESC, rowid DESC 
          LIMIT ?2",
     )?;
 
