@@ -167,8 +167,8 @@ impl WakeWordService {
     }
 }
 
-/// Spawns the background wake word monitor loop anchored to the Tauri runtime.
-pub fn start_wake_word_watcher(app: AppHandle) {
+/// Spawns the background wake word monitor loop anchored to the Tokio runtime.
+pub fn start_wake_word_watcher(app: AppHandle, rt_handle: tokio::runtime::Handle) {
     // Sync initial preference from DB settings if present
     if let Some(db_state) = app.try_state::<crate::db::DbState>() {
         if let Ok(conn) = db_state.conn.lock() {
@@ -182,7 +182,8 @@ pub fn start_wake_word_watcher(app: AppHandle) {
         }
     }
 
-    tauri::async_runtime::spawn(async move {
+    let rt_spawn = rt_handle.clone();
+    rt_handle.spawn(async move {
         loop {
             if !GLOBAL_WAKE_WORD_SVC.enabled.load(Ordering::SeqCst) {
                 GLOBAL_WAKE_WORD_SVC.listening.store(false, Ordering::SeqCst);
@@ -193,11 +194,11 @@ pub fn start_wake_word_watcher(app: AppHandle) {
             // Do not compete with active push-to-talk voice recording
             if let Some(vc) = app.try_state::<Arc<super::session::VoiceController>>() {
                 let st = vc.status_summary().await;
-                if matches!(
-                    st.state,
-                    super::session::VoiceSessionState::Listening
-                        | super::session::VoiceSessionState::CapturingAudio
-                ) {
+                let st_lower = st.state.to_lowercase();
+                if st_lower.contains("listen")
+                    || st_lower.contains("captur")
+                    || st_lower.contains("record")
+                {
                     GLOBAL_WAKE_WORD_SVC.listening.store(false, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(400)).await;
                     continue;
@@ -205,13 +206,14 @@ pub fn start_wake_word_watcher(app: AppHandle) {
             }
 
             let app_clone = app.clone();
-            let _ = tokio::task::spawn_blocking(move || run_cpal_burst_loop(&app_clone)).await;
+            let rt_inner = rt_spawn.clone();
+            let _ = tokio::task::spawn_blocking(move || run_cpal_burst_loop(&app_clone, &rt_inner)).await;
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     });
 }
 
-fn run_cpal_burst_loop(app: &AppHandle) {
+fn run_cpal_burst_loop(app: &AppHandle, rt_handle: &tokio::runtime::Handle) {
     let host = rodio::cpal::default_host();
     let device = match host.default_input_device() {
         Some(d) => d,
@@ -230,7 +232,7 @@ fn run_cpal_burst_loop(app: &AppHandle) {
         }
     };
 
-    let sr = config.sample_rate().0;
+    let sr = config.sample_rate();
     let channels = config.channels() as usize;
     let max_samples = (sr as usize) * 2; // 2-second rolling window
     let ring = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(max_samples + 1024)));
@@ -341,7 +343,7 @@ fn run_cpal_burst_loop(app: &AppHandle) {
                 };
                 let cancel = CancellationToken::new();
                 if let Ok(transcript) =
-                    tauri::async_runtime::block_on(adapter.transcribe(&canonical, &opts, &cancel))
+                    rt_handle.block_on(adapter.transcribe(&canonical, &opts, &cancel))
                 {
                     *GLOBAL_WAKE_WORD_SVC.last_transcript.lock().unwrap() =
                         Some(transcript.text.clone());

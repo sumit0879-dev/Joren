@@ -443,7 +443,7 @@ pub async fn policy_resolve_approval(
 ) -> Result<policy::ApprovalRequest, String> {
     let is_approved = matches!(decision, policy::OperatorDecision::Approve);
     let resolved = policy_engine.resolve_approval(&approval_id, decision).await?;
-    let core_clone = core.inner().clone();
+    let core_clone = (*core).clone();
     let aid = approval_id.clone();
     tokio::spawn(async move {
         let _ = core_clone.resume_after_approval(&aid, is_approved).await;
@@ -752,8 +752,8 @@ pub fn run() {
             crate::cef::scheme::set_command_dispatcher(std::sync::Arc::new(move |cmd, args| {
                 core_dispatch.dispatch(cmd, args)
             }));
-            crate::voice::wake_word::start_wake_word_watcher(app.handle().clone());
-            crate::awareness::start_proactive_watcher(app.handle().clone());
+            crate::voice::wake_word::start_wake_word_watcher(app.handle().clone(), core_arc.tokio_rt.handle().clone());
+            crate::awareness::start_proactive_watcher(app.handle().clone(), core_arc.tokio_rt.handle().clone());
             Ok(())
         })
         .on_window_event(|_window, event| match event {

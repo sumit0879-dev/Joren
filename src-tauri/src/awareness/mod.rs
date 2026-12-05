@@ -194,7 +194,7 @@ impl AwarenessService {
     }
 }
 
-pub fn start_proactive_watcher(app: AppHandle) {
+pub fn start_proactive_watcher(app: AppHandle, rt_handle: tokio::runtime::Handle) {
     if let Some(db_state) = app.try_state::<crate::db::DbState>() {
         if let Ok(conn) = db_state.conn.lock() {
             if let Ok(settings) = crate::db::get_all_settings(&conn) {
@@ -207,7 +207,7 @@ pub fn start_proactive_watcher(app: AppHandle) {
         }
     }
 
-    tauri::async_runtime::spawn(async move {
+    rt_handle.spawn(async move {
         let mut last_hint_at = Instant::now() - Duration::from_secs(600);
         let mut last_category_key = String::new();
         let mut max_idle_seen = 0u64;

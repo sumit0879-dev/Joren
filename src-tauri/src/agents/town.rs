@@ -473,7 +473,7 @@ pub async fn agent_town_start_mission(
     emit_town_update(&app);
 
     let app_bg = app.clone();
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         // Walk Lead Architect to Briefing Table center (380, 235)
         move_agent_to(
             &app_bg,
