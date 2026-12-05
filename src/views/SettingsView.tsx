@@ -1319,6 +1319,63 @@ export const SettingsView: React.FC = () => {
               </button>
             </div>
 
+            <div className="p-5 rounded-2xl glass-card border border-white/10 flex items-center justify-between">
+              <div>
+                <div className="text-sm font-bold text-white flex items-center gap-2">
+                  <span>Native Wake Word (&ldquo;Joren&rdquo;)</span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                    STRICT: &quot;Joren&quot;
+                  </span>
+                </div>
+                <div className="text-xs text-slate-400 mt-0.5">
+                  Low-overhead VAD listener that wakes strictly on saying &ldquo;Joren&rdquo; (requires Groq or OpenAI key for speech burst match)
+                </div>
+              </div>
+              <button
+                onClick={async () => {
+                  const next = settings.wakeWordEnabled !== 'true';
+                  await updateSetting('wakeWordEnabled', next ? 'true' : 'false');
+                  try {
+                    await tauriService.setWakeWordEnabled(next);
+                  } catch {}
+                }}
+                className={
+                  'px-4 py-2 rounded-xl text-xs font-bold tracking-wider transition ' +
+                  (settings.wakeWordEnabled === 'true'
+                    ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
+                    : 'bg-slate-800 text-slate-400')
+                }
+              >
+                {settings.wakeWordEnabled === 'true' ? 'LISTENING' : 'OFF'}
+              </button>
+            </div>
+
+            <div className="p-5 rounded-2xl glass-card border border-white/10 flex items-center justify-between">
+              <div>
+                <div className="text-sm font-bold text-white">Proactive Ambient Awareness</div>
+                <div className="text-xs text-slate-400 mt-0.5">
+                  Detects build errors, docs research, and idle transitions cleanly while staying silent during videos or calls
+                </div>
+              </div>
+              <button
+                onClick={async () => {
+                  const next = settings.proactiveAwarenessEnabled === 'false';
+                  await updateSetting('proactiveAwarenessEnabled', next ? 'true' : 'false');
+                  try {
+                    await tauriService.setAwarenessEnabled(next);
+                  } catch {}
+                }}
+                className={
+                  'px-4 py-2 rounded-xl text-xs font-bold tracking-wider transition ' +
+                  (settings.proactiveAwarenessEnabled !== 'false'
+                    ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
+                    : 'bg-slate-800 text-slate-400')
+                }
+              >
+                {settings.proactiveAwarenessEnabled !== 'false' ? 'ACTIVE' : 'OFF'}
+              </button>
+            </div>
+
             {/* Audio Hardware Devices Section */}
             <div className="p-5 rounded-2xl glass-card border border-white/10 space-y-4">
               <div className="flex items-center justify-between">

@@ -48,6 +48,8 @@ pub trait ComputerPlatform: Send + Sync {
     fn click(&self, button: &str, x: Option<i32>, y: Option<i32>) -> Result<(), String>;
     fn double_click(&self, x: Option<i32>, y: Option<i32>) -> Result<(), String>;
     fn right_click(&self, x: Option<i32>, y: Option<i32>) -> Result<(), String>;
+    fn scroll(&self, direction: &str, amount: i32, x: Option<i32>, y: Option<i32>) -> Result<(), String>;
+    fn drag(&self, start_x: i32, start_y: i32, end_x: i32, end_y: i32) -> Result<(), String>;
     fn type_text(&self, text: &str) -> Result<(), String>;
     fn press_key(&self, key: &str) -> Result<(), String>;
     fn hotkey(&self, keys: &[String]) -> Result<(), String>;
@@ -79,6 +81,43 @@ struct RECT {
 }
 
 #[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MOUSEINPUT {
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+    dw_flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct KEYBDINPUT {
+    w_vk: u16,
+    w_scan: u16,
+    dw_flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+union INPUT_UNION {
+    mi: MOUSEINPUT,
+    ki: KEYBDINPUT,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct INPUT {
+    r#type: u32,
+    u: INPUT_UNION,
+}
+
+#[cfg(target_os = "windows")]
 #[link(name = "user32")]
 extern "system" {
     fn GetForegroundWindow() -> isize;
@@ -90,12 +129,16 @@ extern "system" {
     ) -> i32;
     fn IsWindowVisible(hwnd: isize) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn BringWindowToTop(hwnd: isize) -> i32;
+    fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: i32) -> i32;
     fn ShowWindow(hwnd: isize, nCmdShow: i32) -> i32;
     fn PostMessageW(hwnd: isize, msg: u32, wParam: usize, lParam: isize) -> i32;
     fn GetCursorPos(lpPoint: *mut POINT) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> i32;
     fn mouse_event(dwFlags: u32, dx: u32, dy: u32, dwData: u32, dwExtraInfo: usize);
     fn keybd_event(bVk: u8, bScan: u8, dwFlags: u32, dwExtraInfo: usize);
+    fn SendInput(cInputs: u32, pInputs: *const INPUT, cbSize: i32) -> u32;
+    fn GetAsyncKeyState(vKey: i32) -> i16;
     fn GetWindowRect(hwnd: isize, lpRect: *mut RECT) -> i32;
     fn GetSystemMetrics(nIndex: i32) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
@@ -104,6 +147,7 @@ extern "system" {
 #[cfg(target_os = "windows")]
 #[link(name = "kernel32")]
 extern "system" {
+    fn GetCurrentThreadId() -> u32;
     fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
     fn CloseHandle(hObject: isize) -> i32;
     fn QueryFullProcessImageNameW(
@@ -144,7 +188,27 @@ const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
 #[cfg(target_os = "windows")]
 const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
 #[cfg(target_os = "windows")]
+const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+#[cfg(target_os = "windows")]
+const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+#[cfg(target_os = "windows")]
 const KEYEVENTF_KEYUP: u32 = 0x0002;
+#[cfg(target_os = "windows")]
+const KEYEVENTF_UNICODE: u32 = 0x0004;
+#[cfg(target_os = "windows")]
+const INPUT_KEYBOARD: u32 = 1;
+
+/// Fail-safe global interrupt check: returns true if operator is holding ESC.
+pub fn is_abort_hotkey_pressed() -> bool {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        return (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
 
 #[cfg(target_os = "windows")]
 impl WindowsPlatformAdapter {
@@ -270,6 +334,30 @@ impl WindowsPlatformAdapter {
             "x" => Some(0x58),
             "y" => Some(0x59),
             "z" => Some(0x5A),
+            "0" | "num0" => Some(0x30),
+            "1" | "num1" => Some(0x31),
+            "2" | "num2" => Some(0x32),
+            "3" | "num3" => Some(0x33),
+            "4" | "num4" => Some(0x34),
+            "5" | "num5" => Some(0x35),
+            "6" | "num6" => Some(0x36),
+            "7" | "num7" => Some(0x37),
+            "8" | "num8" => Some(0x38),
+            "9" | "num9" => Some(0x39),
+            "capslock" => Some(0x14),
+            "insert" => Some(0x2D),
+            "printscreen" | "prtsc" => Some(0x2C),
+            ";" => Some(0xBA),
+            "=" | "+" => Some(0xBB),
+            "," => Some(0xBC),
+            "-" => Some(0xBD),
+            "." => Some(0xBE),
+            "/" => Some(0xBF),
+            "`" => Some(0xC0),
+            "[" => Some(0xDB),
+            "\\" => Some(0xDC),
+            "]" => Some(0xDD),
+            "'" => Some(0xDE),
             _ => None,
         }
     }
@@ -312,7 +400,15 @@ impl ComputerPlatform for WindowsPlatformAdapter {
     fn screenshot(&self, target: &str) -> Result<String, String> {
         let screens =
             screenshots::Screen::all().map_err(|e| format!("Failed to query screens: {}", e))?;
-        let screen = screens.first().ok_or("No screen display detected.")?;
+        let screen_idx = if let Some(rest) = target.strip_prefix("screen:") {
+            rest.trim().parse::<usize>().unwrap_or(0)
+        } else {
+            0
+        };
+        let screen = screens
+            .get(screen_idx)
+            .or_else(|| screens.first())
+            .ok_or("No screen display detected.")?;
         let capture = screen
             .capture()
             .map_err(|e| format!("Failed screen capture: {}", e))?;
@@ -334,7 +430,12 @@ impl ComputerPlatform for WindowsPlatformAdapter {
             }
         }
 
-        let dyn_img = image::DynamicImage::ImageRgba8(img);
+        let mut dyn_img = image::DynamicImage::ImageRgba8(img);
+        if dyn_img.width() > 1280 {
+            let ratio = 1280.0 / dyn_img.width() as f32;
+            let new_h = ((dyn_img.height() as f32) * ratio).round().max(1.0) as u32;
+            dyn_img = dyn_img.resize(1280, new_h, image::imageops::FilterType::Triangle);
+        }
         let mut buf = Cursor::new(Vec::new());
         dyn_img
             .write_to(&mut buf, image::ImageFormat::Jpeg)
@@ -369,9 +470,25 @@ impl ComputerPlatform for WindowsPlatformAdapter {
         });
 
         if let Some(win) = target {
+            let hwnd = win.handle as isize;
             unsafe {
-                ShowWindow(win.handle as isize, SW_RESTORE);
-                SetForegroundWindow(win.handle as isize);
+                let fg = GetForegroundWindow();
+                let mut pid_tmp = 0u32;
+                let fg_tid = if fg != 0 {
+                    GetWindowThreadProcessId(fg, &mut pid_tmp)
+                } else {
+                    0
+                };
+                let cur_tid = GetCurrentThreadId();
+                let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+                if attached {
+                    AttachThreadInput(cur_tid, fg_tid, 0);
+                }
             }
             Ok(true)
         } else {
@@ -447,44 +564,88 @@ impl ComputerPlatform for WindowsPlatformAdapter {
         self.click("right", x, y)
     }
 
+    fn scroll(&self, direction: &str, amount: i32, x: Option<i32>, y: Option<i32>) -> Result<(), String> {
+        if let (Some(cx), Some(cy)) = (x, y) {
+            self.move_cursor(cx, cy)?;
+        }
+        let ticks = amount.max(1) * 120;
+        let dir = direction.to_lowercase();
+        let (flags, data) = match dir.as_str() {
+            "up" => (MOUSEEVENTF_WHEEL, ticks as u32),
+            "down" => (MOUSEEVENTF_WHEEL, (-ticks) as i32 as u32),
+            "right" => (MOUSEEVENTF_HWHEEL, ticks as u32),
+            "left" => (MOUSEEVENTF_HWHEEL, (-ticks) as i32 as u32),
+            _ => (MOUSEEVENTF_WHEEL, (-ticks) as i32 as u32),
+        };
+        unsafe {
+            mouse_event(flags, 0, 0, data, 0);
+        }
+        Ok(())
+    }
+
+    fn drag(&self, start_x: i32, start_y: i32, end_x: i32, end_y: i32) -> Result<(), String> {
+        self.move_cursor(start_x, start_y)?;
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        unsafe {
+            mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        }
+        let steps = 12;
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            let nx = start_x + ((end_x - start_x) as f32 * t).round() as i32;
+            let ny = start_y + ((end_y - start_y) as f32 * t).round() as i32;
+            self.move_cursor(nx, ny)?;
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        unsafe {
+            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+        }
+        Ok(())
+    }
+
     fn type_text(&self, text: &str) -> Result<(), String> {
         for ch in text.chars() {
-            if ch == '\n' {
+            if ch == '\r' {
+                continue;
+            } else if ch == '\n' {
                 self.press_key("enter")?;
             } else if ch == '\t' {
                 self.press_key("tab")?;
             } else {
-                let s = ch.to_string();
-                if let Some(vk) = Self::key_to_vk(&s) {
-                    let is_upper = ch.is_ascii_uppercase();
+                let mut utf16_buf = [0u16; 2];
+                for &unit in ch.encode_utf16(&mut utf16_buf).iter() {
+                    let inputs = [
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            u: INPUT_UNION {
+                                ki: KEYBDINPUT {
+                                    w_vk: 0,
+                                    w_scan: unit,
+                                    dw_flags: KEYEVENTF_UNICODE,
+                                    time: 0,
+                                    dw_extra_info: 0,
+                                },
+                            },
+                        },
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            u: INPUT_UNION {
+                                ki: KEYBDINPUT {
+                                    w_vk: 0,
+                                    w_scan: unit,
+                                    dw_flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                    time: 0,
+                                    dw_extra_info: 0,
+                                },
+                            },
+                        },
+                    ];
                     unsafe {
-                        if is_upper {
-                            keybd_event(0x10, 0, 0, 0); // Shift down
-                        }
-                        keybd_event(vk, 0, 0, 0);
-                        keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
-                        if is_upper {
-                            keybd_event(0x10, 0, KEYEVENTF_KEYUP, 0); // Shift up
-                        }
-                    }
-                } else {
-                    // Fallback for space or punctuation
-                    let vk = match ch {
-                        ' ' => Some(0x20),
-                        '.' => Some(0xBE),
-                        ',' => Some(0xBC),
-                        '-' => Some(0xBD),
-                        _ => None,
-                    };
-                    if let Some(v) = vk {
-                        unsafe {
-                            keybd_event(v, 0, 0, 0);
-                            keybd_event(v, 0, KEYEVENTF_KEYUP, 0);
-                        }
+                        SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(std::time::Duration::from_millis(4));
         }
         Ok(())
     }
@@ -659,6 +820,26 @@ impl ComputerPlatform for MockPlatformAdapter {
 
     fn right_click(&self, x: Option<i32>, y: Option<i32>) -> Result<(), String> {
         self.click("right", x, y)
+    }
+
+    fn scroll(&self, direction: &str, amount: i32, x: Option<i32>, y: Option<i32>) -> Result<(), String> {
+        if let (Some(cx), Some(cy)) = (x, y) {
+            self.move_cursor(cx, cy)?;
+        }
+        self.key_log
+            .lock()
+            .unwrap()
+            .push(format!("scroll:{}:{}", direction, amount));
+        Ok(())
+    }
+
+    fn drag(&self, start_x: i32, start_y: i32, end_x: i32, end_y: i32) -> Result<(), String> {
+        self.move_cursor(end_x, end_y)?;
+        self.key_log
+            .lock()
+            .unwrap()
+            .push(format!("drag:({},{})->({},{})", start_x, start_y, end_x, end_y));
+        Ok(())
     }
 
     fn type_text(&self, text: &str) -> Result<(), String> {

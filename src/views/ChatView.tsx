@@ -62,6 +62,7 @@ export const ChatView: React.FC = () => {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const pendingSessionIdRef = useRef<string | null>(null);
   const currentTurnIdRef = useRef<string | null>(null);
+  const isSubmittingRef = useRef<boolean>(false);
 
   const handleCancelTurn = async () => {
     if (currentTurnIdRef.current) {
@@ -104,7 +105,25 @@ export const ChatView: React.FC = () => {
     tauriService.getSessionMessages(activeSessionId)
       .then((loaded) => {
         if (isMounted) {
-          setMessages(loaded || []);
+          const deduped: Message[] = [];
+          const seenKeys = new Set<string>();
+          for (const item of loaded || []) {
+            if (item.idempotency_key) {
+              if (seenKeys.has(item.idempotency_key)) continue;
+              seenKeys.add(item.idempotency_key);
+            }
+            const prev = deduped[deduped.length - 1];
+            if (
+              prev &&
+              prev.role === item.role &&
+              (prev.text || prev.content || '') === (item.text || item.content || '') &&
+              (prev.time || '') === (item.time || '')
+            ) {
+              continue;
+            }
+            deduped.push(item);
+          }
+          setMessages(deduped);
           setIsAutoScroll(true);
           setHasNewMessagesBelow(false);
           setTimeout(() => scrollToBottom('auto'), 50);
@@ -160,8 +179,40 @@ export const ChatView: React.FC = () => {
     };
   }, [isAutoScroll]);
 
+  const sendMessageRef = useRef<((text: string) => void) | null>(null);
+
+  useEffect(() => {
+    const onWakeActivated = (e: Event) => {
+      const detail = (e as CustomEvent).detail || {};
+      const cmd = typeof detail.trailingCommand === 'string' ? detail.trailingCommand.trim() : '';
+      if (cmd) {
+        sendMessageRef.current?.(cmd);
+      } else if (!isRecording) {
+        toggleRecording((transcript) => {
+          if (transcript.trim()) {
+            sendMessageRef.current?.(transcript);
+          }
+        });
+      }
+    };
+    const onPrefillChat = (e: Event) => {
+      const detail = (e as CustomEvent).detail || {};
+      const prompt = typeof detail.prompt === 'string' ? detail.prompt.trim() : '';
+      if (prompt) {
+        sendMessageRef.current?.(prompt);
+      }
+    };
+    window.addEventListener('joren-wake-word-activated', onWakeActivated);
+    window.addEventListener('joren-prefill-chat', onPrefillChat);
+    return () => {
+      window.removeEventListener('joren-wake-word-activated', onWakeActivated);
+      window.removeEventListener('joren-prefill-chat', onPrefillChat);
+    };
+  }, [isRecording, toggleRecording]);
+
   const handleSendMessage = async (text: string) => {
-    if (!text.trim() || isLoading) return;
+    if (!text.trim() || isLoading || isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
 
     let targetSessionId = activeSessionId;
     if (!targetSessionId) {
@@ -230,6 +281,7 @@ export const ChatView: React.FC = () => {
     try {
       let responseText = '';
       let responseType = 'text';
+      let turnSubmitted = false;
 
       try {
         // Authoritative path: ConversationCore agentic execution
@@ -244,6 +296,7 @@ export const ChatView: React.FC = () => {
           temperature: parseFloat(settings.temperature || '0.7'),
           clientTurnId: assistantMsgId,
         });
+        turnSubmitted = true;
 
         // Backend is authoritative creator and owner of TurnId.
         // Switch stream listener to authoritative turnResult.turn_id:
@@ -260,13 +313,18 @@ export const ChatView: React.FC = () => {
           settings
         );
       } catch (convErr: any) {
-        // Fallback to chatCommand for legacy compatibility only when submitConversationTurn fails
+        // Never fall back to chatCommand once ConversationCore accepted the turn,
+        // otherwise user & assistant rows duplicate and API quota burns twice.
+        if (turnSubmitted) {
+          throw convErr;
+        }
+
+        // Legacy fallback only when ConversationCore turn submission itself is unavailable
         const historyItems = messages.map((m) => ({
           role: m.role,
           text: m.text || m.content || '',
         }));
 
-        // In legacy fallback path only, save user message
         await tauriService.saveSessionMessage(targetSessionId, 'user', text.trim(), timestamp);
 
         const res = await tauriService.chatCommand(
@@ -279,7 +337,6 @@ export const ChatView: React.FC = () => {
         responseText = res.response;
         responseType = res.type;
 
-        // In legacy fallback path only, save assistant message
         await tauriService.saveSessionMessage(
           targetSessionId,
           'assistant',
@@ -326,10 +383,12 @@ export const ChatView: React.FC = () => {
     } finally {
       unsubscribeStream();
       setIsLoading(false);
+      isSubmittingRef.current = false;
       currentTurnIdRef.current = null;
       pendingSessionIdRef.current = null;
     }
   };
+  sendMessageRef.current = handleSendMessage;
 
   const handleCopyMessage = async (text: string, index: number) => {
     try {
@@ -645,16 +704,23 @@ export const ChatView: React.FC = () => {
                                 return (
                                   <a
                                     href={href}
-                                    onClick={(e) => {
+                                    onClick={async (e) => {
                                       e.preventDefault();
+                                      e.stopPropagation();
                                       if (href) {
-                                        browserController.createTab(href).catch((err) => {
+                                        try {
+                                          const targetUrl = /^(https?:\/\/|joren:\/\/|about:)/i.test(href)
+                                            ? href
+                                            : `https://${href}`;
+                                          await browserController.createTab(`tab_${Date.now()}`, targetUrl);
+                                          setActiveTab('browser');
+                                          await browserController.showActive();
+                                        } catch (err) {
                                           console.error('Failed to open link in Joren browser:', err);
-                                        });
-                                        setActiveTab('browser');
+                                        }
                                       }
                                     }}
-                                    className="text-cyan-400 hover:text-cyan-300 underline cursor-pointer"
+                                    className="text-cyan-400 hover:text-cyan-300 underline underline-offset-2 cursor-pointer"
                                     title={`Open ${href} in Joren Browser`}
                                     {...props}
                                   >

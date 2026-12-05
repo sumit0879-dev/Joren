@@ -22,6 +22,30 @@ pub struct BrowserSurfaceController {
 
 static SURFACE_CONTROLLER: Mutex<Option<BrowserSurfaceController>> = Mutex::new(None);
 static MAIN_BROWSER: Mutex<Option<usize>> = Mutex::new(None);
+static MAIN_BROWSER_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+pub unsafe fn browser_identifier(browser: *mut _cef_browser_t) -> i32 {
+    if browser.is_null() {
+        return -1;
+    }
+    if let Some(get_id) = (*browser).get_identifier {
+        return get_id(browser);
+    }
+    -1
+}
+
+pub unsafe fn is_main_browser(browser: *mut _cef_browser_t) -> bool {
+    if browser.is_null() {
+        return false;
+    }
+    let main_id = MAIN_BROWSER_ID.load(std::sync::atomic::Ordering::SeqCst);
+    let bid = browser_identifier(browser);
+    if main_id != -1 && bid != -1 {
+        return bid == main_id;
+    }
+    let main_ptr = MAIN_BROWSER.lock().unwrap().unwrap_or(0);
+    main_ptr != 0 && browser as usize == main_ptr
+}
 
 pub fn log_startup(stage: &str, details: &str) {
     let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
@@ -139,13 +163,18 @@ pub fn set_main_browser(browser: *mut _cef_browser_t) {
     let mut guard = MAIN_BROWSER.lock().unwrap();
     if guard.is_none() {
         *guard = Some(browser as usize);
-        log_startup("BROWSER", &format!("Main browser registered: {:#x}", browser as usize));
+        let id = unsafe { browser_identifier(browser) };
+        if id != -1 {
+            MAIN_BROWSER_ID.store(id, std::sync::atomic::Ordering::SeqCst);
+        }
+        log_startup("BROWSER", &format!("Main browser registered: {:#x} (id={})", browser as usize, id));
     }
 }
 
 pub fn clear_main_browser() {
     let mut guard = MAIN_BROWSER.lock().unwrap();
     *guard = None;
+    MAIN_BROWSER_ID.store(-1, std::sync::atomic::Ordering::SeqCst);
 }
 
 static SMOKE_TEST_PASSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -297,13 +326,21 @@ impl JorenLifeSpanHandler {
             String::new()
         };
         let lower = url_str.to_ascii_lowercase();
-        // Mandatory security barrier: website tabs / popups can NEVER access joren://app/ or privileged endpoints
-        if lower.starts_with("joren://app") || lower.starts_with("javascript:") {
+        if lower.starts_with("joren://app") || lower.starts_with("javascript:") || lower.is_empty() {
             log_startup("SECURITY", &format!("Blocked popup to restricted target: {url_str}"));
-            return 1; // 1 = block popup creation
+            return 1;
         }
-        log_startup("POPUP", &format!("Popup allowed: {url_str}"));
-        0 // 0 = allow
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let url_clone = url_str.clone();
+            log_startup("POPUP", &format!("Opening popup URL in embedded Joren tab: {url_clone}"));
+            tabs::post_ui_or_run(move || {
+                let _ = tabs::open_link_tab(&serde_json::json!({ "url": url_clone }));
+                let _ = tabs::show_active(&serde_json::json!({}));
+            });
+            dispatch_event_to_browser("joren-navigate-view", "{\"view\":\"browser\"}");
+            return 1;
+        }
+        1
     }
 
     unsafe extern "C" fn add_ref(base: *mut _cef_base_ref_counted_t) {
@@ -376,11 +413,7 @@ impl JorenLifeSpanHandler {
         browser: *mut _cef_browser_t,
     ) {
         let is_tab = tabs::note_closed(browser);
-        let ptr = browser as usize;
-        let is_main = {
-            let guard = MAIN_BROWSER.lock().unwrap();
-            *guard == Some(ptr)
-        };
+        let is_main = is_main_browser(browser);
         if is_main {
             log_startup("BROWSER", "Main application browser window is closing.");
             clear_main_browser();
@@ -449,11 +482,19 @@ impl JorenLoadHandler {
 
     unsafe extern "C" fn on_loading_state_change(
         _self: *mut _cef_load_handler_t,
-        _browser: *mut _cef_browser_t,
-        _is_loading: c_int,
-        _can_go_back: c_int,
-        _can_go_forward: c_int,
+        browser: *mut _cef_browser_t,
+        is_loading: c_int,
+        can_go_back: c_int,
+        can_go_forward: c_int,
     ) {
+        if !browser.is_null() && !is_main_browser(browser) {
+            tabs::note_loading_state(
+                browser,
+                is_loading != 0,
+                can_go_back != 0,
+                can_go_forward != 0,
+            );
+        }
     }
 
     unsafe extern "C" fn on_load_end(
@@ -763,8 +804,7 @@ impl JorenContextMenuHandler {
             return;
         }
 
-        let main_ptr = MAIN_BROWSER.lock().unwrap().unwrap_or(0);
-        let is_main = main_ptr != 0 && browser as usize == main_ptr;
+        let is_main = is_main_browser(browser);
 
         if is_main {
             // Clear default web menu items (Back, Reload, Inspect, View Source, etc.) in app shell
@@ -921,8 +961,7 @@ impl JorenRequestHandler {
             return 0;
         }
 
-        let main_ptr = MAIN_BROWSER.lock().unwrap().unwrap_or(0);
-        let is_main = main_ptr != 0 && browser as usize == main_ptr;
+        let is_main = is_main_browser(browser);
 
         if is_main {
             let target_url = if let Some(get_url) = (*request).get_url {
@@ -934,9 +973,210 @@ impl JorenRequestHandler {
 
             if !target_url.is_empty() && !target_url.starts_with("joren://app") && !target_url.starts_with("devtools://") {
                 log_startup("NAV_GUARD", &format!("Redirecting main shell navigation to child tab: {}", target_url));
-                let _ = tabs::create_tab(&serde_json::json!({ "url": target_url }));
+                let url_clone = target_url.clone();
+                tabs::post_ui_or_run(move || {
+                    let _ = tabs::open_link_tab(&serde_json::json!({ "url": url_clone }));
+                    let _ = tabs::show_active(&serde_json::json!({}));
+                });
+                dispatch_event_to_browser("joren-navigate-view", "{\"view\":\"browser\"}");
                 return 1;
             }
+        }
+        0
+    }
+}
+
+#[repr(C)]
+struct JorenDisplayHandler {
+    base: _cef_display_handler_t,
+    ref_count: std::sync::atomic::AtomicI32,
+}
+
+impl JorenDisplayHandler {
+    pub fn new() -> *mut _cef_display_handler_t {
+        let mut base: _cef_display_handler_t = unsafe { std::mem::zeroed() };
+        base.base.size = std::mem::size_of::<_cef_display_handler_t>();
+        base.base.add_ref = Some(Self::add_ref);
+        base.base.release = Some(Self::release);
+        base.base.has_one_ref = Some(Self::has_one_ref);
+        base.base.has_at_least_one_ref = Some(Self::has_at_least_one_ref);
+        base.on_address_change = Some(Self::on_address_change);
+        base.on_title_change = Some(Self::on_title_change);
+        let handler = Box::new(Self {
+            base,
+            ref_count: std::sync::atomic::AtomicI32::new(1),
+        });
+        Box::into_raw(handler) as *mut _cef_display_handler_t
+    }
+
+    unsafe extern "C" fn add_ref(base: *mut _cef_base_ref_counted_t) {
+        let this = (base as *mut Self).as_ref().unwrap();
+        this.ref_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    unsafe extern "C" fn release(base: *mut _cef_base_ref_counted_t) -> c_int {
+        let this = (base as *mut Self).as_ref().unwrap();
+        let prev = this.ref_count.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        if prev == 1 {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            let _ = Box::from_raw(base as *mut Self);
+            1
+        } else {
+            0
+        }
+    }
+
+    unsafe extern "C" fn has_one_ref(base: *mut _cef_base_ref_counted_t) -> c_int {
+        let this = (base as *mut Self).as_ref().unwrap();
+        if this.ref_count.load(std::sync::atomic::Ordering::Relaxed) == 1 { 1 } else { 0 }
+    }
+
+    unsafe extern "C" fn has_at_least_one_ref(base: *mut _cef_base_ref_counted_t) -> c_int {
+        let this = (base as *mut Self).as_ref().unwrap();
+        if this.ref_count.load(std::sync::atomic::Ordering::Relaxed) >= 1 { 1 } else { 0 }
+    }
+
+    unsafe extern "C" fn on_address_change(
+        _self: *mut _cef_display_handler_t,
+        browser: *mut _cef_browser_t,
+        frame: *mut _cef_frame_t,
+        url: *const cef_string_t,
+    ) {
+        if browser.is_null() || is_main_browser(browser) || url.is_null() {
+            return;
+        }
+        let is_main_frame = if !frame.is_null() {
+            (*frame).is_main.map(|f| f(frame) != 0).unwrap_or(false)
+        } else {
+            false
+        };
+        if is_main_frame {
+            let url_str = cef_string_to_string(&*url);
+            tabs::note_navigation(browser, url_str);
+        }
+    }
+
+    unsafe extern "C" fn on_title_change(
+        _self: *mut _cef_display_handler_t,
+        browser: *mut _cef_browser_t,
+        title: *const cef_string_t,
+    ) {
+        if browser.is_null() || is_main_browser(browser) || title.is_null() {
+            return;
+        }
+        let title_str = cef_string_to_string(&*title);
+        tabs::note_title_change(browser, title_str);
+    }
+}
+
+#[repr(C)]
+struct JorenKeyboardHandler {
+    base: _cef_keyboard_handler_t,
+    ref_count: std::sync::atomic::AtomicI32,
+}
+
+impl JorenKeyboardHandler {
+    pub fn new() -> *mut _cef_keyboard_handler_t {
+        let mut base: _cef_keyboard_handler_t = unsafe { std::mem::zeroed() };
+        base.base.size = std::mem::size_of::<_cef_keyboard_handler_t>();
+        base.base.add_ref = Some(Self::add_ref);
+        base.base.release = Some(Self::release);
+        base.base.has_one_ref = Some(Self::has_one_ref);
+        base.base.has_at_least_one_ref = Some(Self::has_at_least_one_ref);
+        base.on_pre_key_event = Some(Self::on_pre_key_event);
+        let handler = Box::new(Self {
+            base,
+            ref_count: std::sync::atomic::AtomicI32::new(1),
+        });
+        Box::into_raw(handler) as *mut _cef_keyboard_handler_t
+    }
+
+    unsafe extern "C" fn add_ref(base: *mut _cef_base_ref_counted_t) {
+        let this = (base as *mut Self).as_ref().unwrap();
+        this.ref_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    unsafe extern "C" fn release(base: *mut _cef_base_ref_counted_t) -> c_int {
+        let this = (base as *mut Self).as_ref().unwrap();
+        let prev = this.ref_count.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        if prev == 1 {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            let _ = Box::from_raw(base as *mut Self);
+            1
+        } else {
+            0
+        }
+    }
+
+    unsafe extern "C" fn has_one_ref(base: *mut _cef_base_ref_counted_t) -> c_int {
+        let this = (base as *mut Self).as_ref().unwrap();
+        if this.ref_count.load(std::sync::atomic::Ordering::Relaxed) == 1 { 1 } else { 0 }
+    }
+
+    unsafe extern "C" fn has_at_least_one_ref(base: *mut _cef_base_ref_counted_t) -> c_int {
+        let this = (base as *mut Self).as_ref().unwrap();
+        if this.ref_count.load(std::sync::atomic::Ordering::Relaxed) >= 1 { 1 } else { 0 }
+    }
+
+    unsafe extern "C" fn on_pre_key_event(
+        _self: *mut _cef_keyboard_handler_t,
+        browser: *mut _cef_browser_t,
+        event: *const cef_key_event_t,
+        _os_event: cef_event_handle_t,
+        _is_keyboard_shortcut: *mut c_int,
+    ) -> c_int {
+        if browser.is_null() || event.is_null() {
+            return 0;
+        }
+        let ev = &*event;
+        if ev.type_ != cef_key_event_type_t::KEYEVENT_RAWKEYDOWN
+            && ev.type_ != cef_key_event_type_t::KEYEVENT_KEYDOWN
+        {
+            return 0;
+        }
+        let ctrl = (ev.modifiers & 4) != 0;
+        let shift = (ev.modifiers & 2) != 0;
+        let alt = (ev.modifiers & 8) != 0;
+        let vk = ev.windows_key_code;
+
+        if is_main_browser(browser) {
+            if vk == 0x74 || (ctrl && vk == 0x52) || (alt && (vk == 0x25 || vk == 0x27)) {
+                return 1;
+            }
+            return 0;
+        }
+
+        if vk == 0x74 || (ctrl && vk == 0x52) {
+            let _ = tabs::reload(&serde_json::json!({}));
+            return 1;
+        }
+        if alt && vk == 0x25 {
+            let _ = tabs::go_back(&serde_json::json!({}));
+            return 1;
+        }
+        if alt && vk == 0x27 {
+            let _ = tabs::go_forward(&serde_json::json!({}));
+            return 1;
+        }
+        if ctrl && vk == 0x4C {
+            dispatch_event_to_browser("joren-browser-shortcut", "{\"action\":\"focus_omnibox\"}");
+            return 1;
+        }
+        if ctrl && shift && vk == 0x54 {
+            dispatch_event_to_browser("joren-browser-shortcut", "{\"action\":\"reopen_tab\"}");
+            return 1;
+        }
+        if ctrl && !shift && vk == 0x54 {
+            dispatch_event_to_browser("joren-browser-shortcut", "{\"action\":\"new_tab\"}");
+            return 1;
+        }
+        if ctrl && vk == 0x57 {
+            dispatch_event_to_browser("joren-browser-shortcut", "{\"action\":\"close_tab\"}");
+            return 1;
+        }
+        if ctrl && vk == 0x46 {
+            dispatch_event_to_browser("joren-browser-shortcut", "{\"action\":\"find\"}");
+            return 1;
         }
         0
     }
@@ -949,6 +1189,8 @@ pub struct JorenCefClient {
     pub load: *mut _cef_load_handler_t,
     pub context_menu: *mut _cef_context_menu_handler_t,
     pub request: *mut _cef_request_handler_t,
+    pub display: *mut _cef_display_handler_t,
+    pub keyboard: *mut _cef_keyboard_handler_t,
     ref_count: std::sync::atomic::AtomicI32,
 }
 
@@ -958,6 +1200,8 @@ impl JorenCefClient {
         let load = JorenLoadHandler::new();
         let context_menu = JorenContextMenuHandler::new();
         let request = JorenRequestHandler::new();
+        let display = JorenDisplayHandler::new();
+        let keyboard = JorenKeyboardHandler::new();
         let mut base: _cef_client_t = unsafe { std::mem::zeroed() };
         base.base.size = std::mem::size_of::<_cef_client_t>();
         base.base.add_ref = Some(Self::add_ref);
@@ -968,6 +1212,8 @@ impl JorenCefClient {
         base.get_load_handler = Some(Self::get_load_handler);
         base.get_context_menu_handler = Some(Self::get_context_menu_handler);
         base.get_request_handler = Some(Self::get_request_handler);
+        base.get_display_handler = Some(Self::get_display_handler);
+        base.get_keyboard_handler = Some(Self::get_keyboard_handler);
 
         let client = Box::new(Self {
             base,
@@ -975,6 +1221,8 @@ impl JorenCefClient {
             load,
             context_menu,
             request,
+            display,
+            keyboard,
             ref_count: std::sync::atomic::AtomicI32::new(1),
         });
         Box::into_raw(client) as *mut _cef_client_t
@@ -1011,6 +1259,16 @@ impl JorenCefClient {
             if !client.request.is_null() {
                 if let Some(rel) = (*client.request).base.release {
                     rel(&mut (*client.request).base);
+                }
+            }
+            if !client.display.is_null() {
+                if let Some(rel) = (*client.display).base.release {
+                    rel(&mut (*client.display).base);
+                }
+            }
+            if !client.keyboard.is_null() {
+                if let Some(rel) = (*client.keyboard).base.release {
+                    rel(&mut (*client.keyboard).base);
                 }
             }
             log_startup("CLIENT_REF", "JorenCefClient DEALLOCATED");
@@ -1068,6 +1326,26 @@ impl JorenCefClient {
             }
         }
         this.request
+    }
+
+    unsafe extern "C" fn get_display_handler(self_: *mut _cef_client_t) -> *mut _cef_display_handler_t {
+        let this = (self_ as *mut Self).as_ref().unwrap();
+        if !this.display.is_null() {
+            if let Some(add_ref) = (*this.display).base.add_ref {
+                add_ref(&mut (*this.display).base);
+            }
+        }
+        this.display
+    }
+
+    unsafe extern "C" fn get_keyboard_handler(self_: *mut _cef_client_t) -> *mut _cef_keyboard_handler_t {
+        let this = (self_ as *mut Self).as_ref().unwrap();
+        if !this.keyboard.is_null() {
+            if let Some(add_ref) = (*this.keyboard).base.add_ref {
+                add_ref(&mut (*this.keyboard).base);
+            }
+        }
+        this.keyboard
     }
 }
 
@@ -1426,6 +1704,20 @@ unsafe fn run_cef_main(
             return 1;
         }
         init_surface_controller(main_hwnd as isize);
+        unsafe {
+            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+            let dwm = LoadLibraryW(windows_sys::core::w!("dwmapi.dll"));
+            if !dwm.is_null() {
+                if let Some(proc_ptr) = GetProcAddress(dwm, b"DwmSetWindowAttribute\0".as_ptr()) {
+                    type FnDwmSetAttr = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+                    let set_attr: FnDwmSetAttr = std::mem::transmute(proc_ptr);
+                    let dark: i32 = 1;
+                    let _ = set_attr(main_hwnd, 20, &dark as *const i32 as *const c_void, 4);
+                    let caption_color: u32 = 0x00120703;
+                    let _ = set_attr(main_hwnd, 35, &caption_color as *const u32 as *const c_void, 4);
+                }
+            }
+        }
         ShowWindow(main_hwnd, SW_SHOW);
         log_startup("WINDOW", &format!("Host window created hwnd={:?}", main_hwnd));
 

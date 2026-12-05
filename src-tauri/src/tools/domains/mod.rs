@@ -1,6 +1,7 @@
 pub mod browser;
 pub mod computer;
 pub mod computer_platform;
+pub mod computer_vision;
 pub mod edith;
 pub mod joren;
 

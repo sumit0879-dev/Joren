@@ -261,6 +261,66 @@ pub fn get_joren_definitions() -> Vec<ToolDefinition> {
             false,
             5000,
         ),
+        // 15. joren.show_visual (Interactive Visual Hub Renderer)
+        ToolDefinition::new(
+            "joren.show_visual",
+            ToolDomain::Joren,
+            "Renders rich interactive visual content (sandboxes HTML, charts, tables, KPI cards, or diagrams) in Joren's Visual Hub side drawer.",
+            json!({
+                "type": "object",
+                "required": ["title", "kind"],
+                "properties": {
+                    "title": { "type": "string", "description": "Visual panel heading" },
+                    "kind": { "type": "string", "enum": ["html", "chart", "table", "mermaid", "cards"] },
+                    "html": { "type": "string", "description": "Optional interactive HTML/SVG/CSS document when kind='html'" },
+                    "summary": { "type": "string", "description": "Short accompanying explanation" },
+                    "data": { "type": ["object", "array", "string"], "description": "Structured JSON payload for chart/table/cards/mermaid" }
+                }
+            }),
+            true,
+            5000,
+        ),
+        // 16. joren.list_skills (Discover SKILL.md playbooks)
+        ToolDefinition::new(
+            "joren.list_skills",
+            ToolDomain::Joren,
+            "Lists all installed custom SKILL.md playbooks along with their enabled state, triggers, and allowed tools.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            true,
+            5000,
+        ),
+        // 17. joren.read_skill (Read SKILL.md full instructions)
+        ToolDefinition::new(
+            "joren.read_skill",
+            ToolDomain::Joren,
+            "Reads the full Markdown workflow instructions of a specific custom SKILL.md playbook by id or name.",
+            json!({
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string", "description": "Playbook ID or name" }
+                },
+                "additionalProperties": false
+            }),
+            true,
+            5000,
+        ),
+        // 18. joren.dispatch_agent_team (Launch Joren's Agent Town mission)
+        ToolDefinition::new(
+            "joren.dispatch_agent_team",
+            ToolDomain::Joren,
+            "Launches Joren's Agent Town multi-agent team (Architect, Browser Scout, Systems Engineer, QA Reviewer, Visual Designer) on a goal and switches view to Agent Town.",
+            json!({
+                "type": "object",
+                "required": ["goal"],
+                "properties": {
+                    "goal": { "type": "string", "description": "Complex goal to delegate to the Agent Town squad" }
+                },
+                "additionalProperties": false
+            }),
+            false,
+            10000,
+        ),
     ]
 }
 
@@ -571,7 +631,7 @@ impl DomainExecutor for JorenDomainExecutor {
                         })?;
 
                     if let Some(app) = state.app_handle() {
-                        let _ = app.emit("joren-navigate-view", view);
+                        let _ = app.emit("joren-navigate-view", json!({ "view": view }));
                     }
 
                     if view == "browser" {
@@ -607,7 +667,7 @@ impl DomainExecutor for JorenDomainExecutor {
                     })?;
 
                     if let Some(app) = state.app_handle() {
-                        let _ = app.emit("joren-navigate-view", "browser");
+                        let _ = app.emit("joren-navigate-view", json!({ "view": "browser" }));
                     }
                     let _ = crate::cef::tabs::show_active(&json!({}));
 
@@ -638,7 +698,7 @@ impl DomainExecutor for JorenDomainExecutor {
                     })?;
 
                     if let Some(app) = state.app_handle() {
-                        let _ = app.emit("joren-navigate-view", "browser");
+                        let _ = app.emit("joren-navigate-view", json!({ "view": "browser" }));
                     }
                     let _ = crate::cef::tabs::show_active(&json!({}));
 
@@ -648,6 +708,73 @@ impl DomainExecutor for JorenDomainExecutor {
                         "result": res,
                         "message": format!("Successfully switched to tab '{}'.", tab_id)
                     }))
+                }
+
+                // ============================================================
+                // 4. VISUAL HUB & CUSTOM SKILL.MD PLAYBOOKS
+                // ============================================================
+                "joren.show_visual" => {
+                    let title = args
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| ToolExecutionError::InvalidArguments("Missing 'title'.".to_string()))?;
+                    let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("cards");
+                    let payload = json!({
+                        "id": format!("vis_{}", uuid::Uuid::new_v4()),
+                        "title": title,
+                        "kind": kind,
+                        "html": args.get("html").and_then(|v| v.as_str()),
+                        "summary": args.get("summary").and_then(|v| v.as_str()),
+                        "data": args.get("data").cloned(),
+                        "created_at": chrono::Utc::now().timestamp_millis(),
+                    });
+                    if let Some(app) = state.app_handle() {
+                        let _ = app.emit("joren-visual-show", payload.clone());
+                    }
+                    Ok(json!({
+                        "success": true,
+                        "rendered": true,
+                        "title": title,
+                        "kind": kind
+                    }))
+                }
+
+                "joren.list_skills" => {
+                    let skills = crate::skills::list_skills()
+                        .map_err(|e| ToolExecutionError::DomainError(e))?;
+                    Ok(json!({ "skills": skills }))
+                }
+
+                "joren.read_skill" => {
+                    let id = args
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| ToolExecutionError::InvalidArguments("Missing 'id'.".to_string()))?;
+                    let skill = crate::skills::get_skill(id)
+                        .map_err(|e| ToolExecutionError::DomainError(e))?;
+                    Ok(serde_json::to_value(skill).unwrap())
+                }
+
+                "joren.dispatch_agent_team" => {
+                    let goal = args
+                        .get("goal")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| ToolExecutionError::InvalidArguments("Missing 'goal'.".to_string()))?
+                        .to_string();
+                    if let Some(app) = state.app_handle() {
+                        let st = crate::agents::agent_town_start_mission(app.clone(), goal.clone())
+                            .await
+                            .map_err(ToolExecutionError::DomainError)?;
+                        let _ = app.emit("joren-navigate-view", json!({ "view": "agent_town" }));
+                        Ok(json!({
+                            "success": true,
+                            "mission_id": st.mission_id,
+                            "goal": goal,
+                            "status": st.status
+                        }))
+                    } else {
+                        Err(ToolExecutionError::DomainError("Agent Town requires active AppHandle".to_string()))
+                    }
                 }
 
                 _ => Err(ToolExecutionError::DomainError(format!(

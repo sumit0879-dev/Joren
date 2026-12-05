@@ -569,6 +569,7 @@ impl JorenCore {
                     approval_id,
                     decision,
                     app.state(),
+                    app.state(),
                 ))?;
                 Ok(serde_json::to_value(res).unwrap())
             }
@@ -1034,6 +1035,72 @@ impl JorenCore {
                 Ok(serde_json::to_value(res).unwrap())
             }
 
+            "computer_get_control_info" => {
+                let res = crate::computer_get_control_info()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "computer_pause_ai_control" => {
+                let reason = args.get("reason").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let res = crate::computer_pause_ai_control(reason, app.clone())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "computer_resume_ai_control" => {
+                let res = crate::computer_resume_ai_control(app.clone())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "computer_release_ai_control" => {
+                let res = crate::computer_release_ai_control(app.clone())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "wake_word_get_status" => {
+                let res = crate::wake_word_get_status()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "wake_word_set_enabled" => {
+                let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let res = crate::wake_word_set_enabled(enabled, app.state())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "awareness_get_status" => {
+                let res = crate::awareness_get_status()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "awareness_set_enabled" => {
+                let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let res = crate::awareness_set_enabled(enabled, app.state())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "agent_town_get_state" => {
+                let res = crate::agents::agent_town_get_state()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "agent_town_start_mission" => {
+                let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let res = tokio_rt.block_on(crate::agents::agent_town_start_mission(app.clone(), goal))?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "agent_town_send_message" => {
+                let agent_id = args.get("agentId").or_else(|| args.get("agent_id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let message = args.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let res = tokio_rt.block_on(crate::agents::agent_town_send_message(app.clone(), agent_id, message))?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "agent_town_stop_mission" => {
+                let res = crate::agents::agent_town_stop_mission(app.clone())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
             "browser_get_tab_control_info" => {
                 let tab_id = args.get("tabId").or_else(|| args.get("tab_id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let res = crate::browser_control::browser_get_tab_control_info(tab_id)?;
@@ -1223,6 +1290,32 @@ impl JorenCore {
                 Ok(serde_json::to_value(res).unwrap())
             }
 
+            "skills_list" => {
+                let res = crate::skills::list_skills()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "skills_save" => {
+                let id = args.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let markdown = args.get("markdown").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let res = crate::skills::create_or_update_skill(id.as_deref(), &name, &markdown)?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "skills_toggle" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let res = crate::skills::toggle_skill(&id, enabled)?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "skills_delete" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let res = crate::skills::delete_skill(&id)?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
             "smoke_test_verify" => {
                 let react_ready = args.get("react_ready").and_then(|v| v.as_bool()).unwrap_or(false);
                 println!("[CORE] smoke_test_verify command invoked from frontend: react_ready={}", react_ready);
@@ -1388,6 +1481,18 @@ mod tests {
             "browser_release_ai_control",
             "browser_pause_ai_control",
             "browser_resume_ai_control",
+            "computer_get_control_info",
+            "computer_pause_ai_control",
+            "computer_resume_ai_control",
+            "computer_release_ai_control",
+            "wake_word_get_status",
+            "wake_word_set_enabled",
+            "awareness_get_status",
+            "awareness_set_enabled",
+            "agent_town_get_state",
+            "agent_town_start_mission",
+            "agent_town_send_message",
+            "agent_town_stop_mission",
             "browser_get_tab_control_info",
             "browser_get_all_tab_controls",
             "browser_assess_action_risk",
@@ -1467,6 +1572,10 @@ mod tests {
             "browser_tab_group_remove_tab",
             "browser_tab_group_reorder",
             "browser_tab_group_close_tabs",
+            "skills_list",
+            "skills_save",
+            "skills_toggle",
+            "skills_delete",
             "smoke_test_verify",
             "smoke_test_ack",
         ];

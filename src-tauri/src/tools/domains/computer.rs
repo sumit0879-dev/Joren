@@ -16,9 +16,9 @@ use serde_json::json;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
-/// Returns the normalized tool definitions for the 14 stable Computer domain tools.
+/// Returns the normalized tool definitions for the 18 stable Computer domain tools.
 pub fn get_computer_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::new(
@@ -248,6 +248,78 @@ pub fn get_computer_definitions() -> Vec<ToolDefinition> {
             false,
             5000,
         ),
+        ToolDefinition::new(
+            "computer.scroll",
+            ToolDomain::Computer,
+            "Scroll vertically or horizontally on the desktop at the current or specified cursor coordinates.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string",
+                        "enum": ["up", "down", "left", "right"],
+                        "description": "Scroll direction"
+                    },
+                    "amount": { "type": "integer", "description": "Wheel notches (default 3)" },
+                    "x": { "type": "integer", "description": "Optional X coordinate" },
+                    "y": { "type": "integer", "description": "Optional Y coordinate" }
+                },
+                "required": ["direction"],
+                "additionalProperties": false
+            }),
+            false,
+            5000,
+        ),
+        ToolDefinition::new(
+            "computer.drag",
+            ToolDomain::Computer,
+            "Click and smoothly drag from a start screen coordinate to an end coordinate.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "start_x": { "type": "integer" },
+                    "start_y": { "type": "integer" },
+                    "end_x": { "type": "integer" },
+                    "end_y": { "type": "integer" }
+                },
+                "required": ["start_x", "start_y", "end_x", "end_y"],
+                "additionalProperties": false
+            }),
+            false,
+            8000,
+        ),
+        ToolDefinition::new(
+            "computer.wait",
+            ToolDomain::Computer,
+            "Pause execution briefly to let desktop animations or applications settle (up to 5000ms).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ms": { "type": "integer", "description": "Milliseconds to wait (default 500)" }
+                },
+                "additionalProperties": false
+            }),
+            true,
+            10000,
+        ),
+        ToolDefinition::new(
+            "computer.run_vision_task",
+            ToolDomain::Computer,
+            "Run Joren's Vision-Guided Autonomous Computer Use Loop: captures screenshots, plans GUI clicks/typing step-by-step using a multimodal model, and executes until goal completion or ESC abort.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string", "description": "High-level desktop GUI task to complete visually" },
+                    "max_steps": { "type": "integer", "description": "Maximum screenshot-action iterations (1-25, default 10)" },
+                    "provider_id": { "type": "string", "description": "Optional multimodal provider override (e.g. 'gemini')" },
+                    "model_id": { "type": "string", "description": "Optional multimodal model override (e.g. 'gemini-2.5-flash')" }
+                },
+                "required": ["goal"],
+                "additionalProperties": false
+            }),
+            false,
+            180000,
+        ),
     ]
 }
 
@@ -299,6 +371,19 @@ impl DomainExecutor for ComputerDomainExecutor {
                 return Err(ToolExecutionError::DomainError(
                     "Computer execution preempted: Human operator is currently in control."
                         .to_string(),
+                ));
+            }
+            if crate::tools::domains::computer_platform::is_abort_hotkey_pressed() {
+                let _ = GLOBAL_COMPUTER_CONTROL_MGR
+                    .pause_ai_control(Some("Operator pressed ESC fail-safe hotkey.".to_string()));
+                if let Some(ref handle) = self.app {
+                    let _ = handle.emit(
+                        "computer-control-updated",
+                        GLOBAL_COMPUTER_CONTROL_MGR.get_control_info(),
+                    );
+                }
+                return Err(ToolExecutionError::Cancelled(
+                    "Computer execution aborted via ESC fail-safe.".to_string(),
                 ));
             }
 
@@ -597,6 +682,80 @@ impl DomainExecutor for ComputerDomainExecutor {
                         "success": true,
                         "hotkey": keys.join("+")
                     }))
+                }
+
+                "scroll" => {
+                    let direction = args
+                        .get("direction")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("down");
+                    let amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
+                    let x = args.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
+                    let y = args.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+
+                    self.platform
+                        .scroll(direction, amount, x, y)
+                        .map_err(|e| ToolExecutionError::DomainError(format!("Scroll failed: {}", e)))?;
+
+                    Ok(json!({
+                        "success": true,
+                        "direction": direction,
+                        "amount": amount
+                    }))
+                }
+
+                "drag" => {
+                    let sx = args.get("start_x").and_then(|v| v.as_i64()).ok_or_else(|| {
+                        ToolExecutionError::InvalidArguments("Missing required 'start_x'.".to_string())
+                    })? as i32;
+                    let sy = args.get("start_y").and_then(|v| v.as_i64()).ok_or_else(|| {
+                        ToolExecutionError::InvalidArguments("Missing required 'start_y'.".to_string())
+                    })? as i32;
+                    let ex = args.get("end_x").and_then(|v| v.as_i64()).ok_or_else(|| {
+                        ToolExecutionError::InvalidArguments("Missing required 'end_x'.".to_string())
+                    })? as i32;
+                    let ey = args.get("end_y").and_then(|v| v.as_i64()).ok_or_else(|| {
+                        ToolExecutionError::InvalidArguments("Missing required 'end_y'.".to_string())
+                    })? as i32;
+
+                    self.platform
+                        .drag(sx, sy, ex, ey)
+                        .map_err(|e| ToolExecutionError::DomainError(format!("Drag failed: {}", e)))?;
+
+                    Ok(json!({
+                        "success": true,
+                        "from": { "x": sx, "y": sy },
+                        "to": { "x": ex, "y": ey }
+                    }))
+                }
+
+                "wait" => {
+                    let ms = args.get("ms").and_then(|v| v.as_u64()).unwrap_or(500).min(5000);
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    Ok(json!({ "success": true, "waited_ms": ms }))
+                }
+
+                "run_vision_task" => {
+                    let goal = args.get("goal").and_then(|v| v.as_str()).ok_or_else(|| {
+                        ToolExecutionError::InvalidArguments("Missing required field 'goal'.".to_string())
+                    })?;
+                    let max_steps = args
+                        .get("max_steps")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(10) as usize;
+                    let provider_id = args.get("provider_id").and_then(|v| v.as_str());
+                    let model_id = args.get("model_id").and_then(|v| v.as_str());
+
+                    crate::tools::domains::computer_vision::run_vision_task(
+                        self.app.clone(),
+                        self.platform.clone(),
+                        goal,
+                        max_steps,
+                        provider_id,
+                        model_id,
+                        cancel_token,
+                    )
+                    .await
                 }
 
                 other => Err(ToolExecutionError::DomainError(format!(

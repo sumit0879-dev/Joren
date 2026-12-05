@@ -23,7 +23,7 @@ impl JorenAdapter {
 
         match op.as_str() {
             // ================================================================
-            // 1. SELF-KNOWLEDGE (Passive observation: Low Risk)
+            // 1. SELF-KNOWLEDGE & UI SELF-CONTROL (Low Risk)
             // ================================================================
             "get_runtime_status"
             | "get_capabilities"
@@ -33,11 +33,18 @@ impl JorenAdapter {
             | "get_browser_status"
             | "get_computer_status"
             | "get_security_status"
-            | "get_system_health" => {
+            | "get_system_health"
+            | "navigate_view"
+            | "open_browser_url"
+            | "switch_browser_tab"
+            | "show_visual"
+            | "list_skills"
+            | "read_skill"
+            | "dispatch_agent_team" => {
                 PolicyDecision::allow(
                     RiskLevel::Low,
                     "JOREN_READ_ALLOWED",
-                    format!("Read-only inspection tool '{}' permitted.", req.operation),
+                    format!("Joren runtime & self-control operation '{}' permitted.", req.operation),
                     current_policy_version,
                 )
             }

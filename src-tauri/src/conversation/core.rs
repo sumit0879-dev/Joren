@@ -25,6 +25,17 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+#[derive(Clone)]
+struct PendingToolContinuation {
+    session_id: String,
+    turn_id: TurnId,
+    stream_id: StreamId,
+    call: crate::ai::ToolCall,
+    loop_messages: Vec<ChatMessage>,
+    model_selection: ModelSelection,
+    credentials: Option<String>,
+}
+
 /// Central conversational runtime coordinating turns, context assembly, and streaming execution.
 #[derive(Clone)]
 pub struct ConversationCore {
@@ -35,6 +46,7 @@ pub struct ConversationCore {
     context_assembler: Arc<ContextAssembler>,
     tool_router: Arc<std::sync::RwLock<Option<Arc<crate::tools::ToolRouter>>>>,
     tool_registry: Arc<std::sync::RwLock<Option<Arc<crate::tools::ToolRegistry>>>>,
+    pending_approvals: Arc<RwLock<HashMap<String, PendingToolContinuation>>>,
 }
 
 impl ConversationCore {
@@ -53,6 +65,7 @@ impl ConversationCore {
             context_assembler: Arc::new(context_assembler.unwrap_or_default()),
             tool_router: Arc::new(std::sync::RwLock::new(None)),
             tool_registry: Arc::new(std::sync::RwLock::new(None)),
+            pending_approvals: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -472,7 +485,7 @@ impl ConversationCore {
                     ));
 
                     // Execute each requested tool through the Universal Tool Runtime
-                    let mut approval_required_info = None;
+                    let mut approval_required_info: Option<(String, String, Option<String>, crate::ai::ToolCall)> = None;
                     for call in tool_calls {
                         if cancellation_token.is_cancelled() {
                             break;
@@ -503,6 +516,7 @@ impl ConversationCore {
                                     call.name.clone(),
                                     tool_result.approval_id.clone().unwrap_or_default(),
                                     tool_result.error.clone(),
+                                    call.clone(),
                                 ));
                                 json!({
                                     "status": "approval_required",
@@ -528,21 +542,36 @@ impl ConversationCore {
                             }
                         };
 
+                        if approval_required_info.is_some() {
+                            // Do not push unresolved approval placeholder into pending continuation messages;
+                            // resume_after_approval will push the real execution result.
+                            break;
+                        }
+
                         loop_messages.push(ChatMessage::tool_result(
                             call.id.clone(),
                             call.name.clone(),
                             result_payload,
                         ));
-
-                        if approval_required_info.is_some() {
-                            // If this action requires approval, do not execute further actions in this turn
-                            break;
-                        }
                     }
 
-                    if let Some((tool_name, approval_id, reason)) = approval_required_info {
-                        // Human-In-The-Loop Security Gate: Halt agentic iteration immediately!
-                        // Do NOT re-prompt the LLM until the human operator has explicitly approved the action.
+                    if let Some((tool_name, approval_id, reason, pending_call)) = approval_required_info {
+                        // Store suspended continuation so ApprovalModal Approve can execute & finish turn
+                        if !approval_id.is_empty() {
+                            let mut pa = self.pending_approvals.write().await;
+                            pa.insert(
+                                approval_id.clone(),
+                                PendingToolContinuation {
+                                    session_id: session_id.clone(),
+                                    turn_id: turn_id.clone(),
+                                    stream_id: stream_id.clone(),
+                                    call: pending_call,
+                                    loop_messages: loop_messages.clone(),
+                                    model_selection: model_selection.clone(),
+                                    credentials: credentials.clone(),
+                                },
+                            );
+                        }
                         let notice = if !response.text.is_empty() {
                             format!(
                                 "{}\n\n[Operator Approval Required]: Action '{}' requires human confirmation (Approval ID: {}). Please review and approve.",
@@ -600,6 +629,134 @@ impl ConversationCore {
         }
 
         Ok(final_text)
+    }
+
+    /// Resumes and executes a tool call suspended on HITL ApprovalRequired once approved or denied.
+    pub async fn resume_after_approval(
+        &self,
+        approval_id: &str,
+        approved: bool,
+    ) -> Result<Option<String>, ConversationError> {
+        let pending = {
+            let mut pa = self.pending_approvals.write().await;
+            pa.remove(approval_id)
+        };
+        let Some(cont) = pending else {
+            return Ok(None);
+        };
+
+        let correlation = EventCorrelation::for_stream(
+            Some(cont.session_id.clone()),
+            Some(cont.turn_id.to_string()),
+            Some(cont.stream_id.to_string()),
+        );
+
+        if !approved {
+            let msg = format!(
+                "[Operator Denied]: Action '{}' was denied by the operator.",
+                cont.call.name
+            );
+            if let Some(ref db_conn) = self.db_conn {
+                if let Ok(conn) = db_conn.lock() {
+                    let key = format!("turn_{}_approval_denied_{}", cont.turn_id.as_str(), approval_id);
+                    let _ = crate::db::save_session_message_idempotent(
+                        &conn,
+                        &cont.session_id,
+                        "assistant",
+                        &msg,
+                        &current_timestamp_str(),
+                        Some(&key),
+                    );
+                }
+            }
+            return Ok(Some(msg));
+        }
+
+        let router = {
+            let r = self.tool_router.read().ok().and_then(|g| g.clone());
+            r.ok_or_else(|| ConversationError::Internal("ToolRouter unavailable".to_string()))?
+        };
+        let args = serde_json::from_str::<serde_json::Value>(&cont.call.arguments)
+            .unwrap_or_else(|_| json!({ "raw": cont.call.arguments }));
+
+        let tool_req = ToolRequest::new(cont.call.name.clone(), args, correlation.clone())
+            .with_execution_id(ToolExecutionId::from_string(cont.call.id.clone()))
+            .with_approval(approval_id.to_string());
+
+        let tool_result = router.execute(tool_req).await;
+        let result_payload = match &tool_result.status {
+            ToolStatus::Completed => json!({ "status": "success", "data": tool_result.data }).to_string(),
+            ToolStatus::Blocked => json!({ "status": "blocked", "error": tool_result.error }).to_string(),
+            _ => json!({ "status": "error", "error": tool_result.error }).to_string(),
+        };
+
+        let mut follow_messages = cont.loop_messages;
+        follow_messages.push(ChatMessage::tool_result(
+            cont.call.id.clone(),
+            cont.call.name.clone(),
+            result_payload.clone(),
+        ));
+
+        let adapter = {
+            let reg = self.registry.read().await;
+            reg.resolve_provider(&cont.model_selection.provider_id)
+                .map_err(ConversationError::from)?
+        };
+        let available_tools = self
+            .tool_registry
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|r| r.list())
+            .filter(|t| !t.is_empty());
+
+        let req = GenerateRequest {
+            model: cont.model_selection.model_id.clone(),
+            messages: follow_messages,
+            temperature: cont.model_selection.temperature,
+            max_tokens: None,
+            stream: false,
+            tools: available_tools,
+            tool_choice: Some(ToolChoice::None),
+        };
+
+        let summary_text = if let Some(gen) = adapter.as_text_generation() {
+            match gen.generate(&req, &cont.credentials).await {
+                Ok(resp) if !resp.text.trim().is_empty() => resp.text,
+                _ => format!(
+                    "Approved & executed `{}`: {}",
+                    cont.call.name, result_payload
+                ),
+            }
+        } else {
+            format!(
+                "Approved & executed `{}`: {}",
+                cont.call.name, result_payload
+            )
+        };
+
+        if let Some(ref db_conn) = self.db_conn {
+            if let Ok(conn) = db_conn.lock() {
+                let key = format!("turn_{}_approval_ok_{}", cont.turn_id.as_str(), approval_id);
+                let _ = crate::db::save_session_message_idempotent(
+                    &conn,
+                    &cont.session_id,
+                    "assistant",
+                    &summary_text,
+                    &current_timestamp_str(),
+                    Some(&key),
+                );
+            }
+        }
+
+        let _ = self
+            .emitter
+            .emit_stream_chunk(&correlation, format!("\n\n{}", summary_text), 1, true);
+        let _ = self
+            .emitter
+            .emit_stream_finished(&correlation, None, Some("stop".to_string()));
+
+        Ok(Some(summary_text))
     }
 
     /// Cancels a specific in-flight turn using its scoped cancellation token.

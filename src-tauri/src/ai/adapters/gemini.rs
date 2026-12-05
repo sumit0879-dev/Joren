@@ -212,7 +212,25 @@ fn format_messages_for_gemini_wire(messages: &[ChatMessage]) -> Vec<serde_json::
                     obj.insert("name".to_string(), json!(to_gemini_name(name)));
                 }
             } else {
-                obj.insert("content".to_string(), json!(m.content));
+                if let Some(ref imgs) = m.images {
+                    if !imgs.is_empty() {
+                        let mut parts = vec![json!({
+                            "type": "text",
+                            "text": m.content
+                        })];
+                        for img in imgs {
+                            parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": img }
+                            }));
+                        }
+                        obj.insert("content".to_string(), Value::Array(parts));
+                    } else {
+                        obj.insert("content".to_string(), json!(m.content));
+                    }
+                } else {
+                    obj.insert("content".to_string(), json!(m.content));
+                }
                 if let Some(ref name) = m.name {
                     obj.insert("name".to_string(), json!(name));
                 }

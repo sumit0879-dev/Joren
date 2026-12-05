@@ -3,6 +3,8 @@ use crate::ai::CredentialStore;
 use std::os::windows::process::CommandExt;
 use tauri::Manager;
 pub mod ai;
+pub mod agents;
+pub mod awareness;
 pub mod browser;
 pub mod browser_agent;
 pub mod browser_control;
@@ -29,6 +31,7 @@ pub mod providers;
 pub mod runtime;
 pub mod screen;
 pub mod security;
+pub mod skills;
 pub mod task;
 pub mod tools;
 pub mod tts;
@@ -408,12 +411,44 @@ pub async fn policy_list_pending_approvals(
 }
 
 #[tauri::command]
+pub fn skills_list() -> Result<Vec<skills::SkillPlaybook>, String> {
+    skills::list_skills()
+}
+
+#[tauri::command]
+pub fn skills_save(
+    id: Option<String>,
+    name: String,
+    markdown: String,
+) -> Result<skills::SkillPlaybook, String> {
+    skills::create_or_update_skill(id.as_deref(), &name, &markdown)
+}
+
+#[tauri::command]
+pub fn skills_toggle(id: String, enabled: bool) -> Result<skills::SkillPlaybook, String> {
+    skills::toggle_skill(&id, enabled)
+}
+
+#[tauri::command]
+pub fn skills_delete(id: String) -> Result<bool, String> {
+    skills::delete_skill(&id)
+}
+
+#[tauri::command]
 pub async fn policy_resolve_approval(
     approval_id: String,
     decision: policy::OperatorDecision,
     policy_engine: State<'_, policy::PolicyEngine>,
+    core: State<'_, conversation::ConversationCore>,
 ) -> Result<policy::ApprovalRequest, String> {
-    policy_engine.resolve_approval(&approval_id, decision).await
+    let is_approved = matches!(decision, policy::OperatorDecision::Approve);
+    let resolved = policy_engine.resolve_approval(&approval_id, decision).await?;
+    let core_clone = core.inner().clone();
+    let aid = approval_id.clone();
+    tokio::spawn(async move {
+        let _ = core_clone.resume_after_approval(&aid, is_approved).await;
+    });
+    Ok(resolved)
 }
 
 #[tauri::command]
@@ -422,6 +457,104 @@ pub async fn policy_get_audit_log(
     policy_engine: State<'_, policy::PolicyEngine>,
 ) -> Result<Vec<policy::AuditRecord>, String> {
     Ok(policy_engine.get_audit_log(limit.unwrap_or(100)).await)
+}
+
+#[tauri::command]
+pub fn computer_get_control_info() -> Result<computer_control::ComputerControlInfo, String> {
+    Ok(computer_control::GLOBAL_COMPUTER_CONTROL_MGR.get_control_info())
+}
+
+#[tauri::command]
+pub fn computer_pause_ai_control(
+    reason: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<computer_control::ComputerControlInfo, String> {
+    use tauri::Emitter;
+    computer_control::GLOBAL_COMPUTER_CONTROL_MGR.pause_ai_control(reason)?;
+    let info = computer_control::GLOBAL_COMPUTER_CONTROL_MGR.get_control_info();
+    let _ = app.emit("computer-control-updated", info.clone());
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn computer_resume_ai_control(
+    app: tauri::AppHandle,
+) -> Result<computer_control::ComputerControlInfo, String> {
+    use tauri::Emitter;
+    computer_control::GLOBAL_COMPUTER_CONTROL_MGR.resume_ai_control()?;
+    let info = computer_control::GLOBAL_COMPUTER_CONTROL_MGR.get_control_info();
+    let _ = app.emit("computer-control-updated", info.clone());
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn computer_release_ai_control(
+    app: tauri::AppHandle,
+) -> Result<computer_control::ComputerControlInfo, String> {
+    use tauri::Emitter;
+    computer_control::GLOBAL_COMPUTER_CONTROL_MGR.release_ai_control()?;
+    let info = computer_control::GLOBAL_COMPUTER_CONTROL_MGR.get_control_info();
+    let _ = app.emit("computer-control-updated", info.clone());
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn wake_word_get_status() -> Result<voice::wake_word::WakeWordStatus, String> {
+    Ok(voice::wake_word::GLOBAL_WAKE_WORD_SVC.get_status())
+}
+
+#[tauri::command]
+pub fn wake_word_set_enabled(
+    enabled: bool,
+    db: State<'_, db::DbState>,
+) -> Result<voice::wake_word::WakeWordStatus, String> {
+    if let Ok(conn) = db.conn.lock() {
+        let _ = db::save_setting(&conn, "wakeWordEnabled", if enabled { "true" } else { "false" });
+    }
+    Ok(voice::wake_word::GLOBAL_WAKE_WORD_SVC.set_enabled(enabled))
+}
+
+#[tauri::command]
+pub fn awareness_get_status() -> Result<awareness::AwarenessStatus, String> {
+    Ok(awareness::GLOBAL_AWARENESS_SVC.get_status())
+}
+
+#[tauri::command]
+pub fn awareness_set_enabled(
+    enabled: bool,
+    db: State<'_, db::DbState>,
+) -> Result<awareness::AwarenessStatus, String> {
+    if let Ok(conn) = db.conn.lock() {
+        let _ = db::save_setting(&conn, "proactiveAwarenessEnabled", if enabled { "true" } else { "false" });
+    }
+    Ok(awareness::GLOBAL_AWARENESS_SVC.set_enabled(enabled))
+}
+
+#[tauri::command]
+pub fn agent_town_get_state() -> Result<agents::AgentTownState, String> {
+    agents::agent_town_get_state()
+}
+
+#[tauri::command]
+pub async fn agent_town_start_mission(
+    goal: String,
+    app: tauri::AppHandle,
+) -> Result<agents::AgentTownState, String> {
+    agents::agent_town_start_mission(app, goal).await
+}
+
+#[tauri::command]
+pub async fn agent_town_send_message(
+    agent_id: String,
+    message: String,
+    app: tauri::AppHandle,
+) -> Result<agents::AgentTownState, String> {
+    agents::agent_town_send_message(app, agent_id, message).await
+}
+
+#[tauri::command]
+pub fn agent_town_stop_mission(app: tauri::AppHandle) -> Result<agents::AgentTownState, String> {
+    agents::agent_town_stop_mission(app)
 }
 
 #[tauri::command]
@@ -619,6 +752,8 @@ pub fn run() {
             crate::cef::scheme::set_command_dispatcher(std::sync::Arc::new(move |cmd, args| {
                 core_dispatch.dispatch(cmd, args)
             }));
+            crate::voice::wake_word::start_wake_word_watcher(app.handle().clone());
+            crate::awareness::start_proactive_watcher(app.handle().clone());
             Ok(())
         })
         .on_window_event(|_window, event| match event {
@@ -677,6 +812,18 @@ pub fn run() {
             browser_control::browser_resume_ai_control,
             browser_control::browser_get_tab_control_info,
             browser_control::browser_get_all_tab_controls,
+            computer_get_control_info,
+            computer_pause_ai_control,
+            computer_resume_ai_control,
+            computer_release_ai_control,
+            wake_word_get_status,
+            wake_word_set_enabled,
+            awareness_get_status,
+            awareness_set_enabled,
+            agent_town_get_state,
+            agent_town_start_mission,
+            agent_town_send_message,
+            agent_town_stop_mission,
             browser_storage::browser_history_add,
             browser_storage::browser_history_get_recent,
             browser_storage::browser_history_search,
@@ -832,7 +979,11 @@ pub fn run() {
             voice_list_devices,
             voice_set_input_device,
             voice_set_output_device,
-            voice_get_device_status
+            voice_get_device_status,
+            skills_list,
+            skills_save,
+            skills_toggle,
+            skills_delete
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

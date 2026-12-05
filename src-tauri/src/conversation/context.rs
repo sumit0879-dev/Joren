@@ -139,7 +139,7 @@ impl ContextAssembler {
             - Host Platform: {} ({})\n\
             - Browser Engine: CEF Chromium embedded runtime\n\
             - Storage: Local SQLite database + LanceDB semantic vector store (fully offline)\n\
-            - Programmatic Self-Control: You have built-in programmatic tools to control the application internally without moving the user's mouse cursor (`joren.navigate_view`, `joren.open_browser_url`, `joren.switch_browser_tab`, `joren.get_runtime_status`, `joren.get_capabilities`). When the user asks you to open a website, switch to the browser, or navigate views, use these tools directly.\n\
+            - Programmatic Self-Control: You have built-in programmatic tools to control the application internally without moving the user's mouse cursor (`joren.navigate_view`, `joren.open_browser_url`, `joren.switch_browser_tab`, `joren.show_visual`, `joren.list_skills`, `joren.read_skill`, `joren.get_runtime_status`, `joren.get_capabilities`). When the user asks you to open a website, switch to the browser, or navigate views, use these tools directly. Use `joren.show_visual` to render rich HTML widgets, charts, tables, or cards in Visual Hub.\n\
             - Transparency: Local database and vector storage are 100% offline. Local GGUF inference via llama-server is offline; external cloud providers and web browsing require network access.",
             version, os, arch
         ));
@@ -149,6 +149,11 @@ impl ContextAssembler {
                 "\n\n[Runtime Identity Grounding]: You are executing on provider '{}' with model '{}'. When asked about your model, architecture, or provider, state this accurately.",
                 prov, model
             ));
+        }
+
+        let skills_prompt = crate::skills::build_active_skills_prompt("");
+        if !skills_prompt.is_empty() {
+            sys.push_str(&skills_prompt);
         }
 
         sys

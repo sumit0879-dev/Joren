@@ -59,6 +59,7 @@ struct TabRec {
     url: String,
     title: String,
     browser: usize,
+    browser_id: i32,
     hwnd: isize,
     created_at: i64,
     profile_id: String,
@@ -68,6 +69,11 @@ struct TabRec {
     zoom_level: f64,
     is_internal: bool,
     is_pending_creation: bool,
+    is_loading: bool,
+    can_go_back: bool,
+    can_go_forward: bool,
+    history_stack: Vec<String>,
+    history_index: usize,
 }
 
 struct TabState {
@@ -186,18 +192,22 @@ fn tab_nav_caps(browser_ptr: usize) -> (bool, bool, bool) {
 }
 
 fn tab_json(tab: &TabRec, active: bool, visible: bool) -> serde_json::Value {
-    let (can_back, can_fwd, is_loading) = if tab.browser != 0 {
+    let (cef_back, cef_fwd, cef_loading) = if tab.browser != 0 {
         tab_nav_caps(tab.browser)
     } else {
         (false, false, tab.is_pending_creation)
     };
+    let stack_back = tab.history_index > 0;
+    let stack_fwd = tab.history_index + 1 < tab.history_stack.len();
+    let can_back = if tab.is_internal { stack_back } else { cef_back || stack_back || tab.can_go_back };
+    let can_fwd = if tab.is_internal { stack_fwd } else { cef_fwd || stack_fwd || tab.can_go_forward };
     serde_json::json!({
         "id": tab.id,
         "label": format!("joren_tab_{}", tab.id),
         "url": tab.url,
         "title": if tab.title.is_empty() { "New Tab" } else { tab.title.as_str() },
         "is_active": active,
-        "is_loading": is_loading || tab.is_pending_creation,
+        "is_loading": cef_loading || tab.is_loading || tab.is_pending_creation,
         "can_go_back": can_back,
         "can_go_forward": can_fwd,
         "created_at": tab.created_at,
@@ -208,6 +218,14 @@ fn tab_json(tab: &TabRec, active: bool, visible: bool) -> serde_json::Value {
         "is_visible": visible,
         "is_internal": tab.is_internal,
     })
+}
+
+fn emit_browser_state_snapshot() {
+    if let Ok(snapshot) = get_state() {
+        if let Ok(payload) = serde_json::to_string(&snapshot) {
+            super::dispatch_event_to_browser("browser-state-updated", &payload);
+        }
+    }
 }
 
 fn bounds_from(value: Option<&serde_json::Value>) -> cef_rect_t {
@@ -398,15 +416,40 @@ unsafe fn exec_js(browser: *mut _cef_browser_t, script: &str) -> Result<(), Stri
 }
 
 pub fn extract_title_from_url(url: &str) -> Option<String> {
-    if url.starts_with("data:text/html") {
-        if let Some(start) = url.find("<title>") {
-            let rest = &url[start + 7..];
+    let trimmed = url.trim();
+    if trimmed == "about:blank" || trimmed == "joren://newtab" {
+        return Some("New Tab".to_string());
+    }
+    if trimmed.starts_with("data:text/html") {
+        if let Some(start) = trimmed.find("<title>") {
+            let rest = &trimmed[start + 7..];
             if let Some(end) = rest.find("</title>") {
                 return Some(rest[..end].to_string());
             }
         }
+        return None;
+    }
+    if let Some(stripped) = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://")) {
+        let no_query = stripped.split(&['?', '#'][..]).next().unwrap_or(stripped).trim_end_matches('/');
+        if let Some(last_seg) = no_query.rsplit('/').next().filter(|s| !s.is_empty() && no_query.contains('/')) {
+            return Some(last_seg.to_string());
+        }
+        if !no_query.is_empty() {
+            return Some(no_query.to_string());
+        }
     }
     None
+}
+
+unsafe fn find_tab_idx_by_browser(tabs: &[TabRec], browser: *mut _cef_browser_t) -> Option<usize> {
+    let bid = super::browser_identifier(browser);
+    if bid != -1 {
+        if let Some(pos) = tabs.iter().position(|t| t.browser_id == bid) {
+            return Some(pos);
+        }
+    }
+    let ptr = browser as usize;
+    tabs.iter().position(|t| t.browser == ptr)
 }
 
 /// Called from the lifespan handler. Returns true when the browser is a website tab.
@@ -417,9 +460,11 @@ pub unsafe fn claim_created_browser(browser: *mut _cef_browser_t, hwnd: isize) -
     };
     retain_browser(browser);
     let url = browser_url(browser);
+    let bid = super::browser_identifier(browser);
     let mut guard = state().lock().unwrap();
     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == id) {
         tab.browser = browser as usize;
+        tab.browser_id = bid;
         tab.hwnd = hwnd;
         tab.is_pending_creation = false;
         if !url.is_empty() {
@@ -439,7 +484,8 @@ pub unsafe fn claim_created_browser(browser: *mut _cef_browser_t, hwnd: isize) -
                 ensure_devtools_observer_on_host(host);
             }
         }
-        log_startup("TAB", &format!("CEF tab '{id}' created hwnd={hwnd:#x} show={show}"));
+        emit_browser_state_snapshot();
+        log_startup("TAB", &format!("CEF tab '{id}' created bid={bid} hwnd={hwnd:#x} show={show}"));
     } else {
         drop(guard);
         release_browser(browser as usize);
@@ -451,19 +497,20 @@ pub unsafe fn note_closed(browser: *mut _cef_browser_t) -> bool {
     if browser.is_null() {
         return false;
     }
+    let bid = super::browser_identifier(browser);
     let ptr = browser as usize;
     let mut guard = state().lock().unwrap();
-    // 1. Check closing_tabs registry first (tabs whose close was initiated by Joren)
-    if let Some(pos) = guard.closing_tabs.iter().position(|t| t.browser == ptr) {
+    if let Some(pos) = guard.closing_tabs.iter().position(|t| (bid != -1 && t.browser_id == bid) || t.browser == ptr) {
         let tab = guard.closing_tabs.remove(pos);
+        let stored_ptr = tab.browser;
         drop(guard);
-        release_browser(ptr);
+        release_browser(stored_ptr);
         log_startup("TAB", &format!("CEF closing tab '{}' released OnBeforeClose", tab.id));
         return true;
     }
-    // 2. Check active tabs (tabs closed externally, e.g. via window.close())
-    if let Some(pos) = guard.tabs.iter().position(|t| t.browser == ptr) {
+    if let Some(pos) = find_tab_idx_by_browser(&guard.tabs, browser) {
         let tab = guard.tabs.remove(pos);
+        let stored_ptr = tab.browser;
         guard.closed_history.push_front((tab.id.clone(), tab.url.clone()));
         if guard.closed_history.len() > 30 {
             guard.closed_history.pop_back();
@@ -472,7 +519,8 @@ pub unsafe fn note_closed(browser: *mut _cef_browser_t) -> bool {
             guard.active_id = guard.tabs.last().map(|t| t.id.clone());
         }
         drop(guard);
-        release_browser(ptr);
+        release_browser(stored_ptr);
+        emit_browser_state_snapshot();
         log_startup("TAB", &format!("CEF tab '{}' closed externally", tab.id));
         true
     } else {
@@ -480,18 +528,67 @@ pub unsafe fn note_closed(browser: *mut _cef_browser_t) -> bool {
     }
 }
 
+pub fn note_loading_state(browser: *mut _cef_browser_t, is_loading: bool, can_go_back: bool, can_go_forward: bool) {
+    if browser.is_null() {
+        return;
+    }
+    let updated = {
+        let mut guard = state().lock().unwrap();
+        let pos = unsafe { find_tab_idx_by_browser(&guard.tabs, browser) };
+        if let Some(i) = pos {
+            let tab = &mut guard.tabs[i];
+            tab.is_loading = is_loading;
+            tab.can_go_back = can_go_back;
+            tab.can_go_forward = can_go_forward;
+            true
+        } else {
+            false
+        }
+    };
+    if updated {
+        emit_browser_state_snapshot();
+    }
+}
+
+pub fn note_title_change(browser: *mut _cef_browser_t, title: String) {
+    if browser.is_null() || title.trim().is_empty() {
+        return;
+    }
+    let updated = {
+        let mut guard = state().lock().unwrap();
+        let pos = unsafe { find_tab_idx_by_browser(&guard.tabs, browser) };
+        if let Some(i) = pos {
+            guard.tabs[i].title = title;
+            true
+        } else {
+            false
+        }
+    };
+    if updated {
+        emit_browser_state_snapshot();
+    }
+}
+
 pub fn note_navigation(browser: *mut _cef_browser_t, url: String) {
     if browser.is_null() || url.is_empty() {
         return;
     }
-    let ptr = browser as usize;
     let (tab_id, title) = {
         let mut guard = state().lock().unwrap();
-        if let Some(tab) = guard.tabs.iter_mut().find(|t| t.browser == ptr) {
+        let pos = unsafe { find_tab_idx_by_browser(&guard.tabs, browser) };
+        if let Some(i) = pos {
+            let tab = &mut guard.tabs[i];
             tab.url = url.clone();
             tab.is_internal = is_allowed_internal_url(&url);
-            if let Some(extracted) = extract_title_from_url(&url) {
-                tab.title = extracted;
+            if tab.history_stack.get(tab.history_index).map(|u| u != &url).unwrap_or(true) {
+                tab.history_stack.truncate(tab.history_index + 1);
+                tab.history_stack.push(url.clone());
+                tab.history_index = tab.history_stack.len().saturating_sub(1);
+            }
+            if tab.title.is_empty() {
+                if let Some(extracted) = extract_title_from_url(&url) {
+                    tab.title = extracted;
+                }
             }
             (Some(tab.id.clone()), tab.title.clone())
         } else {
@@ -508,6 +605,7 @@ pub fn note_navigation(browser: *mut _cef_browser_t, url: String) {
                 let _ = crate::db::add_browser_history_entry(&conn, &url, display_title, Some(&tid));
             }
         }
+        emit_browser_state_snapshot();
     }
 }
 
@@ -533,6 +631,7 @@ fn create_tab_on_ui(id: String, url: String, bounds: cef_rect_t, profile_id: Str
                 url: url.clone(),
                 title: String::new(),
                 browser: 0,
+                browser_id: -1,
                 hwnd: 0,
                 created_at: now_ms(),
                 profile_id,
@@ -542,6 +641,11 @@ fn create_tab_on_ui(id: String, url: String, bounds: cef_rect_t, profile_id: Str
                 zoom_level: 1.0,
                 is_internal: false,
                 is_pending_creation: true,
+                is_loading: true,
+                can_go_back: false,
+                can_go_forward: false,
+                history_stack: vec![url.clone()],
+                history_index: 0,
             });
         }
         guard.active_id = Some(id.clone());
@@ -632,6 +736,7 @@ pub fn create_tab(args: &serde_json::Value) -> Result<serde_json::Value, String>
                 InternalRoute::Settings => "Settings".to_string(),
             },
             browser: 0,
+            browser_id: -1,
             hwnd: 0,
             created_at: now_ms(),
             profile_id: profile,
@@ -641,6 +746,11 @@ pub fn create_tab(args: &serde_json::Value) -> Result<serde_json::Value, String>
             zoom_level: 1.0,
             is_internal: true,
             is_pending_creation: false,
+            is_loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            history_stack: vec![canonical_url.to_string()],
+            history_index: 0,
         };
         guard.tabs.push(tab);
         guard.active_id = Some(id.clone());
@@ -690,6 +800,11 @@ pub fn navigate_tab(args: &serde_json::Value) -> Result<serde_json::Value, Strin
             let tab = guard.tabs.iter_mut().find(|t| t.id == id).ok_or(missing)?;
             tab.url = canonical_url.to_string();
             tab.is_internal = true;
+            if tab.history_stack.get(tab.history_index).map(|u| u != canonical_url).unwrap_or(true) {
+                tab.history_stack.truncate(tab.history_index + 1);
+                tab.history_stack.push(canonical_url.to_string());
+                tab.history_index = tab.history_stack.len().saturating_sub(1);
+            }
             tab.title = match route {
                 InternalRoute::NewTab => "New Tab".to_string(),
                 InternalRoute::History => "History".to_string(),
@@ -703,6 +818,7 @@ pub fn navigate_tab(args: &serde_json::Value) -> Result<serde_json::Value, Strin
             if hwnd != 0 {
                 place_hwnd(hwnd, bounds, false);
             }
+            emit_browser_state_snapshot();
             log_startup("TAB", &format!("Navigated tab '{id}' to internal route {canonical_url} (native HWND hidden)"));
             Ok(serde_json::Value::String(canonical_url.to_string()))
         })?;
@@ -723,6 +839,11 @@ pub fn navigate_tab(args: &serde_json::Value) -> Result<serde_json::Value, Strin
             let tab = guard.tabs.iter_mut().find(|t| t.id == id_clone).ok_or(missing)?;
             tab.url = url_clone.clone();
             tab.is_internal = false;
+            if tab.history_stack.get(tab.history_index).map(|u| u != &url_clone).unwrap_or(true) {
+                tab.history_stack.truncate(tab.history_index + 1);
+                tab.history_stack.push(url_clone.clone());
+                tab.history_index = tab.history_stack.len().saturating_sub(1);
+            }
             let needs_promotion = tab.browser == 0 && !tab.is_pending_creation;
             (tab.browser, tab.hwnd, tab.bounds, tab.profile_id.clone(), needs_promotion)
         };
@@ -747,19 +868,46 @@ pub fn navigate_tab(args: &serde_json::Value) -> Result<serde_json::Value, Strin
 }
 
 fn nav(id: String, which: &'static str) -> Result<serde_json::Value, String> {
-    run_on_ui(move || {
-        let missing = format!("Unknown tab '{id}'");
-        let ptr = state()
-            .lock()
-            .unwrap()
-            .tabs
-            .iter()
-            .find(|t| t.id == id)
-            .map(|t| t.browser)
-            .ok_or(missing)?;
-        unsafe { call_nav(ptr as *mut _cef_browser_t, which); }
+    let id_clone = id.clone();
+    let res = run_on_ui(move || {
+        let (ptr, is_internal, stack_target) = {
+            let mut guard = state().lock().unwrap();
+            let missing = format!("Unknown tab '{id}'");
+            let tab = guard.tabs.iter_mut().find(|t| t.id == id).ok_or(missing)?;
+            let mut target_url: Option<String> = None;
+            if which == "back" {
+                let cef_can_back = if tab.browser != 0 && !tab.is_internal {
+                    unsafe { (*(tab.browser as *mut _cef_browser_t)).can_go_back.map(|f| f(tab.browser as *mut _cef_browser_t) != 0).unwrap_or(false) }
+                } else {
+                    false
+                };
+                if !cef_can_back && tab.history_index > 0 {
+                    tab.history_index -= 1;
+                    target_url = tab.history_stack.get(tab.history_index).cloned();
+                }
+            } else if which == "forward" {
+                let cef_can_fwd = if tab.browser != 0 && !tab.is_internal {
+                    unsafe { (*(tab.browser as *mut _cef_browser_t)).can_go_forward.map(|f| f(tab.browser as *mut _cef_browser_t) != 0).unwrap_or(false) }
+                } else {
+                    false
+                };
+                if !cef_can_fwd && tab.history_index + 1 < tab.history_stack.len() {
+                    tab.history_index += 1;
+                    target_url = tab.history_stack.get(tab.history_index).cloned();
+                }
+            }
+            (tab.browser, tab.is_internal, target_url)
+        };
+
+        if let Some(ref url) = stack_target {
+            drop(navigate_tab(&serde_json::json!({ "tabId": id_clone, "url": url })));
+        } else if !is_internal && ptr != 0 {
+            unsafe { call_nav(ptr as *mut _cef_browser_t, which); }
+        }
+        emit_browser_state_snapshot();
         Ok(serde_json::json!({ "success": true, "action": which }))
-    })?
+    })?;
+    res
 }
 
 pub fn go_back(args: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -1930,7 +2078,6 @@ pub fn type_element(args: &serde_json::Value) -> Result<serde_json::Value, Strin
     let clear_first = args.get("clearFirst").and_then(|v| v.as_bool()).unwrap_or(true);
     let escaped_id = element_id.replace('\\', "\\\\").replace('\'', "\\'");
     let escaped_text = text.replace('\\', "\\\\").replace('\'', "\\'");
-    let clear_snippet = if clear_first { "t.value='';" } else { "" };
     let script = format!(
         r#"(function(){{
             var t = null;
@@ -1938,12 +2085,17 @@ pub fn type_element(args: &serde_json::Value) -> Result<serde_json::Value, Strin
             if (!t) {{ t = document.querySelector('[data-joren-eid="{escaped_id}"]') || document.getElementById('{escaped_id}'); }}
             if (!t) return {{ found: false }};
             t.focus();
-            {clear_snippet}
-            t.value += '{escaped_text}';
+            var nextVal = {clear_flag} ? '{escaped_text}' : ((t.value || '') + '{escaped_text}');
+            try {{
+                var proto = t.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+                if (setter && setter.set) {{ setter.set.call(t, nextVal); }} else {{ t.value = nextVal; }}
+            }} catch(_) {{ t.value = nextVal; }}
             t.dispatchEvent(new Event('input', {{ bubbles: true }}));
             t.dispatchEvent(new Event('change', {{ bubbles: true }}));
             return {{ found: true }};
-        }})()"#
+        }})()"#,
+        clear_flag = if clear_first { "true" } else { "false" }
     );
     let res = eval_script(&id, &script);
     match res {
@@ -2057,6 +2209,60 @@ pub fn scroll(args: &serde_json::Value) -> Result<serde_json::Value, String> {
 pub fn press_key(args: &serde_json::Value) -> Result<serde_json::Value, String> {
     let id = active_or(args)?;
     let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("Enter");
+    let vk: c_int = match key {
+        "Enter" | "Return" => 0x0D,
+        "Escape" | "Esc" => 0x1B,
+        "Tab" => 0x09,
+        "Backspace" => 0x08,
+        "Delete" => 0x2E,
+        "ArrowUp" => 0x26,
+        "ArrowDown" => 0x28,
+        "ArrowLeft" => 0x25,
+        "ArrowRight" => 0x27,
+        "Home" => 0x24,
+        "End" => 0x23,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "Space" | " " => 0x20,
+        _ => 0x0D,
+    };
+    let id_clone = id.clone();
+    let _ = run_on_ui(move || {
+        let ptr = state().lock().unwrap().tabs.iter().find(|t| t.id == id_clone).map(|t| t.browser).unwrap_or(0);
+        if ptr != 0 {
+            unsafe {
+                let b = ptr as *mut _cef_browser_t;
+                if let Some(gh) = (*b).get_host {
+                    let host = gh(b);
+                    if !host.is_null() {
+                        if let Some(send_key) = (*host).send_key_event {
+                            let mut ev_down: cef_key_event_t = std::mem::zeroed();
+                            ev_down.size = std::mem::size_of::<cef_key_event_t>();
+                            ev_down.type_ = cef_key_event_type_t::KEYEVENT_RAWKEYDOWN;
+                            ev_down.windows_key_code = vk;
+                            send_key(host, &ev_down);
+                            if vk == 0x0D || vk == 0x20 {
+                                let mut ev_ch: cef_key_event_t = std::mem::zeroed();
+                                ev_ch.size = std::mem::size_of::<cef_key_event_t>();
+                                ev_ch.type_ = cef_key_event_type_t::KEYEVENT_CHAR;
+                                ev_ch.windows_key_code = vk;
+                                ev_ch.character = vk as u16;
+                                send_key(host, &ev_ch);
+                            }
+                            let mut ev_up: cef_key_event_t = std::mem::zeroed();
+                            ev_up.size = std::mem::size_of::<cef_key_event_t>();
+                            ev_up.type_ = cef_key_event_type_t::KEYEVENT_KEYUP;
+                            ev_up.windows_key_code = vk;
+                            send_key(host, &ev_up);
+                        }
+                        if let Some(rel) = (*host).base.release {
+                            rel(&mut (*host).base);
+                        }
+                    }
+                }
+            }
+        }
+    });
     let escaped = key.replace('\\', "\\\\").replace('\'', "\\'");
     let _ = run_script(
         args,
@@ -2238,10 +2444,33 @@ pub fn zoom_reset(args: &serde_json::Value) -> Result<serde_json::Value, String>
 }
 
 pub fn find_in_page(args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let id = active_or(args)?;
     let query = args.get("query").or_else(|| args.get("text")).and_then(|v| v.as_str()).unwrap_or("");
+    let forward = args.get("forward").and_then(|v| v.as_bool()).unwrap_or(true);
+    let case_sensitive = args.get("caseSensitive").and_then(|v| v.as_bool()).unwrap_or(false);
     let escaped = query.replace('\\', "\\\\").replace('\'', "\\'");
-    let _ = run_script(args, format!("window.find('{escaped}');"));
-    Ok(serde_json::json!({ "success": true, "matches": 1 }))
+    let script = format!(
+        r#"(function(){{
+            var q='{escaped}'; if(!q) return {{match_found:false,matches_count:0,active_match_ordinal:0}};
+            var bodyText = document.body ? (document.body.innerText || '') : '';
+            var flags = {cs} ? 'g' : 'gi';
+            var rx = new RegExp(q.replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&'), flags);
+            var count = (bodyText.match(rx) || []).length;
+            var ok = window.find(q, {cs}, {back}, true);
+            return {{ match_found: ok || count > 0, matches_count: count, active_match_ordinal: count > 0 ? 1 : 0 }};
+        }})()"#,
+        cs = if case_sensitive { "true" } else { "false" },
+        back = if forward { "false" } else { "true" }
+    );
+    if let Ok(res) = eval_script(&id, &script) {
+        return Ok(serde_json::json!({
+            "success": true,
+            "match_found": res.get("match_found").and_then(|v| v.as_bool()).unwrap_or(false),
+            "matches_count": res.get("matches_count").and_then(|v| v.as_i64()).unwrap_or(0),
+            "active_match_ordinal": res.get("active_match_ordinal").and_then(|v| v.as_i64()).unwrap_or(0),
+        }));
+    }
+    Ok(serde_json::json!({ "success": true, "match_found": false, "matches_count": 0, "active_match_ordinal": 0 }))
 }
 
 pub fn clear_find(args: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -2256,6 +2485,13 @@ pub fn print_tab(args: &serde_json::Value) -> Result<serde_json::Value, String> 
 
 pub fn save_page_html(args: &serde_json::Value) -> Result<serde_json::Value, String> {
     let id = active_or(args)?;
+    if let Ok(res) = eval_script(&id, "document.documentElement ? document.documentElement.outerHTML : ''") {
+        if let Some(html) = res.as_str() {
+            if !html.is_empty() {
+                return Ok(serde_json::Value::String(html.to_string()));
+            }
+        }
+    }
     let guard = state().lock().unwrap();
     let tab = guard.tabs.iter().find(|t| t.id == id).ok_or("Tab not found")?;
     let html = format!("<!DOCTYPE html><html><head><title>{}</title></head><body><h1>{}</h1><p>{}</p></body></html>", tab.title, tab.title, tab.url);
@@ -2275,12 +2511,38 @@ pub fn open_link_tab(args: &serde_json::Value) -> Result<serde_json::Value, Stri
 
 pub fn reader_extract(args: &serde_json::Value) -> Result<serde_json::Value, String> {
     let id = active_or(args)?;
+    let script = r#"(function(){
+        var title = document.title || '';
+        var article = document.querySelector('article, main, [role="main"]') || document.body;
+        var text = article ? (article.innerText || '').trim() : '';
+        var paras = Array.from((article || document).querySelectorAll('h1,h2,h3,p,li')).map(function(el){
+            var tag = el.tagName.toLowerCase();
+            var content = (el.innerText || '').trim();
+            return content ? '<' + tag + '>' + content.replace(/</g,'&lt;') + '</' + tag + '>' : '';
+        }).filter(Boolean).slice(0, 120).join('');
+        return { title: title, content_html: paras || ('<p>' + text.slice(0, 8000) + '</p>'), text_content: text.slice(0, 20000), length: text.length };
+    })()"#;
+    if let Ok(res) = eval_script(&id, script) {
+        let title = res.get("title").and_then(|v| v.as_str()).unwrap_or("Reader Article").to_string();
+        let html = res.get("content_html").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let text = res.get("text_content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let length = res.get("length").and_then(|v| v.as_u64()).unwrap_or(0);
+        return Ok(serde_json::json!({
+            "title": if title.is_empty() { "Reader Article" } else { &title },
+            "byline": "Joren Reader",
+            "content": html,
+            "content_html": html,
+            "text_content": text,
+            "length": length
+        }));
+    }
     let guard = state().lock().unwrap();
     let tab = guard.tabs.iter().find(|t| t.id == id).ok_or("Tab not found")?;
     Ok(serde_json::json!({
         "title": if tab.title.is_empty() { "Reader Article" } else { &tab.title },
         "byline": "Joren Reader",
         "content": format!("<p>{}</p>", tab.url),
+        "content_html": format!("<p>{}</p>", tab.url),
         "text_content": tab.url.clone(),
         "length": tab.url.len()
     }))
@@ -2298,4 +2560,445 @@ pub fn reader_mode_exit(args: &serde_json::Value) -> Result<serde_json::Value, S
 
 pub fn reader_mode_get(args: &serde_json::Value) -> Result<serde_json::Value, String> {
     reader_extract(args)
+}
+
+/// Unified dispatcher for the 22 extended Playwright-parity CDP/DOM browser tools.
+pub fn execute_playwright_op(
+    op: &str,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let tid = if let Some(t) = args.get("tab_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        t.to_string()
+    } else {
+        active_or(args)?
+    };
+
+    match op {
+        "snapshot" => {
+            let max_elems = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(120).min(300);
+            let script = format!(
+                r#"(function(){{
+                    var els = Array.from(document.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="link"],[role="textbox"],h1,h2,h3,form'));
+                    var list = els.slice(0, {limit}).map(function(el, i){{
+                        var r = el.getBoundingClientRect();
+                        return {{
+                            index: i,
+                            tag: el.tagName.toLowerCase(),
+                            role: el.getAttribute('role') || '',
+                            id: el.id || '',
+                            name: el.getAttribute('name') || '',
+                            type: el.getAttribute('type') || '',
+                            text: (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 120),
+                            href: el.getAttribute('href') || '',
+                            visible: r.width > 0 && r.height > 0,
+                            rect: {{ x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }}
+                        }};
+                    }});
+                    return {{
+                        url: location.href,
+                        title: document.title,
+                        viewport: {{ width: window.innerWidth, height: window.innerHeight, scrollX: window.scrollX, scrollY: window.scrollY }},
+                        element_count: list.length,
+                        elements: list
+                    }};
+                }})()"#,
+                limit = max_elems
+            );
+            eval_script(&tid, &script)
+        }
+
+        "get_html" => {
+            if let Some(sel) = args.get("selector").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
+                let script = format!(
+                    "(function(){{ var el = document.querySelector({}); return {{ found: !!el, html: el ? el.outerHTML : null }}; }})()",
+                    sel_json
+                );
+                eval_script(&tid, &script)
+            } else {
+                let html = eval_script(&tid, "document.documentElement ? document.documentElement.outerHTML : ''")?;
+                Ok(serde_json::json!({ "found": true, "html": html }))
+            }
+        }
+
+        "extract_text" => {
+            let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(20000);
+            let sel_json = args
+                .get("selector")
+                .and_then(|v| v.as_str())
+                .map(|s| serde_json::to_string(s).unwrap_or_else(|_| "null".to_string()))
+                .unwrap_or_else(|| "null".to_string());
+            let script = format!(
+                "(function(){{ var s={sel}; var el=s ? document.querySelector(s) : document.body; var t=el ? (el.innerText || el.textContent || '') : ''; return {{ found: !!el, text: t.slice(0, {cap}), total_length: t.length }}; }})()",
+                sel = sel_json,
+                cap = max_chars
+            );
+            eval_script(&tid, &script)
+        }
+
+        "query_selector" => {
+            let sel = args.get("selector").and_then(|v| v.as_str()).ok_or("Missing 'selector'")?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25).min(100);
+            let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
+            let script = format!(
+                r#"(function(){{
+                    var items = Array.from(document.querySelectorAll({sel})).slice(0, {limit}).map(function(el){{
+                        var r = el.getBoundingClientRect();
+                        return {{
+                            tag: el.tagName.toLowerCase(),
+                            id: el.id || '',
+                            className: String(el.className || ''),
+                            text: (el.innerText || el.value || '').trim().slice(0, 200),
+                            href: el.getAttribute('href') || '',
+                            visible: r.width > 0 && r.height > 0,
+                            rect: {{ x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }}
+                        }};
+                    }});
+                    return {{ count: items.length, matches: items }};
+                }})()"#,
+                sel = sel_json,
+                limit = limit
+            );
+            eval_script(&tid, &script)
+        }
+
+        "execute_script" => {
+            let script = args.get("script").and_then(|v| v.as_str()).ok_or("Missing 'script'")?;
+            let result = eval_script(&tid, script)?;
+            Ok(serde_json::json!({ "success": true, "result": result }))
+        }
+
+        "hover" => {
+            let sel = args
+                .get("selector")
+                .or_else(|| args.get("element_id"))
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'selector' or 'element_id'")?;
+            let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
+            let script = format!(
+                r#"(function(){{
+                    var q = {sel};
+                    var el = document.querySelector(q) || document.getElementById(q) || document.querySelector('[data-joren-id="' + q + '"]');
+                    if (!el) return null;
+                    el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                    var r = el.getBoundingClientRect();
+                    el.dispatchEvent(new MouseEvent('mouseover', {{ bubbles: true }}));
+                    el.dispatchEvent(new MouseEvent('mouseenter', {{ bubbles: false }}));
+                    return {{ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }};
+                }})()"#,
+                sel = sel_json
+            );
+            let coords = eval_script(&tid, &script)?;
+            if let (Some(x), Some(y)) = (
+                coords.get("x").and_then(|v| v.as_i64()),
+                coords.get("y").and_then(|v| v.as_i64()),
+            ) {
+                let _ = send_devtools_cmd(
+                    &tid,
+                    "Input.dispatchMouseEvent",
+                    serde_json::json!({ "type": "mouseMoved", "x": x, "y": y }),
+                    2000,
+                );
+                Ok(serde_json::json!({ "success": true, "hovered": sel, "x": x, "y": y }))
+            } else {
+                Err(format!("Element '{}' not found for hover", sel))
+            }
+        }
+
+        "scroll_into_view" => {
+            let sel = args
+                .get("selector")
+                .or_else(|| args.get("element_id"))
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'selector'")?;
+            let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
+            let script = format!(
+                r#"(function(){{
+                    var q = {sel};
+                    var el = document.querySelector(q) || document.getElementById(q);
+                    if (!el) return {{ found: false }};
+                    el.scrollIntoView({{ behavior: 'smooth', block: 'center', inline: 'center' }});
+                    return {{ found: true }};
+                }})()"#,
+                sel = sel_json
+            );
+            eval_script(&tid, &script)
+        }
+
+        "highlight" => {
+            let sel = args.get("selector").and_then(|v| v.as_str()).ok_or("Missing 'selector'")?;
+            let ms = args.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(2000).min(10000);
+            let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
+            let script = format!(
+                r#"(function(){{
+                    var els = Array.from(document.querySelectorAll({sel})).slice(0, 20);
+                    els.forEach(function(el){{
+                        var prev = el.style.outline;
+                        el.style.outline = '3px solid #22d3ee';
+                        setTimeout(function(){{ el.style.outline = prev; }}, {ms});
+                    }});
+                    return {{ highlighted: els.length }};
+                }})()"#,
+                sel = sel_json,
+                ms = ms
+            );
+            eval_script(&tid, &script)
+        }
+
+        "fill_form" => {
+            let fields = args.get("fields").ok_or("Missing 'fields'")?;
+            let fields_json = serde_json::to_string(fields).unwrap_or_else(|_| "[]".to_string());
+            let script = format!(
+                r#"(function(){{
+                    var input = {fields};
+                    var pairs = Array.isArray(input) ? input : Object.keys(input).map(function(k){{ return {{ selector: k, value: String(input[k]) }}; }});
+                    var filled = [];
+                    var skipped = [];
+                    pairs.forEach(function(item){{
+                        var sel = item.selector;
+                        var el = document.querySelector(sel) || document.getElementById(sel);
+                        if (!el) {{ skipped.push({{ selector: sel, reason: 'not_found' }}); return; }}
+                        var t = (el.getAttribute('type') || '').toLowerCase();
+                        if (t === 'password') {{ skipped.push({{ selector: sel, reason: 'password_blocked' }}); return; }}
+                        var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                        var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+                        if (setter && setter.set) setter.set.call(el, item.value);
+                        else el.value = item.value;
+                        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                        filled.push(sel);
+                    }});
+                    return {{ filled: filled, skipped: skipped }};
+                }})()"#,
+                fields = fields_json
+            );
+            eval_script(&tid, &script)
+        }
+
+        "drag_drop" => {
+            let src = args.get("source_selector").and_then(|v| v.as_str()).ok_or("Missing 'source_selector'")?;
+            let dst = args.get("target_selector").and_then(|v| v.as_str()).ok_or("Missing 'target_selector'")?;
+            let src_json = serde_json::to_string(src).unwrap_or_else(|_| "\"\"".to_string());
+            let dst_json = serde_json::to_string(dst).unwrap_or_else(|_| "\"\"".to_string());
+            let script = format!(
+                r#"(function(){{
+                    var s = document.querySelector({src});
+                    var d = document.querySelector({dst});
+                    if (!s || !d) return {{ ok: false }};
+                    var sr = s.getBoundingClientRect();
+                    var dr = d.getBoundingClientRect();
+                    return {{
+                        ok: true,
+                        sx: Math.round(sr.left + sr.width/2),
+                        sy: Math.round(sr.top + sr.height/2),
+                        dx: Math.round(dr.left + dr.width/2),
+                        dy: Math.round(dr.top + dr.height/2)
+                    }};
+                }})()"#,
+                src = src_json,
+                dst = dst_json
+            );
+            let pts = eval_script(&tid, &script)?;
+            if pts.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                return Err("Source or target element not found for drag_drop".to_string());
+            }
+            let sx = pts["sx"].as_i64().unwrap_or(0);
+            let sy = pts["sy"].as_i64().unwrap_or(0);
+            let dx = pts["dx"].as_i64().unwrap_or(0);
+            let dy = pts["dy"].as_i64().unwrap_or(0);
+            let _ = send_devtools_cmd(&tid, "Input.dispatchMouseEvent", serde_json::json!({"type":"mousePressed","x":sx,"y":sy,"button":"left","clickCount":1}), 2000);
+            let _ = send_devtools_cmd(&tid, "Input.dispatchMouseEvent", serde_json::json!({"type":"mouseMoved","x":(sx+dx)/2,"y":(sy+dy)/2,"button":"left"}), 2000);
+            let _ = send_devtools_cmd(&tid, "Input.dispatchMouseEvent", serde_json::json!({"type":"mouseMoved","x":dx,"y":dy,"button":"left"}), 2000);
+            let _ = send_devtools_cmd(&tid, "Input.dispatchMouseEvent", serde_json::json!({"type":"mouseReleased","x":dx,"y":dy,"button":"left","clickCount":1}), 2000);
+            Ok(serde_json::json!({ "success": true, "from": { "x": sx, "y": sy }, "to": { "x": dx, "y": dy } }))
+        }
+
+        "upload_file" => {
+            let sel = args.get("selector").and_then(|v| v.as_str()).ok_or("Missing 'selector'")?;
+            let path = args.get("file_path").and_then(|v| v.as_str()).ok_or("Missing 'file_path'")?;
+            if !std::path::Path::new(path).exists() {
+                return Err(format!("Local file does not exist: {}", path));
+            }
+            let doc = send_devtools_cmd(&tid, "DOM.getDocument", serde_json::json!({ "depth": 0 }), 3000)?;
+            let root_id = doc
+                .pointer("/root/nodeId")
+                .and_then(|v| v.as_i64())
+                .ok_or("Failed to obtain DOM root nodeId")?;
+            let q = send_devtools_cmd(&tid, "DOM.querySelector", serde_json::json!({ "nodeId": root_id, "selector": sel }), 3000)?;
+            let node_id = q
+                .get("nodeId")
+                .and_then(|v| v.as_i64())
+                .filter(|&id| id > 0)
+                .ok_or_else(|| format!("File input '{}' not found", sel))?;
+            send_devtools_cmd(&tid, "DOM.setFileInputFiles", serde_json::json!({ "nodeId": node_id, "files": [path] }), 3000)?;
+            Ok(serde_json::json!({ "success": true, "selector": sel, "file_path": path }))
+        }
+
+        "handle_dialog" => {
+            let accept = args.get("accept").and_then(|v| v.as_bool()).unwrap_or(true);
+            let prompt_text = args.get("prompt_text").and_then(|v| v.as_str());
+            let mut params = serde_json::json!({ "accept": accept });
+            if let Some(pt) = prompt_text {
+                params["promptText"] = serde_json::Value::String(pt.to_string());
+            }
+            let res = send_devtools_cmd(&tid, "Page.handleJavaScriptDialog", params, 3000);
+            Ok(serde_json::json!({ "success": res.is_ok(), "accept": accept }))
+        }
+
+        "save_pdf" => {
+            let filename = args
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("joren_page_export.pdf");
+            let clean_name = std::path::Path::new(filename)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("joren_page_export.pdf");
+            let pdf_res = send_devtools_cmd(
+                &tid,
+                "Page.printToPDF",
+                serde_json::json!({ "printBackground": true }),
+                12000,
+            )?;
+            let b64 = pdf_res
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or("CDP printToPDF returned no PDF data")?;
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("Failed decoding PDF base64: {}", e))?;
+            let downloads = std::env::var_os("USERPROFILE")
+                .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+                .unwrap_or_else(std::env::temp_dir);
+            let _ = std::fs::create_dir_all(&downloads);
+            let dest = downloads.join(clean_name);
+            std::fs::write(&dest, &bytes).map_err(|e| format!("Failed writing PDF: {}", e))?;
+            Ok(serde_json::json!({
+                "success": true,
+                "saved_path": dest.to_string_lossy(),
+                "bytes": bytes.len()
+            }))
+        }
+
+        "get_cookies" => {
+            let mut params = serde_json::json!({});
+            if let Some(url) = args.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                params["urls"] = serde_json::json!([url]);
+            }
+            send_devtools_cmd(&tid, "Network.getCookies", params, 3000)
+        }
+
+        "set_cookie" => {
+            let name = args.get("name").and_then(|v| v.as_str()).ok_or("Missing 'name'")?;
+            let value = args.get("value").and_then(|v| v.as_str()).ok_or("Missing 'value'")?;
+            let mut params = serde_json::json!({ "name": name, "value": value });
+            if let Some(u) = args.get("url").and_then(|v| v.as_str()) {
+                params["url"] = serde_json::json!(u);
+            }
+            if let Some(d) = args.get("domain").and_then(|v| v.as_str()) {
+                params["domain"] = serde_json::json!(d);
+            }
+            if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+                params["path"] = serde_json::json!(p);
+            }
+            send_devtools_cmd(&tid, "Network.setCookie", params, 3000)
+        }
+
+        "clear_cookies" => {
+            send_devtools_cmd(&tid, "Network.clearBrowserCookies", serde_json::json!({}), 3000)?;
+            Ok(serde_json::json!({ "success": true, "cleared": true }))
+        }
+
+        "get_storage" => {
+            let kind = args.get("storage_type").and_then(|v| v.as_str()).unwrap_or("local");
+            let obj = if kind == "session" { "sessionStorage" } else { "localStorage" };
+            let script = format!(
+                "(function(){{ var s = window.{obj}; var out = {{}}; for (var i=0;i<s.length;i++){{ var k=s.key(i); out[k]=s.getItem(k); }} return {{ storage_type: '{kind}', entries: out }}; }})()",
+                obj = obj,
+                kind = kind
+            );
+            eval_script(&tid, &script)
+        }
+
+        "set_storage" => {
+            let kind = args.get("storage_type").and_then(|v| v.as_str()).unwrap_or("local");
+            let key = args.get("key").and_then(|v| v.as_str()).ok_or("Missing 'key'")?;
+            let value = args.get("value").and_then(|v| v.as_str()).ok_or("Missing 'value'")?;
+            let obj = if kind == "session" { "sessionStorage" } else { "localStorage" };
+            let kj = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+            let vj = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+            let script = format!(
+                "(function(){{ window.{obj}.setItem({kj}, {vj}); return {{ success: true }}; }})()",
+                obj = obj,
+                kj = kj,
+                vj = vj
+            );
+            eval_script(&tid, &script)
+        }
+
+        "clear_storage" => {
+            let kind = args.get("storage_type").and_then(|v| v.as_str()).unwrap_or("local");
+            let obj = if kind == "session" { "sessionStorage" } else { "localStorage" };
+            let script = format!("(function(){{ window.{}.clear(); return {{ success: true, cleared: true }}; }})()", obj);
+            eval_script(&tid, &script)
+        }
+
+        "emulate_device" => {
+            if args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let _ = send_devtools_cmd(&tid, "Emulation.clearDeviceMetricsOverride", serde_json::json!({}), 2000);
+                return Ok(serde_json::json!({ "success": true, "reset": true }));
+            }
+            let width = args.get("width").and_then(|v| v.as_i64()).unwrap_or(390);
+            let height = args.get("height").and_then(|v| v.as_i64()).unwrap_or(844);
+            let mobile = args.get("mobile").and_then(|v| v.as_bool()).unwrap_or(width < 768);
+            let scale = args.get("scale").and_then(|v| v.as_f64()).unwrap_or(2.0);
+            let _ = send_devtools_cmd(
+                &tid,
+                "Emulation.setDeviceMetricsOverride",
+                serde_json::json!({
+                    "width": width,
+                    "height": height,
+                    "deviceScaleFactor": scale,
+                    "mobile": mobile
+                }),
+                3000,
+            )?;
+            Ok(serde_json::json!({ "success": true, "width": width, "height": height, "mobile": mobile }))
+        }
+
+        "emulate_media" => {
+            let color_scheme = args.get("color_scheme").and_then(|v| v.as_str()).unwrap_or("dark");
+            let media = args.get("media").and_then(|v| v.as_str()).unwrap_or("screen");
+            let _ = send_devtools_cmd(
+                &tid,
+                "Emulation.setEmulatedMedia",
+                serde_json::json!({
+                    "media": media,
+                    "features": [{ "name": "prefers-color-scheme", "value": color_scheme }]
+                }),
+                2000,
+            )?;
+            Ok(serde_json::json!({ "success": true, "media": media, "color_scheme": color_scheme }))
+        }
+
+        "set_offline" => {
+            let offline = args.get("offline").and_then(|v| v.as_bool()).unwrap_or(false);
+            let _ = send_devtools_cmd(
+                &tid,
+                "Network.emulateNetworkConditions",
+                serde_json::json!({
+                    "offline": offline,
+                    "latency": if offline { 0 } else { 20 },
+                    "downloadThroughput": if offline { 0 } else { -1 },
+                    "uploadThroughput": if offline { 0 } else { -1 }
+                }),
+                2000,
+            )?;
+            Ok(serde_json::json!({ "success": true, "offline": offline }))
+        }
+
+        other => Err(format!("Unsupported Playwright CEF operation '{}'", other)),
+    }
 }

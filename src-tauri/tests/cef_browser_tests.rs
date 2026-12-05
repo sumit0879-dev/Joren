@@ -26,16 +26,17 @@ fn test_scenario_1_navigation_and_url_validation() {
     assert!(!is_allowed_internal_url("https://www.google.com"));
     assert!(!is_allowed_internal_url("https://github.com/sumit0879-dev/Joren"));
 
-    // Allowed internal routes
-    assert!(is_allowed_internal_url("joren://app"));
-    assert!(is_allowed_internal_url("joren://app/"));
+    // Allowed internal routes (joren://app stays strictly privileged to the desktop shell)
+    assert!(is_allowed_internal_url("joren://newtab"));
+    assert!(is_allowed_internal_url("about:blank"));
     assert!(is_allowed_internal_url("joren://downloads"));
     assert!(is_allowed_internal_url("joren://history"));
     assert!(is_allowed_internal_url("joren://bookmarks"));
     assert!(is_allowed_internal_url("joren://settings"));
+    assert!(!is_allowed_internal_url("joren://app"));
 
     // Internal route matching
-    assert!(match_allowed_internal_route("joren://app").is_some());
+    assert!(match_allowed_internal_route("joren://newtab").is_some());
     assert!(match_allowed_internal_route("joren://downloads").is_some());
     assert!(match_allowed_internal_route("https://malicious.com").is_none());
 }

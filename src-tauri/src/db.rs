@@ -600,6 +600,26 @@ pub fn init_db_at(db_path: &PathBuf) -> Result<Connection> {
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN idempotency_key TEXT;", []);
     }
 
+    // Safe startup deduplication: remove duplicate rows sharing the same idempotency_key
+    // or consecutive identical fallback rows saved within the same turn/timestamp.
+    let _ = conn.execute(
+        "DELETE FROM messages WHERE idempotency_key IS NOT NULL AND id NOT IN (
+            SELECT MIN(id) FROM messages WHERE idempotency_key IS NOT NULL GROUP BY session_id, idempotency_key
+        );",
+        [],
+    );
+    let _ = conn.execute(
+        "DELETE FROM messages WHERE id IN (
+            SELECT m2.id FROM messages m1
+            JOIN messages m2 ON m2.session_id = m1.session_id
+             AND m2.role = m1.role
+             AND m2.text = m1.text
+             AND COALESCE(m2.time, '') = COALESCE(m1.time, '')
+             AND m2.id = (SELECT MIN(m3.id) FROM messages m3 WHERE m3.session_id = m1.session_id AND m3.id > m1.id)
+        );",
+        [],
+    );
+
     let _ = conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_idempotency ON messages(session_id, idempotency_key);",
         [],
@@ -834,6 +854,19 @@ pub fn save_session_message_idempotent(
             params![session_id, role, text, time, key],
         )?;
     } else {
+        // Guard against consecutive duplicate saves with matching role/text/time
+        let last_match: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT role, text, COALESCE(time, '') FROM messages WHERE session_id=?1 ORDER BY id DESC LIMIT 1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        if let Some((lr, lt, ltm)) = last_match {
+            if lr == role && lt == text && ltm == time {
+                return Ok(());
+            }
+        }
         conn.execute(
             "INSERT INTO messages (session_id, role, text, time) VALUES (?1, ?2, ?3, ?4);",
             params![session_id, role, text, time],

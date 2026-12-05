@@ -883,9 +883,13 @@ export async function onChatChunk(callback: (chunk: string) => void): Promise<Un
 export async function onNavigateView(callback: (view: string) => void): Promise<UnlistenFn> {
   if (!isTauri()) return () => {};
   try {
-    return await listen<{ view: string }>('joren-navigate-view', (event) => {
-      if (event.payload?.view) {
-        callback(event.payload.view);
+    return await listen<{ view?: string } | string>('joren-navigate-view', (event) => {
+      const targetView =
+        typeof event.payload === 'string'
+          ? event.payload
+          : event.payload?.view;
+      if (targetView) {
+        callback(targetView);
       }
     });
   } catch {
@@ -897,6 +901,232 @@ export async function onModelProgress(callback: (msg: string) => void): Promise<
   if (!isTauri()) return () => {};
   try {
     return await listen<string>('model-progress', (event) => {
+      callback(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export interface ComputerControlInfo {
+  control_state: 'USER_CONTROLLED' | 'AI_CONTROLLED' | 'AI_PAUSED' | 'WAITING_FOR_APPROVAL' | 'TRANSITIONING';
+  last_transition: number;
+  ai_task_id?: string | null;
+  reason?: string | null;
+}
+
+export interface VisionStepUpdate {
+  taskId: string;
+  step: number;
+  maxSteps: number;
+  thought: string;
+  action: string;
+  goal: string;
+}
+
+export async function getComputerControlInfo(): Promise<ComputerControlInfo | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<ComputerControlInfo>('computer_get_control_info');
+  } catch {
+    return null;
+  }
+}
+
+export async function pauseAiComputerControl(reason?: string): Promise<ComputerControlInfo | null> {
+  if (!isTauri()) return null;
+  return await invoke<ComputerControlInfo>('computer_pause_ai_control', { reason });
+}
+
+export async function resumeAiComputerControl(): Promise<ComputerControlInfo | null> {
+  if (!isTauri()) return null;
+  return await invoke<ComputerControlInfo>('computer_resume_ai_control');
+}
+
+export async function releaseAiComputerControl(): Promise<ComputerControlInfo | null> {
+  if (!isTauri()) return null;
+  return await invoke<ComputerControlInfo>('computer_release_ai_control');
+}
+
+export async function onComputerControlUpdated(callback: (info: ComputerControlInfo) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  try {
+    return await listen<ComputerControlInfo>('computer-control-updated', (event) => {
+      callback(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function onVisionStepUpdated(callback: (step: VisionStepUpdate) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  try {
+    return await listen<VisionStepUpdate>('joren-computer-vision-step', (event) => {
+      callback(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export interface WakeWordEvent {
+  wakeWord: string;
+  transcript: string;
+  trailingCommand: string;
+  timestamp: number;
+}
+
+export interface WakeWordStatus {
+  enabled: boolean;
+  listening: boolean;
+  keyword: string;
+  last_triggered_ms?: number | null;
+  last_transcript?: string | null;
+  error?: string | null;
+}
+
+export interface ProactiveHint {
+  id: string;
+  category: string;
+  title: string;
+  message: string;
+  suggested_prompt: string;
+  app_name: string;
+  timestamp_ms: number;
+}
+
+export interface AwarenessStatus {
+  enabled: boolean;
+  active_app?: string | null;
+  active_title?: string | null;
+  idle_seconds: number;
+  quiet_reason?: string | null;
+  last_hint?: ProactiveHint | null;
+}
+
+export async function getWakeWordStatus(): Promise<WakeWordStatus | null> {
+  if (!isTauri()) return null;
+  return await invoke<WakeWordStatus>('wake_word_get_status');
+}
+
+export async function setWakeWordEnabled(enabled: boolean): Promise<WakeWordStatus | null> {
+  if (!isTauri()) return null;
+  return await invoke<WakeWordStatus>('wake_word_set_enabled', { enabled });
+}
+
+export async function onWakeWord(callback: (evt: WakeWordEvent) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  try {
+    return await listen<WakeWordEvent>('joren-wake-word', (event) => {
+      callback(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function getAwarenessStatus(): Promise<AwarenessStatus | null> {
+  if (!isTauri()) return null;
+  return await invoke<AwarenessStatus>('awareness_get_status');
+}
+
+export async function setAwarenessEnabled(enabled: boolean): Promise<AwarenessStatus | null> {
+  if (!isTauri()) return null;
+  return await invoke<AwarenessStatus>('awareness_set_enabled', { enabled });
+}
+
+export async function onProactiveHint(callback: (hint: ProactiveHint) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  try {
+    return await listen<ProactiveHint>('joren-proactive-hint', (event) => {
+      callback(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export interface TownAgent {
+  id: string;
+  name: string;
+  role: string;
+  specialty: string;
+  accent: string;
+  status: string;
+  x: number;
+  y: number;
+  target_x: number;
+  target_y: number;
+  desk_x: number;
+  desk_y: number;
+  current_task?: string | null;
+  bubble_text?: string | null;
+  last_thought?: string | null;
+  tasks_completed: number;
+}
+
+export interface TownTask {
+  id: string;
+  title: string;
+  assigned_to: string;
+  status: string;
+  output?: string | null;
+  updated_at_ms: number;
+}
+
+export interface TownMessage {
+  id: string;
+  from_agent: string;
+  to_agent?: string | null;
+  kind: string;
+  content: string;
+  timestamp_ms: number;
+}
+
+export interface TownArtifact {
+  id: string;
+  title: string;
+  kind: string;
+  author_agent: string;
+  content: string;
+  created_at_ms: number;
+}
+
+export interface AgentTownState {
+  mission_id?: string | null;
+  goal?: string | null;
+  status: string;
+  phase: string;
+  progress_pct: number;
+  agents: TownAgent[];
+  tasks: TownTask[];
+  messages: TownMessage[];
+  artifacts: TownArtifact[];
+  final_summary?: string | null;
+}
+
+export async function getAgentTownState(): Promise<AgentTownState | null> {
+  if (!isTauri()) return null;
+  return await invoke<AgentTownState>('agent_town_get_state');
+}
+
+export async function startAgentTownMission(goal: string): Promise<AgentTownState> {
+  return await invoke<AgentTownState>('agent_town_start_mission', { goal });
+}
+
+export async function sendAgentTownMessage(agentId: string, message: string): Promise<AgentTownState> {
+  return await invoke<AgentTownState>('agent_town_send_message', { agentId, message });
+}
+
+export async function stopAgentTownMission(): Promise<AgentTownState> {
+  return await invoke<AgentTownState>('agent_town_stop_mission');
+}
+
+export async function onAgentTownUpdated(callback: (state: AgentTownState) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  try {
+    return await listen<AgentTownState>('joren-agent-town-update', (event) => {
       callback(event.payload);
     });
   } catch {

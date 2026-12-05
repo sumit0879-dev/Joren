@@ -404,7 +404,7 @@ pub fn plugin_whatsapp(number: &str, message: &str) -> String {
 #[command]
 pub fn plugin_gmail(email: &str, message: &str) -> String {
     let url = format!(
-        "mailto:{}?subject=Message from E.D.I.T.H. AI&body={}",
+        "mailto:{}?subject=Message from Joren AI&body={}",
         email,
         urlencoding::encode(message)
     );
