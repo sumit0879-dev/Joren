@@ -544,80 +544,88 @@ pub async fn agent_town_start_mission(
         move_agent_to(&app_bg, "architect", 150.0, 135.0, "working", Some("Monitoring team"));
 
         // Run the 3 specialists in parallel using tokio::join!
-        let run_specialist = |agent_id: &'static str, role_title: &'static str, prompt: String, desk_x: f32, desk_y: f32| {
-            let app_c = app_bg.clone();
-            let cancel_c = cancel.clone();
-            async move {
-                if cancel_c.is_cancelled() {
-                    return String::new();
-                }
-                move_agent_to(
-                    &app_c,
-                    agent_id,
-                    380.0,
-                    245.0,
-                    "walking",
-                    Some("Picking up brief..."),
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                move_agent_to(
-                    &app_c,
-                    agent_id,
-                    desk_x,
-                    desk_y,
-                    "working",
-                    Some("Executing specialist analysis..."),
-                );
-                update_agent_work(
-                    &app_c,
-                    agent_id,
-                    "working",
-                    Some(role_title),
-                    Some("Working..."),
-                    Some(&prompt),
-                );
-
-                let sys = format!(
-                    "You are a specialist agent ({}) inside Joren's Agent Town. Produce a tight, high-signal, factual Markdown section (5-8 bullets max) covering your exact specialty for this mission.",
-                    role_title
-                );
-                let result = run_agent_llm(&app_c, &sys, &prompt)
-                    .await
-                    .unwrap_or_else(|| {
-                        format!(
-                            "### {}\n- Evaluated objective `{}`\n- Prepared actionable local execution steps within {}\n- Ready for QA & Visual synthesis.",
-                            role_title, trimmed_goal, role_title
-                        )
-                    });
-
-                {
-                    let mut st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
-                    if let Some(t) = st.tasks.iter_mut().find(|t| t.assigned_to == agent_id) {
-                        t.status = "completed".to_string();
-                        t.output = Some(result.clone());
-                        t.updated_at_ms = now_ms();
-                    }
-                    if let Some(a) = st.agents.iter_mut().find(|a| a.id == agent_id) {
-                        a.tasks_completed += 1;
-                        a.status = "done".to_string();
-                        a.current_task = None;
-                        a.bubble_text = Some("Deliverable ready".to_string());
-                        a.last_thought = Some(result.clone());
-                    }
-                }
-                push_message(
-                    &app_c,
-                    agent_id,
-                    Some("architect"),
-                    "progress",
-                    format!("Completed {} deliverable.", role_title),
-                );
-                result
+        async fn run_specialist(
+            app_c: AppHandle,
+            cancel_c: CancellationToken,
+            mission_goal: String,
+            agent_id: &'static str,
+            role_title: &'static str,
+            prompt: String,
+            desk_x: f32,
+            desk_y: f32,
+        ) -> String {
+            if cancel_c.is_cancelled() {
+                return String::new();
             }
-        };
+            move_agent_to(
+                &app_c,
+                agent_id,
+                380.0,
+                245.0,
+                "walking",
+                Some("Picking up brief..."),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            move_agent_to(
+                &app_c,
+                agent_id,
+                desk_x,
+                desk_y,
+                "working",
+                Some("Executing specialist analysis..."),
+            );
+            update_agent_work(
+                &app_c,
+                agent_id,
+                "working",
+                Some(role_title),
+                Some("Working..."),
+                Some(&prompt),
+            );
+
+            let sys = format!(
+                "You are a specialist agent ({}) inside Joren's Agent Town. Produce a tight, high-signal, factual Markdown section (5-8 bullets max) covering your exact specialty for this mission.",
+                role_title
+            );
+            let result = run_agent_llm(&app_c, &sys, &prompt)
+                .await
+                .unwrap_or_else(|| {
+                    format!(
+                        "### {}\n- Evaluated objective `{}`\n- Prepared actionable local execution steps within {}\n- Ready for QA & Visual synthesis.",
+                        role_title, mission_goal, role_title
+                    )
+                });
+
+            {
+                let mut st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
+                if let Some(t) = st.tasks.iter_mut().find(|t| t.assigned_to == agent_id) {
+                    t.status = "completed".to_string();
+                    t.output = Some(result.clone());
+                    t.updated_at_ms = now_ms();
+                }
+                if let Some(a) = st.agents.iter_mut().find(|a| a.id == agent_id) {
+                    a.tasks_completed += 1;
+                    a.status = "done".to_string();
+                    a.current_task = None;
+                    a.bubble_text = Some("Deliverable ready".to_string());
+                    a.last_thought = Some(result.clone());
+                }
+            }
+            push_message(
+                &app_c,
+                agent_id,
+                Some("architect"),
+                "progress",
+                format!("Completed {} deliverable.", role_title),
+            );
+            result
+        }
 
         let (scout_out, sys_out, qa_out) = tokio::join!(
             run_specialist(
+                app_bg.clone(),
+                cancel.clone(),
+                trimmed_goal.clone(),
                 "browser_scout",
                 "Research & Web Intelligence",
                 plan_specs[0].2.clone(),
@@ -625,6 +633,9 @@ pub async fn agent_town_start_mission(
                 120.0
             ),
             run_specialist(
+                app_bg.clone(),
+                cancel.clone(),
+                trimmed_goal.clone(),
                 "systems_engineer",
                 "Systems & Automation Plan",
                 plan_specs[1].2.clone(),
@@ -632,6 +643,9 @@ pub async fn agent_town_start_mission(
                 135.0
             ),
             run_specialist(
+                app_bg.clone(),
+                cancel.clone(),
+                trimmed_goal.clone(),
                 "qa_reviewer",
                 "Verification & Risk Review",
                 plan_specs[2].2.clone(),
