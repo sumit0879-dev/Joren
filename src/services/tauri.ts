@@ -9,7 +9,6 @@ import type {
   ProviderModel,
   WeatherResult,
   MemoryChunk,
-  AgentStatus,
   BrowserViewportBounds,
   BrowserInfo,
   BrowserTabInfo,
@@ -123,38 +122,47 @@ export function listen<T = any>(
   });
 }
 
-// Full catalog of supported hardcoded AI providers and models (Groq and Gemini only)
+// Canonical dynamic AI providers (Zero hardcoded model catalogs; models discovered dynamically via provider endpoints)
 export const DEFAULT_PROVIDERS: ProviderDef[] = [
   {
     id: 'groq',
     name: 'Groq Cloud (Ultra-Fast)',
-    models: [
-      { id: 'llama-3.3-70b-versatile', label: 'Meta LLaMA 3.3 70B Versatile (Recommended)' },
-      { id: 'llama-3.1-8b-instant', label: 'Meta LLaMA 3.1 8B Instant (Ultra-Fast Chat)' },
-      { id: 'openai/gpt-oss-120b', label: 'OpenAI GPT-OSS 120B (High Performance)' },
-      { id: 'openai/gpt-oss-20b', label: 'OpenAI GPT-OSS 20B (Fast & Lightweight)' },
-      { id: 'deepseek-r1-distill-llama-70b', label: 'DeepSeek R1 Distill LLaMA 70B (Reasoning)' },
-      { id: 'qwen/qwen3.6-27b', label: 'Qwen 3.6 27B (Multilingual Reasoning)' },
-      { id: 'qwen-qwq-32b', label: 'Qwen QwQ 32B (Advanced Reasoning)' },
-      { id: 'groq/compound', label: 'Groq Compound Agentic System' },
-      { id: 'groq/compound-mini', label: 'Groq Compound Mini' },
-    ],
+    models: [],
   },
   {
     id: 'gemini',
     name: 'Google Gemini API',
-    models: [
-      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Analytical & Fast)' },
-      { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite (Ultra Lightweight)' },
-      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Deep Reasoning & Coding)' },
-      { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash (Next-Gen Multimodal)' },
-      { id: 'gemini-2.0-flash-lite', label: 'Gemini 2.0 Flash Lite (Cost-Efficient)' },
-      { id: 'gemini-1.5-flash', label: 'Gemini 1.5 Flash (High Speed)' },
-      { id: 'gemini-1.5-pro', label: 'Gemini 1.5 Pro (Long Context Window)' },
-      { id: 'gemini-3.7-flash', label: 'Gemini 3.7 Flash (Frontier Agentic & Coding)' },
-      { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (Agentic Planning)' },
-      { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro (Frontier Multimodal Intelligence)' },
-    ],
+    models: [],
+  },
+  {
+    id: 'huggingface',
+    name: 'Hugging Face Inference',
+    models: [],
+  },
+  {
+    id: 'openrouter',
+    name: 'OpenRouter AI',
+    models: [],
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI API',
+    models: [],
+  },
+  {
+    id: 'deepseek',
+    name: 'DeepSeek AI',
+    models: [],
+  },
+  {
+    id: 'together',
+    name: 'Together AI',
+    models: [],
+  },
+  {
+    id: 'ollama',
+    name: 'Ollama Local',
+    models: [],
   },
 ];
 
@@ -192,13 +200,6 @@ export const DEFAULT_PLUGINS: PluginWithState[] = [
     name: 'System Terminal',
     description: "Execute shell commands with output. Type 'cmd [command]' or 'terminal [command]'.",
     category: 'system',
-    enabled: true,
-  },
-  {
-    id: 'dev_agent',
-    name: 'Dev Agent (Joren)',
-    description: 'AI developer assistant that autonomously reads files and runs project commands.',
-    category: 'developer',
     enabled: true,
   },
   {
@@ -467,33 +468,7 @@ export async function localChat(prompt: string, emitEvent?: string): Promise<str
   return await invoke('local_chat', { prompt, emitEvent });
 }
 
-// --- Dev Agent (Joren) ---
-export async function agentStatus(): Promise<AgentStatus> {
-  if (!isTauri()) return { is_ready: true, project_path: 'E:\\Projects\\E.D.I.T.H' };
-  try {
-    return await invoke('agent_status');
-  } catch {
-    return { is_ready: false, project_path: '' };
-  }
-}
-
-export async function agentSetPath(path: string): Promise<void> {
-  if (!isTauri()) return;
-  return await invoke('agent_set_path', { path });
-}
-
-export async function agentReset(): Promise<void> {
-  if (!isTauri()) return;
-  return await invoke('agent_reset');
-}
-
-export async function agentChat(message: string, sessionId?: string): Promise<string> {
-  if (!isTauri()) {
-    return 'Dev Agent (Joren) analyzed the workspace: Code structure is verified and all modules are ready.';
-  }
-  return await invoke('agent_chat', { message, sessionId });
-}
-
+// --- Security Approvals ---
 export interface CommandProposalPayload {
   proposal_id: string;
   session_id: string;
@@ -501,21 +476,6 @@ export interface CommandProposalPayload {
   working_dir: string;
   risk_level: string;
   expires_at: number;
-}
-
-export async function agentResolveProposal(
-  proposalId: string,
-  action: 'Approve' | 'Reject',
-  sessionId?: string
-): Promise<{ success: boolean; output: string; error?: string; execution_time_ms: number }> {
-  if (!isTauri()) {
-    return { success: true, output: `[Mock Proposal ${action}] Execution completed.`, execution_time_ms: 50 };
-  }
-  return await invoke('agent_resolve_proposal', {
-    proposalId,
-    sessionId: sessionId || null,
-    action,
-  });
 }
 
 export async function onToolProposal(callback: (proposal: CommandProposalPayload) => void): Promise<UnlistenFn> {
@@ -920,10 +880,253 @@ export async function onChatChunk(callback: (chunk: string) => void): Promise<Un
   }
 }
 
+export async function onNavigateView(callback: (view: string) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  try {
+    return await listen<{ view?: string } | string>('joren-navigate-view', (event) => {
+      const targetView =
+        typeof event.payload === 'string'
+          ? event.payload
+          : event.payload?.view;
+      if (targetView) {
+        callback(targetView);
+      }
+    });
+  } catch {
+    return () => {};
+  }
+}
+
 export async function onModelProgress(callback: (msg: string) => void): Promise<UnlistenFn> {
   if (!isTauri()) return () => {};
   try {
     return await listen<string>('model-progress', (event) => {
+      callback(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export interface ComputerControlInfo {
+  control_state: 'USER_CONTROLLED' | 'AI_CONTROLLED' | 'AI_PAUSED' | 'WAITING_FOR_APPROVAL' | 'TRANSITIONING';
+  last_transition: number;
+  ai_task_id?: string | null;
+  reason?: string | null;
+}
+
+export interface VisionStepUpdate {
+  taskId: string;
+  step: number;
+  maxSteps: number;
+  thought: string;
+  action: string;
+  goal: string;
+}
+
+export async function getComputerControlInfo(): Promise<ComputerControlInfo | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<ComputerControlInfo>('computer_get_control_info');
+  } catch {
+    return null;
+  }
+}
+
+export async function pauseAiComputerControl(reason?: string): Promise<ComputerControlInfo | null> {
+  if (!isTauri()) return null;
+  return await invoke<ComputerControlInfo>('computer_pause_ai_control', { reason });
+}
+
+export async function resumeAiComputerControl(): Promise<ComputerControlInfo | null> {
+  if (!isTauri()) return null;
+  return await invoke<ComputerControlInfo>('computer_resume_ai_control');
+}
+
+export async function releaseAiComputerControl(): Promise<ComputerControlInfo | null> {
+  if (!isTauri()) return null;
+  return await invoke<ComputerControlInfo>('computer_release_ai_control');
+}
+
+export async function onComputerControlUpdated(callback: (info: ComputerControlInfo) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  try {
+    return await listen<ComputerControlInfo>('computer-control-updated', (event) => {
+      callback(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function onVisionStepUpdated(callback: (step: VisionStepUpdate) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  try {
+    return await listen<VisionStepUpdate>('joren-computer-vision-step', (event) => {
+      callback(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export interface WakeWordEvent {
+  wakeWord: string;
+  transcript: string;
+  trailingCommand: string;
+  timestamp: number;
+}
+
+export interface WakeWordStatus {
+  enabled: boolean;
+  listening: boolean;
+  keyword: string;
+  last_triggered_ms?: number | null;
+  last_transcript?: string | null;
+  error?: string | null;
+}
+
+export interface ProactiveHint {
+  id: string;
+  category: string;
+  title: string;
+  message: string;
+  suggested_prompt: string;
+  app_name: string;
+  timestamp_ms: number;
+}
+
+export interface AwarenessStatus {
+  enabled: boolean;
+  active_app?: string | null;
+  active_title?: string | null;
+  idle_seconds: number;
+  quiet_reason?: string | null;
+  last_hint?: ProactiveHint | null;
+}
+
+export async function getWakeWordStatus(): Promise<WakeWordStatus | null> {
+  if (!isTauri()) return null;
+  return await invoke<WakeWordStatus>('wake_word_get_status');
+}
+
+export async function setWakeWordEnabled(enabled: boolean): Promise<WakeWordStatus | null> {
+  if (!isTauri()) return null;
+  return await invoke<WakeWordStatus>('wake_word_set_enabled', { enabled });
+}
+
+export async function onWakeWord(callback: (evt: WakeWordEvent) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  try {
+    return await listen<WakeWordEvent>('joren-wake-word', (event) => {
+      callback(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function getAwarenessStatus(): Promise<AwarenessStatus | null> {
+  if (!isTauri()) return null;
+  return await invoke<AwarenessStatus>('awareness_get_status');
+}
+
+export async function setAwarenessEnabled(enabled: boolean): Promise<AwarenessStatus | null> {
+  if (!isTauri()) return null;
+  return await invoke<AwarenessStatus>('awareness_set_enabled', { enabled });
+}
+
+export async function onProactiveHint(callback: (hint: ProactiveHint) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  try {
+    return await listen<ProactiveHint>('joren-proactive-hint', (event) => {
+      callback(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export interface TownAgent {
+  id: string;
+  name: string;
+  role: string;
+  specialty: string;
+  accent: string;
+  status: string;
+  x: number;
+  y: number;
+  target_x: number;
+  target_y: number;
+  desk_x: number;
+  desk_y: number;
+  current_task?: string | null;
+  bubble_text?: string | null;
+  last_thought?: string | null;
+  tasks_completed: number;
+}
+
+export interface TownTask {
+  id: string;
+  title: string;
+  assigned_to: string;
+  status: string;
+  output?: string | null;
+  updated_at_ms: number;
+}
+
+export interface TownMessage {
+  id: string;
+  from_agent: string;
+  to_agent?: string | null;
+  kind: string;
+  content: string;
+  timestamp_ms: number;
+}
+
+export interface TownArtifact {
+  id: string;
+  title: string;
+  kind: string;
+  author_agent: string;
+  content: string;
+  created_at_ms: number;
+}
+
+export interface AgentTownState {
+  mission_id?: string | null;
+  goal?: string | null;
+  status: string;
+  phase: string;
+  progress_pct: number;
+  agents: TownAgent[];
+  tasks: TownTask[];
+  messages: TownMessage[];
+  artifacts: TownArtifact[];
+  final_summary?: string | null;
+}
+
+export async function getAgentTownState(): Promise<AgentTownState | null> {
+  if (!isTauri()) return null;
+  return await invoke<AgentTownState>('agent_town_get_state');
+}
+
+export async function startAgentTownMission(goal: string): Promise<AgentTownState> {
+  return await invoke<AgentTownState>('agent_town_start_mission', { goal });
+}
+
+export async function sendAgentTownMessage(agentId: string, message: string): Promise<AgentTownState> {
+  return await invoke<AgentTownState>('agent_town_send_message', { agentId, message });
+}
+
+export async function stopAgentTownMission(): Promise<AgentTownState> {
+  return await invoke<AgentTownState>('agent_town_stop_mission');
+}
+
+export async function onAgentTownUpdated(callback: (state: AgentTownState) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  try {
+    return await listen<AgentTownState>('joren-agent-town-update', (event) => {
       callback(event.payload);
     });
   } catch {
@@ -1006,6 +1209,11 @@ export async function browserGetMultiState(): Promise<BrowserMultiStateInfo> {
 export async function browserSetBoundsAll(bounds: BrowserViewportBounds): Promise<void> {
   if (!isTauri()) return;
   return await invoke('browser_set_bounds_all', { bounds });
+}
+
+export async function browserSetClippingRegion(cutouts: Array<{ x: number; y: number; width: number; height: number }>): Promise<void> {
+  if (!isTauri()) return;
+  return await invoke('browser_set_clipping_region', { cutouts });
 }
 
 export async function browserHideAll(): Promise<void> {

@@ -8,11 +8,16 @@ import { ApprovalModal } from './components/ApprovalModal';
 
 import { ChatView } from './views/ChatView';
 import { BrowserView } from './views/BrowserView';
-import { DevAgentView } from './views/DevAgentView';
+import { AgentTownView } from './views/AgentTownView';
 import { MemoryBankView } from './views/MemoryBankView';
+import { SkillsView } from './views/SkillsView';
 import { PluginsView } from './views/PluginsView';
 import { SettingsView } from './views/SettingsView';
+import { NativeContextMenu } from './components/NativeContextMenu';
+import { VisualHubPanel } from './components/VisualHubPanel';
+import { ProactiveHintBanner } from './components/ProactiveHintBanner';
 import { browserController } from './services/browserController';
+import { onNavigateView } from './services/tauri';
 
 const MainLayout: React.FC = () => {
   const { activeTab, setActiveTab, isTelemetryOpen, toggleTelemetry } = useApp();
@@ -24,6 +29,22 @@ const MainLayout: React.FC = () => {
     console.log('[JOREN] React application mounted and ready (__JOREN_APP_READY__ = true)');
   }, []);
 
+  // Listen to programmatic view navigation events from Joren AI self-control
+  React.useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    onNavigateView((view) => {
+      const validViews = ['chat', 'browser', 'agent_town', 'memory', 'skills', 'plugins', 'settings'];
+      if (validViews.includes(view)) {
+        setActiveTab(view as any);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [setActiveTab]);
+
   // Browser WebView Visibility Lifecycle: Ensure native child webviews are hidden when navigating away, and restored when navigating back
   React.useEffect(() => {
     if (activeTab !== 'browser') {
@@ -33,7 +54,7 @@ const MainLayout: React.FC = () => {
     }
   }, [activeTab]);
 
-  // Global Keyboard Shortcuts (Ctrl+B for Telemetry Dock, Alt+1..6 for Tab navigation)
+  // Global Keyboard Shortcuts (Ctrl+B for Telemetry Dock, Alt+1..4 for Tab navigation)
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Toggle Telemetry Dock: Ctrl+B / Cmd+B
@@ -43,15 +64,16 @@ const MainLayout: React.FC = () => {
         return;
       }
 
-      // Quick Tab Switching: Alt+1 through Alt+6
+      // Quick Tab Switching: Alt+1 through Alt+7
       if (e.altKey && !e.ctrlKey && !e.metaKey) {
         const tabMap: Record<string, typeof activeTab> = {
           '1': 'chat',
           '2': 'browser',
-          '3': 'dev_agent',
-          '4': 'memory_bank',
-          '5': 'plugins',
-          '6': 'settings',
+          '3': 'agent_town',
+          '4': 'memory',
+          '5': 'skills',
+          '6': 'plugins',
+          '7': 'settings',
         };
         if (tabMap[e.key]) {
           e.preventDefault();
@@ -81,8 +103,9 @@ const MainLayout: React.FC = () => {
         <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden relative bg-[#000000]">
           {activeTab === 'chat' && <ChatView />}
           {activeTab === 'browser' && <BrowserView />}
-          {activeTab === 'dev_agent' && <DevAgentView />}
-          {activeTab === 'memory_bank' && <MemoryBankView />}
+          {activeTab === 'agent_town' && <AgentTownView />}
+          {activeTab === 'memory' && <MemoryBankView />}
+          {activeTab === 'skills' && <SkillsView />}
           {activeTab === 'plugins' && <PluginsView />}
           {activeTab === 'settings' && <SettingsView />}
         </main>
@@ -97,6 +120,9 @@ const MainLayout: React.FC = () => {
       {/* Floating System Notifications */}
       <ToastContainer />
       <ApprovalModal />
+      <VisualHubPanel />
+      <ProactiveHintBanner />
+      <NativeContextMenu />
     </div>
   );
 };

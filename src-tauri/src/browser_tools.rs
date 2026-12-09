@@ -2746,6 +2746,52 @@ async fn execute_browser_tool_internal(
             }
         }
 
+        "browser_snapshot"
+        | "browser_get_html"
+        | "browser_extract_text"
+        | "browser_query_selector"
+        | "browser_execute_script"
+        | "browser_hover"
+        | "browser_scroll_into_view"
+        | "browser_highlight"
+        | "browser_fill_form"
+        | "browser_drag_drop"
+        | "browser_upload_file"
+        | "browser_handle_dialog"
+        | "browser_save_pdf"
+        | "browser_get_cookies"
+        | "browser_set_cookie"
+        | "browser_clear_cookies"
+        | "browser_get_storage"
+        | "browser_set_storage"
+        | "browser_clear_storage"
+        | "browser_emulate_device"
+        | "browser_emulate_media"
+        | "browser_set_offline" => {
+            let op = tool_name.strip_prefix("browser_").unwrap_or(tool_name);
+            let tab_id_opt = args.get("tab_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+            match crate::cef::tabs::execute_playwright_op(op, args) {
+                Ok(res) => Ok(BrowserToolExecutionResult {
+                    success: true,
+                    tool_name: tool_name.to_string(),
+                    tab_id: tab_id_opt,
+                    data: Some(res),
+                    error: None,
+                    error_code: None,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                }),
+                Err(e) => Ok(BrowserToolExecutionResult {
+                    success: false,
+                    tool_name: tool_name.to_string(),
+                    tab_id: tab_id_opt,
+                    data: None,
+                    error: Some(e),
+                    error_code: Some("PLAYWRIGHT_OP_FAILED".to_string()),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                }),
+            }
+        }
+
         _ => Err(format!(
             "UNKNOWN_BROWSER_TOOL: Tool '{}' is not registered in the Browser Tool Layer.",
             tool_name

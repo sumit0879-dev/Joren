@@ -11,6 +11,7 @@ export interface Message {
   time?: string;
   created_at?: string;
   session_id?: string;
+  idempotency_key?: string | null;
   isStreaming?: boolean;
   type?: 'ai' | 'plugin' | 'error';
 }
@@ -282,8 +283,9 @@ export interface BrowserInfo {
 export type ViewTab = 
   | 'chat' 
   | 'browser'
-  | 'dev_agent' 
-  | 'memory_bank' 
+  | 'agent_town'
+  | 'memory'
+  | 'skills'
   | 'plugins' 
   | 'settings';
 

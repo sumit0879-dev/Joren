@@ -19,7 +19,7 @@ use std::sync::Arc;
 fn test_browser_tool_registration() {
     let registry = ToolRegistry::new();
     let defs = get_browser_definitions();
-    assert_eq!(defs.len(), 24, "Expected 24 registered browser tools");
+    assert_eq!(defs.len(), 46, "Expected 46 registered browser tools");
 
     for def in &defs {
         assert_eq!(def.domain, ToolDomain::Browser);
@@ -27,7 +27,31 @@ fn test_browser_tool_registration() {
         assert!(registry.register(def.clone()).is_ok());
     }
 
-    assert_eq!(registry.count(), 24);
+    assert_eq!(registry.count(), 46);
+
+    // Verify Playwright parity operations exist
+    assert!(registry.get("browser.snapshot").is_some());
+    assert!(registry.get("browser.get_html").is_some());
+    assert!(registry.get("browser.extract_text").is_some());
+    assert!(registry.get("browser.query_selector").is_some());
+    assert!(registry.get("browser.execute_script").is_some());
+    assert!(registry.get("browser.hover").is_some());
+    assert!(registry.get("browser.scroll_into_view").is_some());
+    assert!(registry.get("browser.highlight").is_some());
+    assert!(registry.get("browser.fill_form").is_some());
+    assert!(registry.get("browser.drag_drop").is_some());
+    assert!(registry.get("browser.upload_file").is_some());
+    assert!(registry.get("browser.handle_dialog").is_some());
+    assert!(registry.get("browser.save_pdf").is_some());
+    assert!(registry.get("browser.get_cookies").is_some());
+    assert!(registry.get("browser.set_cookie").is_some());
+    assert!(registry.get("browser.clear_cookies").is_some());
+    assert!(registry.get("browser.get_storage").is_some());
+    assert!(registry.get("browser.set_storage").is_some());
+    assert!(registry.get("browser.clear_storage").is_some());
+    assert!(registry.get("browser.emulate_device").is_some());
+    assert!(registry.get("browser.emulate_media").is_some());
+    assert!(registry.get("browser.set_offline").is_some());
 
     // Verify key operations exist
     assert!(registry.get("browser.observe").is_some());

@@ -371,6 +371,341 @@ pub fn get_browser_definitions() -> Vec<ToolDefinition> {
             true,
             5000,
         ),
+        ToolDefinition::new(
+            "browser.snapshot",
+            ToolDomain::Browser,
+            "Capture a rich DOM & ARIA element snapshot with interactive element indices, roles, text, and bounding rects.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }),
+            true,
+            8000,
+        ),
+        ToolDefinition::new(
+            "browser.get_html",
+            ToolDomain::Browser,
+            "Return outerHTML of a specific CSS selector or the full active document.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "selector": { "type": "string" }
+                }
+            }),
+            true,
+            8000,
+        ),
+        ToolDefinition::new(
+            "browser.extract_text",
+            ToolDomain::Browser,
+            "Extract clean readable text from the page body or a specific CSS selector.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "max_chars": { "type": "integer" }
+                }
+            }),
+            true,
+            8000,
+        ),
+        ToolDefinition::new(
+            "browser.query_selector",
+            ToolDomain::Browser,
+            "Query DOM elements matching a CSS selector and return their text, attributes, visibility, and bounding boxes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["selector"]
+            }),
+            true,
+            6000,
+        ),
+        ToolDefinition::new(
+            "browser.execute_script",
+            ToolDomain::Browser,
+            "Evaluate a JavaScript expression inside the active browser tab via CEF DevTools Runtime.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "script": { "type": "string" }
+                },
+                "required": ["script"]
+            }),
+            false,
+            10000,
+        ),
+        ToolDefinition::new(
+            "browser.hover",
+            ToolDomain::Browser,
+            "Move pointer over an element and trigger hover/mouseenter states.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "element_id": { "type": "string" }
+                }
+            }),
+            false,
+            5000,
+        ),
+        ToolDefinition::new(
+            "browser.scroll_into_view",
+            ToolDomain::Browser,
+            "Smoothly scroll a target CSS selector or element ID into the center of the viewport.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "element_id": { "type": "string" }
+                }
+            }),
+            true,
+            5000,
+        ),
+        ToolDefinition::new(
+            "browser.highlight",
+            ToolDomain::Browser,
+            "Temporarily highlight matching CSS selector elements with a visual cyan outline.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "duration_ms": { "type": "integer" }
+                },
+                "required": ["selector"]
+            }),
+            true,
+            5000,
+        ),
+        ToolDefinition::new(
+            "browser.fill_form",
+            ToolDomain::Browser,
+            "Fill multiple form inputs in one batch (skips password inputs safely).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "fields": { "description": "Object mapping CSS selector to value, or array of {selector, value}" }
+                },
+                "required": ["fields"]
+            }),
+            false,
+            8000,
+        ),
+        ToolDefinition::new(
+            "browser.drag_drop",
+            ToolDomain::Browser,
+            "Drag a source CSS selector element and drop it onto a target CSS selector element.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "source_selector": { "type": "string" },
+                    "target_selector": { "type": "string" }
+                },
+                "required": ["source_selector", "target_selector"]
+            }),
+            false,
+            8000,
+        ),
+        ToolDefinition::new(
+            "browser.upload_file",
+            ToolDomain::Browser,
+            "Attach a verified local file path to a web <input type='file'> selector.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "file_path": { "type": "string" }
+                },
+                "required": ["selector", "file_path"]
+            }),
+            false,
+            8000,
+        ),
+        ToolDefinition::new(
+            "browser.handle_dialog",
+            ToolDomain::Browser,
+            "Accept or dismiss an active JavaScript alert/confirm/prompt dialog.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "accept": { "type": "boolean" },
+                    "prompt_text": { "type": "string" }
+                }
+            }),
+            false,
+            5000,
+        ),
+        ToolDefinition::new(
+            "browser.save_pdf",
+            ToolDomain::Browser,
+            "Print the active browser tab directly to a PDF file in the user Downloads directory.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "filename": { "type": "string" }
+                }
+            }),
+            false,
+            15000,
+        ),
+        ToolDefinition::new(
+            "browser.get_cookies",
+            ToolDomain::Browser,
+            "Inspect browser cookies via CDP Network domain (optionally filtered by URL).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "url": { "type": "string" }
+                }
+            }),
+            true,
+            5000,
+        ),
+        ToolDefinition::new(
+            "browser.set_cookie",
+            ToolDomain::Browser,
+            "Set a browser cookie for a URL/domain.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "value": { "type": "string" },
+                    "url": { "type": "string" },
+                    "domain": { "type": "string" },
+                    "path": { "type": "string" }
+                },
+                "required": ["name", "value"]
+            }),
+            false,
+            5000,
+        ),
+        ToolDefinition::new(
+            "browser.clear_cookies",
+            ToolDomain::Browser,
+            "Clear all browser cookies.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" }
+                }
+            }),
+            false,
+            5000,
+        ),
+        ToolDefinition::new(
+            "browser.get_storage",
+            ToolDomain::Browser,
+            "Read entries from localStorage or sessionStorage on the active page.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "storage_type": { "type": "string", "enum": ["local", "session"] }
+                }
+            }),
+            true,
+            5000,
+        ),
+        ToolDefinition::new(
+            "browser.set_storage",
+            ToolDomain::Browser,
+            "Write a key/value entry into localStorage or sessionStorage.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "storage_type": { "type": "string", "enum": ["local", "session"] },
+                    "key": { "type": "string" },
+                    "value": { "type": "string" }
+                },
+                "required": ["key", "value"]
+            }),
+            false,
+            5000,
+        ),
+        ToolDefinition::new(
+            "browser.clear_storage",
+            ToolDomain::Browser,
+            "Clear localStorage or sessionStorage for the current origin.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "storage_type": { "type": "string", "enum": ["local", "session"] }
+                }
+            }),
+            false,
+            5000,
+        ),
+        ToolDefinition::new(
+            "browser.emulate_device",
+            ToolDomain::Browser,
+            "Emulate a mobile or desktop viewport resolution and pixel density.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "mobile": { "type": "boolean" },
+                    "scale": { "type": "number" },
+                    "reset": { "type": "boolean" }
+                }
+            }),
+            false,
+            5000,
+        ),
+        ToolDefinition::new(
+            "browser.emulate_media",
+            ToolDomain::Browser,
+            "Emulate CSS media type (screen/print) and prefers-color-scheme (dark/light).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "media": { "type": "string", "enum": ["screen", "print"] },
+                    "color_scheme": { "type": "string", "enum": ["dark", "light"] }
+                }
+            }),
+            false,
+            5000,
+        ),
+        ToolDefinition::new(
+            "browser.set_offline",
+            ToolDomain::Browser,
+            "Toggle offline network simulation for testing offline resilience in the active tab.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "offline": { "type": "boolean" }
+                },
+                "required": ["offline"]
+            }),
+            false,
+            5000,
+        ),
     ]
 }
 
@@ -412,6 +747,28 @@ impl BrowserDomainExecutor {
             "browser.bookmarks_search" => "browser_bookmarks_search",
             "browser.downloads_recent" => "browser_downloads_recent",
             "browser.download_get" => "browser_download_get",
+            "browser.snapshot" => "browser_snapshot",
+            "browser.get_html" => "browser_get_html",
+            "browser.extract_text" => "browser_extract_text",
+            "browser.query_selector" => "browser_query_selector",
+            "browser.execute_script" => "browser_execute_script",
+            "browser.hover" => "browser_hover",
+            "browser.scroll_into_view" => "browser_scroll_into_view",
+            "browser.highlight" => "browser_highlight",
+            "browser.fill_form" => "browser_fill_form",
+            "browser.drag_drop" => "browser_drag_drop",
+            "browser.upload_file" => "browser_upload_file",
+            "browser.handle_dialog" => "browser_handle_dialog",
+            "browser.save_pdf" => "browser_save_pdf",
+            "browser.get_cookies" => "browser_get_cookies",
+            "browser.set_cookie" => "browser_set_cookie",
+            "browser.clear_cookies" => "browser_clear_cookies",
+            "browser.get_storage" => "browser_get_storage",
+            "browser.set_storage" => "browser_set_storage",
+            "browser.clear_storage" => "browser_clear_storage",
+            "browser.emulate_device" => "browser_emulate_device",
+            "browser.emulate_media" => "browser_emulate_media",
+            "browser.set_offline" => "browser_set_offline",
             other => other,
         }
     }
