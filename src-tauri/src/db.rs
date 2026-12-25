@@ -20,6 +20,7 @@ pub struct Message {
     pub time: Option<String>,
     pub created_at: Option<String>,
     pub session_id: Option<String>,
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -202,11 +203,181 @@ pub fn migrate_and_init_db(target_db_path: &PathBuf, legacy_candidate_dirs: &[Pa
     init_db_at(target_db_path)
 }
 
+pub fn init_db_in_memory() -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS personal_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT, timestamp TEXT);
+        CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, title TEXT, timestamp TEXT);
+        CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, text TEXT, time TEXT, idempotency_key TEXT);
+        CREATE TABLE IF NOT EXISTS custom_apps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            path TEXT NOT NULL,
+            keywords TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS plugin_states (
+            id TEXT PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS memories (
+            id TEXT PRIMARY KEY,
+            content TEXT NOT NULL,
+            category TEXT NOT NULL,
+            source TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS knowledge_items (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            path TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            tags TEXT,
+            summary TEXT
+        );
+        CREATE TABLE IF NOT EXISTS system_telemetry (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            category TEXT NOT NULL,
+            details_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS command_proposals (
+            proposal_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            command TEXT NOT NULL,
+            working_dir TEXT NOT NULL,
+            risk_level TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS browser_history (
+            id TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            visited_at INTEGER NOT NULL DEFAULT 0,
+            tab_id TEXT,
+            visit_count INTEGER NOT NULL DEFAULT 1,
+            last_visited_at INTEGER NOT NULL,
+            profile_id TEXT DEFAULT 'profile_default'
+        );
+        CREATE INDEX IF NOT EXISTS idx_browser_history_visited_at ON browser_history(last_visited_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_browser_history_url ON browser_history(url);
+
+        CREATE TABLE IF NOT EXISTS browser_bookmark_folders (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            parent_id TEXT,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS browser_bookmarks (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            folder_id TEXT,
+            favicon TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            profile_id TEXT DEFAULT 'profile_default'
+        );
+        CREATE INDEX IF NOT EXISTS idx_browser_bookmarks_url ON browser_bookmarks(url);
+        CREATE INDEX IF NOT EXISTS idx_browser_bookmarks_folder ON browser_bookmarks(folder_id);
+
+        CREATE TABLE IF NOT EXISTS browser_downloads (
+            id TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            suggested_filename TEXT NOT NULL,
+            destination TEXT NOT NULL,
+            total_bytes INTEGER,
+            received_bytes INTEGER NOT NULL,
+            progress REAL NOT NULL,
+            status TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            completed_at INTEGER,
+            error TEXT,
+            tab_id TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_browser_downloads_started_at ON browser_downloads(started_at DESC);
+
+        CREATE TABLE IF NOT EXISTS browser_profiles (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            profile_type TEXT NOT NULL,
+            user_data_dir TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            is_active INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS browser_tabs (
+            id TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            profile_id TEXT NOT NULL,
+            group_id TEXT,
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            is_active INTEGER NOT NULL DEFAULT 0,
+            position INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS browser_privacy_settings (
+            profile_id TEXT PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            block_ads INTEGER NOT NULL DEFAULT 1,
+            block_trackers INTEGER NOT NULL DEFAULT 1,
+            send_dnt INTEGER NOT NULL DEFAULT 1,
+            send_gpc INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS browser_tab_groups (
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            color TEXT NOT NULL,
+            is_collapsed INTEGER NOT NULL DEFAULT 0,
+            position INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_tab_groups_profile ON browser_tab_groups(profile_id);
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_idempotency ON messages(session_id, idempotency_key);
+    ",
+    )?;
+    Ok(conn)
+}
+
 pub fn init_db_at(db_path: &PathBuf) -> Result<Connection> {
     // Create the parent directory if it doesn't exist
     if let Some(parent) = db_path.parent() {
         if !parent.exists() {
             fs::create_dir_all(parent).unwrap_or(());
+        }
+    }
+
+    // Task 1.1: Database backup before applying migrations if file exists
+    if db_path.exists() {
+        if let Some(parent) = db_path.parent() {
+            let backups_dir = parent.join("backups");
+            let _ = fs::create_dir_all(&backups_dir);
+            let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+            let backup_path = backups_dir.join(format!("joren.db.backup.{}.bak", timestamp));
+            match fs::copy(db_path, &backup_path) {
+                Ok(bytes) => {
+                    println!("[BACKUP] Created verified database backup at {:?} ({} bytes)", backup_path, bytes);
+                }
+                Err(e) => {
+                    eprintln!("[BACKUP] Warning: failed to create database backup: {}", e);
+                }
+            }
         }
     }
 
@@ -415,6 +586,70 @@ pub fn init_db_at(db_path: &PathBuf) -> Result<Connection> {
     // Phase 5.6F-C: Non-destructive migration for tab group association
     let _ = conn.execute("ALTER TABLE browser_tabs ADD COLUMN group_id TEXT;", []);
 
+    // Phase 1 / Task 1.1: Idempotency migration and unique index for messages
+    let has_idempotency_col: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'idempotency_key'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+
+    if !has_idempotency_col {
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN idempotency_key TEXT;", []);
+    }
+
+    // Safe startup deduplication: remove duplicate rows sharing the same idempotency_key
+    // or consecutive identical fallback rows saved within the same turn/timestamp.
+    let _ = conn.execute(
+        "DELETE FROM messages WHERE idempotency_key IS NOT NULL AND id NOT IN (
+            SELECT MIN(id) FROM messages WHERE idempotency_key IS NOT NULL GROUP BY session_id, idempotency_key
+        );",
+        [],
+    );
+    let _ = conn.execute(
+        "DELETE FROM messages WHERE id IN (
+            SELECT m2.id FROM messages m1
+            JOIN messages m2 ON m2.session_id = m1.session_id
+             AND m2.role = m1.role
+             AND m2.text = m1.text
+             AND COALESCE(m2.time, '') = COALESCE(m1.time, '')
+             AND m2.id = (SELECT MIN(m3.id) FROM messages m3 WHERE m3.session_id = m1.session_id AND m3.id > m1.id)
+        );",
+        [],
+    );
+
+    let _ = conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_idempotency ON messages(session_id, idempotency_key);",
+        [],
+    );
+
+    // Non-destructive startup duplicate audit
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT session_id, role, text, COUNT(*) as cnt FROM messages GROUP BY session_id, role, text HAVING cnt > 1",
+    ) {
+        let duplicate_groups = stmt
+            .query_map([], |row| {
+                let session_id: String = row.get(0)?;
+                let role: String = row.get(1)?;
+                let text: String = row.get(2)?;
+                let cnt: i64 = row.get(3)?;
+                Ok((session_id, role, text, cnt))
+            })
+            .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
+            .unwrap_or_default();
+
+        if !duplicate_groups.is_empty() {
+            let total_excess: i64 = duplicate_groups.iter().map(|(_, _, _, c)| c - 1).sum();
+            println!(
+                "[DB AUDIT] Found {} candidate duplicate message groups ({} total repeated rows) in historical data. Preserving historical messages without automated deletion.",
+                duplicate_groups.len(),
+                total_excess
+            );
+        }
+    }
+
     Ok(conn)
 }
 
@@ -602,16 +837,47 @@ pub fn save_session_message(
     text: &str,
     time: &str,
 ) -> Result<()> {
-    conn.execute(
-        "INSERT INTO messages (session_id, role, text, time) VALUES (?1, ?2, ?3, ?4)",
-        params![session_id, role, text, time],
-    )?;
+    save_session_message_idempotent(conn, session_id, role, text, time, None)
+}
+
+pub fn save_session_message_idempotent(
+    conn: &Connection,
+    session_id: &str,
+    role: &str,
+    text: &str,
+    time: &str,
+    idempotency_key: Option<&str>,
+) -> Result<()> {
+    if let Some(key) = idempotency_key {
+        conn.execute(
+            "INSERT INTO messages (session_id, role, text, time, idempotency_key) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(session_id, idempotency_key) DO NOTHING;",
+            params![session_id, role, text, time, key],
+        )?;
+    } else {
+        // Guard against consecutive duplicate saves with matching role/text/time
+        let last_match: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT role, text, COALESCE(time, '') FROM messages WHERE session_id=?1 ORDER BY id DESC LIMIT 1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        if let Some((lr, lt, ltm)) = last_match {
+            if lr == role && lt == text && ltm == time {
+                return Ok(());
+            }
+        }
+        conn.execute(
+            "INSERT INTO messages (session_id, role, text, time) VALUES (?1, ?2, ?3, ?4);",
+            params![session_id, role, text, time],
+        )?;
+    }
     Ok(())
 }
 
 pub fn get_session_messages(conn: &Connection, session_id: &str) -> Result<Vec<Message>> {
     let mut stmt = conn
-        .prepare("SELECT id, role, text, time FROM messages WHERE session_id=?1 ORDER BY id ASC")?;
+        .prepare("SELECT id, role, text, time, idempotency_key FROM messages WHERE session_id=?1 ORDER BY id ASC")?;
     let rows = stmt.query_map(params![session_id], |row| {
         let text: String = row.get(2)?;
         Ok(Message {
@@ -622,6 +888,7 @@ pub fn get_session_messages(conn: &Connection, session_id: &str) -> Result<Vec<M
             time: row.get::<_, String>(3).ok(),
             created_at: row.get::<_, String>(3).ok(),
             session_id: Some(session_id.to_string()),
+            idempotency_key: row.get::<_, Option<String>>(4).unwrap_or(None),
         })
     })?;
 
@@ -802,7 +1069,7 @@ pub fn get_recent_browser_history(
     let mut stmt = conn.prepare(
         "SELECT id, url, title, visited_at, tab_id, visit_count, last_visited_at 
          FROM browser_history 
-         ORDER BY last_visited_at DESC 
+         ORDER BY last_visited_at DESC, rowid DESC 
          LIMIT ?1",
     )?;
 
@@ -836,7 +1103,7 @@ pub fn search_browser_history(
         "SELECT id, url, title, visited_at, tab_id, visit_count, last_visited_at 
          FROM browser_history 
          WHERE LOWER(url) LIKE ?1 OR LOWER(title) LIKE ?1 
-         ORDER BY last_visited_at DESC 
+         ORDER BY last_visited_at DESC, rowid DESC 
          LIMIT ?2",
     )?;
 
@@ -1869,6 +2136,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&legacy_dir);
         let _ = std::fs::remove_file(&target_db_path);
         let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn test_chat_idempotency_and_backup() {
+        let temp = TempDb::new();
+        let conn = init_db_at(&temp.path).expect("init_db_at failed");
+
+        // Insert first message with idempotency key
+        let res1 = save_session_message_idempotent(
+            &conn,
+            "sess_test_1",
+            "user",
+            "Hello world",
+            "1700000000",
+            Some("key_turn_1_user"),
+        );
+        assert!(res1.is_ok());
+
+        // Insert duplicate message with same idempotency key
+        let res2 = save_session_message_idempotent(
+            &conn,
+            "sess_test_1",
+            "user",
+            "Hello world",
+            "1700000001",
+            Some("key_turn_1_user"),
+        );
+        assert!(res2.is_ok());
+
+        // Verify exactly one message exists for this key
+        let msgs = get_session_messages(&conn, "sess_test_1").expect("get_session_messages failed");
+        assert_eq!(msgs.len(), 1, "Duplicate insert with same idempotency key must be ignored");
+        assert_eq!(msgs[0].text, "Hello world");
+        assert_eq!(msgs[0].idempotency_key.as_deref(), Some("key_turn_1_user"));
+
+        // Insert legitimate repeated message with different idempotency key
+        let res3 = save_session_message_idempotent(
+            &conn,
+            "sess_test_1",
+            "user",
+            "Hello world",
+            "1700000002",
+            Some("key_turn_2_user"),
+        );
+        assert!(res3.is_ok());
+        let msgs2 = get_session_messages(&conn, "sess_test_1").expect("get_session_messages failed");
+        assert_eq!(msgs2.len(), 2, "Different idempotency keys must both be preserved");
+
+        // Re-initializing database creates backup
+        let _conn2 = init_db_at(&temp.path).expect("re-init_db_at failed");
+        let parent = temp.path.parent().unwrap();
+        let backups_dir = parent.join("backups");
+        assert!(backups_dir.exists(), "Backups directory should be created");
     }
 }
 

@@ -89,7 +89,18 @@ jobs:
           Write-Host "CEF distribution successfully cached."
 
       - name: Build Sandboxed Joren Client Library (Release)
-        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml 2>&1 | Tee-Object -FilePath "cargo-build.log"
+          if ($LASTEXITCODE -ne 0) {
+            $err = (Get-Content "cargo-build.log" | Select-String -Pattern "error\[|error:" -Context 1,10 | Out-String).Trim()
+            if (-not $err) {
+              $err = (Get-Content "cargo-build.log" -Tail 60 | Out-String).Trim()
+            }
+            $escaped = $err -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A'
+            Write-Host "::error title=Cargo Release Build Failure::$escaped"
+            exit 1
+          }
 
       - name: Stage Release Package & Runtime Files
         shell: pwsh

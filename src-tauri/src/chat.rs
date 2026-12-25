@@ -344,19 +344,22 @@ pub async fn chat_command(
         .collect();
 
     if let Some(core) = app.try_state::<crate::conversation::ConversationCore>() {
-        let sub_req = crate::conversation::TurnSubmissionRequest {
-            session_id: session_id.clone(),
-            message: message.clone(),
-            provider_id: Some(provider_id.clone()),
-            model_id: Some(model.clone()),
-            temperature: Some(temp),
-            client_turn_id: Some(effective_turn_id.clone()),
-        };
-        let sub_res = core.submit_turn(sub_req).await.map_err(|e| e.to_string())?;
-        let turn_id = crate::events::TurnId::from_string(&sub_res.turn_id);
-        let final_text = core.execute_turn(&turn_id, creds).await.map_err(|e| e.to_string())?;
-        return Ok(ChatResponse::new(final_text, "text".to_string())
-            .with_stream(&sub_res.stream_id, &sub_res.turn_id));
+        let existing_turn = core.get_turn_status(&crate::events::TurnId::from_string(&effective_turn_id)).await;
+        if existing_turn.is_none() {
+            let sub_req = crate::conversation::TurnSubmissionRequest {
+                session_id: session_id.clone(),
+                message: message.clone(),
+                provider_id: Some(provider_id.clone()),
+                model_id: Some(model.clone()),
+                temperature: Some(temp),
+                client_turn_id: Some(effective_turn_id.clone()),
+            };
+            let sub_res = core.submit_turn(sub_req).await.map_err(|e| e.to_string())?;
+            let turn_id = crate::events::TurnId::from_string(&sub_res.turn_id);
+            let final_text = core.execute_turn(&turn_id, creds).await.map_err(|e| e.to_string())?;
+            return Ok(ChatResponse::new(final_text, "text".to_string())
+                .with_stream(&sub_res.stream_id, &sub_res.turn_id));
+        }
     }
 
     let req = crate::ai::GenerateRequest {

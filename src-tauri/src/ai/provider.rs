@@ -47,6 +47,8 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<String>>,
 }
 
 impl ChatMessage {
@@ -57,6 +59,18 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            images: None,
+        }
+    }
+
+    pub fn user_with_images(content: impl Into<String>, images: Vec<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            images: if images.is_empty() { None } else { Some(images) },
         }
     }
 
@@ -67,6 +81,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            images: None,
         }
     }
 
@@ -77,6 +92,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            images: None,
         }
     }
 
@@ -87,6 +103,7 @@ impl ChatMessage {
             tool_calls: Some(tool_calls),
             tool_call_id: None,
             name: None,
+            images: None,
         }
     }
 
@@ -97,6 +114,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             name: Some(tool_name.into()),
+            images: None,
         }
     }
 }
@@ -109,6 +127,7 @@ impl Default for ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            images: None,
         }
     }
 }
@@ -156,7 +175,25 @@ pub fn format_messages_for_openai_wire(messages: &[ChatMessage]) -> Vec<serde_js
                     obj.insert("name".to_string(), serde_json::json!(name));
                 }
             } else {
-                obj.insert("content".to_string(), serde_json::json!(m.content));
+                if let Some(ref imgs) = m.images {
+                    if !imgs.is_empty() {
+                        let mut parts = vec![serde_json::json!({
+                            "type": "text",
+                            "text": m.content
+                        })];
+                        for img in imgs {
+                            parts.push(serde_json::json!({
+                                "type": "image_url",
+                                "image_url": { "url": img }
+                            }));
+                        }
+                        obj.insert("content".to_string(), serde_json::Value::Array(parts));
+                    } else {
+                        obj.insert("content".to_string(), serde_json::json!(m.content));
+                    }
+                } else {
+                    obj.insert("content".to_string(), serde_json::json!(m.content));
+                }
                 if let Some(ref name) = m.name {
                     obj.insert("name".to_string(), serde_json::json!(name));
                 }

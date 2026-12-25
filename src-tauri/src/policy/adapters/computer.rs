@@ -52,8 +52,8 @@ impl ComputerAdapter {
             );
         }
 
-        // 4. Mouse Clicks (click, double_click, right_click)
-        if matches!(op.as_str(), "click" | "double_click" | "right_click") {
+        // 4. Mouse Clicks & Dragging
+        if matches!(op.as_str(), "click" | "double_click" | "right_click" | "drag") {
             // Inspect target window/context if specified
             let target_str = match &req.target {
                 ActionTarget::SystemTarget(t) => t.to_lowercase(),
@@ -301,6 +301,16 @@ impl ComputerAdapter {
                 RiskLevel::Medium,
                 PolicyOutcome::Allow,
                 format!("Standard application hotkey '{}' permitted.", joined),
+            );
+        }
+
+        // 11. Autonomous Vision-Guided Desktop Loop
+        if op == "run_vision_task" {
+            return (
+                RiskLevel::High,
+                PolicyOutcome::ConfirmationRequired,
+                "Autonomous vision-guided desktop execution requires explicit operator approval."
+                    .to_string(),
             );
         }
 

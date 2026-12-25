@@ -38,9 +38,6 @@ impl JorenCore {
         app.manage(crate::db::DbState {
             conn: std::sync::Mutex::new(conn),
         });
-        app.manage(crate::agent::AgentState {
-            path: std::sync::Mutex::new(String::new()),
-        });
         app.manage(crate::browser::BrowserState::default());
         app.manage(crate::browser_agent::BrowserAgentManager::default());
 
@@ -67,6 +64,9 @@ impl JorenCore {
             let _ = tool_registry.register(def);
         }
         for def in crate::tools::get_edith_definitions() {
+            let _ = tool_registry.register(def);
+        }
+        for def in crate::tools::get_joren_definitions() {
             let _ = tool_registry.register(def);
         }
 
@@ -129,6 +129,10 @@ impl JorenCore {
             std::sync::Arc::new(runtime_state.clone()),
         ));
         domain_executors_arc.register(edith_executor);
+        let joren_executor = std::sync::Arc::new(crate::tools::JorenDomainExecutor::new(
+            std::sync::Arc::new(runtime_state.clone()),
+        ));
+        domain_executors_arc.register(joren_executor);
 
         // Wire Universal Tool Runtime into authoritative ConversationCore agentic loop
         conversation_core.set_tools(tool_router_arc.clone(), tool_registry_arc.clone());
@@ -421,44 +425,6 @@ impl JorenCore {
                 Ok(serde_json::to_value(res).unwrap())
             }
 
-            "agent_status" => {
-                let res = tokio_rt.block_on(crate::agent::agent_status(app.state()))?;
-                Ok(serde_json::to_value(res).unwrap())
-            }
-
-            "agent_chat" => {
-                let message = args.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let session_id = args.get("sessionId").or_else(|| args.get("session_id")).and_then(|v| v.as_str()).map(|s| s.to_string());
-                let res = tokio_rt.block_on(crate::agent::agent_chat(
-                    app.clone(),
-                    message,
-                    session_id,
-                    app.state(),
-                    app.state(),
-                    app.state(),
-                ))?;
-                Ok(serde_json::to_value(res).unwrap())
-            }
-
-            "agent_set_path" => {
-                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let res = tokio_rt.block_on(crate::agent::agent_set_path(path, app.state()))?;
-                Ok(serde_json::to_value(res).unwrap())
-            }
-
-            "agent_reset" => {
-                let res = tokio_rt.block_on(crate::agent::agent_reset(app.state()))?;
-                Ok(serde_json::to_value(res).unwrap())
-            }
-
-            "agent_resolve_proposal" => {
-                let proposal_id = args.get("proposalId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let session_id = args.get("sessionId").and_then(|v| v.as_str()).map(|s| s.to_string());
-                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let res = crate::agent_resolve_proposal(proposal_id, session_id, action)?;
-                Ok(serde_json::to_value(res).unwrap())
-            }
-
             "get_builtin_apps" => {
                 let res = crate::plugins::get_builtin_apps();
                 Ok(serde_json::to_value(res).unwrap())
@@ -602,6 +568,7 @@ impl JorenCore {
                 let res = tokio_rt.block_on(crate::policy_resolve_approval(
                     approval_id,
                     decision,
+                    app.state(),
                     app.state(),
                 ))?;
                 Ok(serde_json::to_value(res).unwrap())
@@ -1068,6 +1035,72 @@ impl JorenCore {
                 Ok(serde_json::to_value(res).unwrap())
             }
 
+            "computer_get_control_info" => {
+                let res = crate::computer_get_control_info()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "computer_pause_ai_control" => {
+                let reason = args.get("reason").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let res = crate::computer_pause_ai_control(reason, app.clone())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "computer_resume_ai_control" => {
+                let res = crate::computer_resume_ai_control(app.clone())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "computer_release_ai_control" => {
+                let res = crate::computer_release_ai_control(app.clone())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "wake_word_get_status" => {
+                let res = crate::wake_word_get_status()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "wake_word_set_enabled" => {
+                let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let res = crate::wake_word_set_enabled(enabled, app.state())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "awareness_get_status" => {
+                let res = crate::awareness_get_status()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "awareness_set_enabled" => {
+                let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let res = crate::awareness_set_enabled(enabled, app.state())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "agent_town_get_state" => {
+                let res = crate::agents::agent_town_get_state()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "agent_town_start_mission" => {
+                let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let res = tokio_rt.block_on(crate::agents::agent_town_start_mission(app.clone(), goal))?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "agent_town_send_message" => {
+                let agent_id = args.get("agentId").or_else(|| args.get("agent_id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let message = args.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let res = tokio_rt.block_on(crate::agents::agent_town_send_message(app.clone(), agent_id, message))?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "agent_town_stop_mission" => {
+                let res = crate::agents::agent_town_stop_mission(app.clone())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
             "browser_get_tab_control_info" => {
                 let tab_id = args.get("tabId").or_else(|| args.get("tab_id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let res = crate::browser_control::browser_get_tab_control_info(tab_id)?;
@@ -1194,6 +1227,7 @@ impl JorenCore {
             "browser_hide" | "browser_hide_all" => crate::cef::tabs::hide_all(),
             "browser_destroy" => crate::cef::tabs::hide_all(),
             "browser_set_bounds" | "browser_set_bounds_all" => crate::cef::tabs::set_bounds(args),
+            "browser_set_clipping_region" => crate::cef::tabs::set_clipping_region(args),
             "browser_go_back" | "browser_go_back_tab" => crate::cef::tabs::go_back(args),
             "browser_go_forward" | "browser_go_forward_tab" => crate::cef::tabs::go_forward(args),
             "browser_reload" | "browser_reload_tab" => crate::cef::tabs::reload(args),
@@ -1253,6 +1287,32 @@ impl JorenCore {
                 let conversation_id = args.get("conversationId").and_then(|v| v.as_str()).unwrap_or("default").to_string();
                 let provider_id = args.get("providerId").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let res = tokio_rt.block_on(crate::realtime_voice_start(conversation_id, provider_id, app.state()))?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "skills_list" => {
+                let res = crate::skills::list_skills()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "skills_save" => {
+                let id = args.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let markdown = args.get("markdown").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let res = crate::skills::create_or_update_skill(id.as_deref(), &name, &markdown)?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "skills_toggle" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let res = crate::skills::toggle_skill(&id, enabled)?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "skills_delete" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let res = crate::skills::delete_skill(&id)?;
                 Ok(serde_json::to_value(res).unwrap())
             }
 
@@ -1338,11 +1398,6 @@ mod tests {
             "tts_speak",
             "tts_stop",
             "transcribe_audio",
-            "agent_status",
-            "agent_chat",
-            "agent_set_path",
-            "agent_reset",
-            "agent_resolve_proposal",
             "get_builtin_apps",
             "get_plugins",
             "toggle_plugin",
@@ -1426,6 +1481,18 @@ mod tests {
             "browser_release_ai_control",
             "browser_pause_ai_control",
             "browser_resume_ai_control",
+            "computer_get_control_info",
+            "computer_pause_ai_control",
+            "computer_resume_ai_control",
+            "computer_release_ai_control",
+            "wake_word_get_status",
+            "wake_word_set_enabled",
+            "awareness_get_status",
+            "awareness_set_enabled",
+            "agent_town_get_state",
+            "agent_town_start_mission",
+            "agent_town_send_message",
+            "agent_town_stop_mission",
             "browser_get_tab_control_info",
             "browser_get_all_tab_controls",
             "browser_assess_action_risk",
@@ -1447,6 +1514,7 @@ mod tests {
             "browser_destroy",
             "browser_set_bounds",
             "browser_set_bounds_all",
+            "browser_set_clipping_region",
             "browser_go_back",
             "browser_go_back_tab",
             "browser_go_forward",
@@ -1504,6 +1572,10 @@ mod tests {
             "browser_tab_group_remove_tab",
             "browser_tab_group_reorder",
             "browser_tab_group_close_tabs",
+            "skills_list",
+            "skills_save",
+            "skills_toggle",
+            "skills_delete",
             "smoke_test_verify",
             "smoke_test_ack",
         ];

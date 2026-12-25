@@ -1,6 +1,15 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
-import { isTauri } from '../services/tauri';
+import {
+  isTauri,
+  invoke,
+  onComputerControlUpdated,
+  onVisionStepUpdated,
+  pauseAiComputerControl,
+  releaseAiComputerControl,
+  type ComputerControlInfo,
+  type VisionStepUpdate,
+} from '../services/tauri';
 import { browserController } from '../services/browserController';
 import {
   Activity,
@@ -17,6 +26,8 @@ import {
   Check,
   Globe,
   Sliders,
+  ShieldAlert,
+  Square,
 } from 'lucide-react';
 
 interface TopHudBarProps {
@@ -42,12 +53,57 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
   const [latency, setLatency] = useState(14);
   const [waveformBars, setWaveformBars] = useState<number[]>([30, 60, 45, 80, 50, 90, 40, 70, 35]);
   const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
+  const [computerControl, setComputerControl] = useState<ComputerControlInfo | null>(null);
+  const [visionStep, setVisionStep] = useState<VisionStepUpdate | null>(null);
   const modelMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let unsubCtrl: (() => void) | undefined;
+    let unsubStep: (() => void) | undefined;
+    onComputerControlUpdated((info) => {
+      setComputerControl(info);
+      if (info.control_state === 'USER_CONTROLLED') {
+        setVisionStep(null);
+      }
+    }).then((u) => { unsubCtrl = u; });
+    onVisionStepUpdated((step) => {
+      setVisionStep(step);
+    }).then((u) => { unsubStep = u; });
+    return () => {
+      unsubCtrl?.();
+      unsubStep?.();
+    };
+  }, []);
 
   // BUG #10: Close dropdown immediately when switching application views
   useEffect(() => {
     setIsModelMenuOpen(false);
   }, [activeTab]);
+
+  // Synchronize clipping region with native browser when model dropdown is open
+  useEffect(() => {
+    if (isModelMenuOpen && activeTab === 'browser') {
+      const updateClip = () => {
+        if (modelMenuRef.current) {
+          const rect = modelMenuRef.current.getBoundingClientRect();
+          browserController.setClippingRegion([{
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          }]);
+        }
+      };
+      updateClip();
+      const t = setTimeout(updateClip, 50);
+      return () => {
+        clearTimeout(t);
+        browserController.setClippingRegion([]);
+      };
+    } else {
+      browserController.setClippingRegion([]);
+    }
+  }, [isModelMenuOpen, activeTab]);
 
   // BUG #10: Close dropdown when pressing Escape key
   useEffect(() => {
@@ -112,11 +168,18 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
     return () => clearInterval(interval);
   }, [isSpeaking, isRecording]);
 
-  // Simulated latency jitter (12-18ms)
+  // Measure real IPC roundtrip latency every 5s
   useEffect(() => {
-    const interval = setInterval(() => {
-      setLatency(Math.floor(Math.random() * 6) + 12);
-    }, 4000);
+    const measureLatency = async () => {
+      if (!isTauri()) return;
+      const t0 = performance.now();
+      try {
+        await invoke('ping');
+        setLatency(Math.max(1, Math.round(performance.now() - t0)));
+      } catch {}
+    };
+    measureLatency();
+    const interval = setInterval(measureLatency, 5000);
     return () => clearInterval(interval);
   }, []);
 
@@ -143,7 +206,7 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
       providers.find((p) => p.id === settings.selectedProvider) ||
       customProviders.find((p) => p.id === settings.selectedProvider);
     const activeModelObj = activeProv?.models.find((m) => m.id === settings.selectedModel);
-    return activeModelObj?.label || settings.selectedModel || 'llama-3.3-70b';
+    return activeModelObj?.label || settings.selectedModel || 'Select Model';
   };
 
   return (
@@ -202,6 +265,27 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
 
       {/* Right: Telemetry Indicators + Clock + Model Selector + Dock Toggle */}
       <div className="flex items-center gap-3">
+        {computerControl?.control_state === 'AI_CONTROLLED' && (
+          <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-rose-500/20 border border-rose-400/50 text-rose-200 text-[11px] font-mono shadow-sm">
+            <ShieldAlert className="w-3.5 h-3.5 text-rose-400 animate-pulse shrink-0" />
+            <span className="max-w-[180px] truncate">
+              {visionStep ? `Vision ${visionStep.step}/${visionStep.maxSteps}: ${visionStep.action}` : 'AI Desktop Active (ESC stops)'}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                pauseAiComputerControl('User clicked Emergency Stop in HUD');
+                releaseAiComputerControl();
+                showToast('AI desktop control stopped', 'info');
+              }}
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold text-[10px] cursor-pointer"
+              title="Emergency Stop AI Desktop Control"
+            >
+              <Square className="w-2.5 h-2.5 fill-current" />
+              STOP
+            </button>
+          </div>
+        )}
         {/* Host Info */}
         <div className="hidden lg:flex items-center gap-1.5 text-[11px] font-mono text-slate-400 bg-white/[0.02] px-2.5 py-1 rounded-lg border border-white/5">
           <Wifi className="w-3 h-3 text-cyan-400" />
@@ -249,35 +333,41 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
                         )}
                       </div>
 
-                      <div className="space-y-0.5">
-                        {prov.models.map((m) => {
-                          const isSelected =
-                            settings.aiMode === 'api' &&
-                            settings.selectedProvider === prov.id &&
-                            settings.selectedModel === m.id;
+                      {prov.models.length === 0 ? (
+                        <div className="px-2.5 py-1 text-[10px] text-slate-500 italic font-mono">
+                          No models discovered. Fetch in Settings.
+                        </div>
+                      ) : (
+                        <div className="space-y-0.5">
+                          {prov.models.map((m) => {
+                            const isSelected =
+                              settings.aiMode === 'api' &&
+                              settings.selectedProvider === prov.id &&
+                              settings.selectedModel === m.id;
 
-                          return (
-                            <button
-                              key={m.id}
-                              type="button"
-                              onClick={() => handleSelectModel(prov.id, m.id, m.label)}
-                              className={`w-full px-2.5 py-1.5 rounded-xl text-left transition flex items-center justify-between group cursor-pointer ${
-                                isSelected
-                                  ? 'bg-cyan-500/20 text-white font-bold border border-cyan-500/40 shadow-sm'
-                                  : 'hover:bg-white/[0.05] text-slate-300'
-                              }`}
-                            >
-                              <div className="truncate mr-2">
-                                <div className="truncate text-xs">{m.label}</div>
-                                <div className="text-[10px] font-mono text-cyan-400/70 truncate">{m.id}</div>
-                              </div>
-                              {isSelected && (
-                                <Check className="w-4 h-4 text-cyan-400 shrink-0" />
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => handleSelectModel(prov.id, m.id, m.label)}
+                                className={`w-full px-2.5 py-1.5 rounded-xl text-left transition flex items-center justify-between group cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-cyan-500/20 text-white font-bold border border-cyan-500/40 shadow-sm'
+                                    : 'hover:bg-white/[0.05] text-slate-300'
+                                }`}
+                              >
+                                <div className="truncate mr-2">
+                                  <div className="truncate text-xs">{m.label}</div>
+                                  <div className="text-[10px] font-mono text-cyan-400/70 truncate">{m.id}</div>
+                                </div>
+                                {isSelected && (
+                                  <Check className="w-4 h-4 text-cyan-400 shrink-0" />
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   );
                 })}

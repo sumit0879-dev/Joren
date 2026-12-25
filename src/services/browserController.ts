@@ -155,6 +155,28 @@ class BrowserController {
   private isVisible = false;
   private currentBounds: BrowserViewportBounds | null = null;
   private listeners: Set<BrowserStateListener> = new Set();
+  private eventsInitialized = false;
+
+  constructor() {
+    this.initBackendEvents();
+  }
+
+  private initBackendEvents(): void {
+    if (this.eventsInitialized || typeof window === 'undefined') return;
+    this.eventsInitialized = true;
+    tauriService
+      .listen<BrowserMultiStateInfo>('browser-state-updated', (ev) => {
+        const s = ev.payload;
+        if (s && Array.isArray(s.tabs)) {
+          this.tabs = s.tabs;
+          this.activeTabId = s.active_tab_id;
+          this.isVisible = s.is_visible;
+          if (s.bounds) this.currentBounds = s.bounds;
+          this.notify();
+        }
+      })
+      .catch(() => {});
+  }
 
   public subscribe(listener: BrowserStateListener): () => void {
     this.listeners.add(listener);
@@ -312,10 +334,15 @@ class BrowserController {
     }
     try {
       const res = await tauriService.browserNavigateTab(tabId, normalized);
-      if (tab) {
-        tab.url = res;
-        tab.is_loading = false;
-        this.notify();
+      await this.refreshMultiState().catch(() => {
+        if (tab) {
+          tab.url = res;
+          tab.is_loading = false;
+          this.notify();
+        }
+      });
+      if (!res.startsWith('joren://') && !res.startsWith('about:')) {
+        tauriService.browserHistoryAdd(res, tab?.title || res, tabId).catch(() => {});
       }
       return res;
     } catch (err) {
@@ -332,6 +359,7 @@ class BrowserController {
     const targetId = tabId || this.activeTabId;
     if (targetId) {
       await tauriService.browserGoBackTab(targetId);
+      setTimeout(() => { this.refreshMultiState().catch(() => {}); }, 80);
     }
   }
 
@@ -339,6 +367,7 @@ class BrowserController {
     const targetId = tabId || this.activeTabId;
     if (targetId) {
       await tauriService.browserGoForwardTab(targetId);
+      setTimeout(() => { this.refreshMultiState().catch(() => {}); }, 80);
     }
   }
 
@@ -346,6 +375,7 @@ class BrowserController {
     const targetId = tabId || this.activeTabId;
     if (targetId) {
       await tauriService.browserReloadTab(targetId);
+      setTimeout(() => { this.refreshMultiState().catch(() => {}); }, 80);
     }
   }
 
@@ -366,6 +396,14 @@ class BrowserController {
       this.isVisible = true;
       await tauriService.browserShowActive(this.currentBounds || undefined);
       this.notify();
+    }
+  }
+
+  public async setClippingRegion(cutouts: Array<{ x: number; y: number; width: number; height: number }>): Promise<void> {
+    try {
+      await tauriService.browserSetClippingRegion(cutouts);
+    } catch (e) {
+      console.warn('Failed to set clipping region:', e);
     }
   }
 

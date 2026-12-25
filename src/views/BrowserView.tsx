@@ -44,6 +44,7 @@ import {
   Code2,
   FolderPlus,
   Loader2,
+  Home,
 } from 'lucide-react';
 import { browserController, SEARCH_ENGINES } from '../services/browserController';
 import { useApp } from '../context/AppContext';
@@ -127,12 +128,43 @@ export const BrowserView: React.FC = () => {
   // Context Menu state & dismiss listener
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; tabId: string } | null>(null);
 
+  // In-place floating overlays (Downloads drawer, Overflow menu & Tab Search)
+  const [isDownloadsDrawerOpen, setIsDownloadsDrawerOpen] = useState(false);
+  const [isOverflowMenuOpen, setIsOverflowMenuOpen] = useState(false);
+  const [isTabSearchOpen, setIsTabSearchOpen] = useState(false);
+  const [showBookmarksBar, setShowBookmarksBar] = useState(true);
+  const downloadsDrawerRef = useRef<HTMLDivElement>(null);
+  const overflowMenuRef = useRef<HTMLDivElement>(null);
+  const tabSearchRef = useRef<HTMLDivElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     if (!contextMenu) return;
     const handleClose = () => setContextMenu(null);
     window.addEventListener('click', handleClose);
     return () => window.removeEventListener('click', handleClose);
   }, [contextMenu]);
+
+  // Click-outside listener for floating drawers
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (downloadsDrawerRef.current && !downloadsDrawerRef.current.contains(e.target as Node)) {
+        setIsDownloadsDrawerOpen(false);
+      }
+      if (overflowMenuRef.current && !overflowMenuRef.current.contains(e.target as Node)) {
+        setIsOverflowMenuOpen(false);
+      }
+      if (tabSearchRef.current && !tabSearchRef.current.contains(e.target as Node)) {
+        setIsTabSearchOpen(false);
+      }
+    };
+    if (isDownloadsDrawerOpen || isOverflowMenuOpen || isTabSearchOpen) {
+      document.addEventListener('mousedown', handleClickOutside);
+    }
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [isDownloadsDrawerOpen, isOverflowMenuOpen, isTabSearchOpen]);
 
   // Viewport & Omnibox Refs
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -145,6 +177,31 @@ export const BrowserView: React.FC = () => {
     () => browserState.tabs.find((t) => t.id === browserState.active_tab_id),
     [browserState.tabs, browserState.active_tab_id]
   );
+
+  const canGoBack = activeTab?.can_go_back || false;
+  const canGoForward = activeTab?.can_go_forward || false;
+
+  // Airspace Surface Clipping synchronization for overlays
+  useEffect(() => {
+    const cutouts: Array<{ x: number; y: number; width: number; height: number }> = [];
+    if (isDownloadsDrawerOpen && downloadsDrawerRef.current) {
+      const r = downloadsDrawerRef.current.getBoundingClientRect();
+      cutouts.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
+    }
+    if (isOverflowMenuOpen && overflowMenuRef.current) {
+      const r = overflowMenuRef.current.getBoundingClientRect();
+      cutouts.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
+    }
+    if (contextMenu && contextMenuRef.current) {
+      const r = contextMenuRef.current.getBoundingClientRect();
+      cutouts.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
+    }
+    if (isTabSearchOpen && tabSearchRef.current) {
+      const r = tabSearchRef.current.getBoundingClientRect();
+      cutouts.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
+    }
+    browserController.setClippingRegion(cutouts);
+  }, [isDownloadsDrawerOpen, isOverflowMenuOpen, isTabSearchOpen, contextMenu]);
 
   const activeProfileName = useMemo(() => {
     const active = profilesList.find((p) => p.is_active);
@@ -291,6 +348,42 @@ export const BrowserView: React.FC = () => {
       clearTimeout(t2);
     };
   }, [isTelemetryOpen, syncBounds]);
+
+  // Sync CEF HWND bounds whenever bookmarks bar toggles
+  useEffect(() => {
+    syncBounds();
+    const t = setTimeout(() => syncBounds(), 80);
+    return () => clearTimeout(t);
+  }, [showBookmarksBar, syncBounds]);
+
+  const shortcutHandlersRef = useRef<{
+    handleCreateNewTab: (url?: string) => void;
+    handleReopenTab: () => void;
+    handleCloseTab: () => void;
+    handleOpenFind: () => void;
+  } | null>(null);
+
+  // Listen to shortcuts forwarded from native CEF child website HWNDs
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unsub: (() => void) | undefined;
+    listen<{ action?: string }>('joren-browser-shortcut', (ev) => {
+      const action = ev.payload?.action;
+      if (action === 'focus_omnibox') {
+        omniboxInputRef.current?.focus();
+        omniboxInputRef.current?.select();
+      } else if (action === 'new_tab') {
+        shortcutHandlersRef.current?.handleCreateNewTab('joren://newtab');
+      } else if (action === 'reopen_tab') {
+        shortcutHandlersRef.current?.handleReopenTab();
+      } else if (action === 'close_tab') {
+        shortcutHandlersRef.current?.handleCloseTab();
+      } else if (action === 'find') {
+        shortcutHandlersRef.current?.handleOpenFind();
+      }
+    }).then((fn) => { unsub = fn; }).catch(() => {});
+    return () => { if (unsub) unsub(); };
+  }, []);
 
   // Subscribe to BrowserController state changes
   useEffect(() => {
@@ -558,6 +651,13 @@ export const BrowserView: React.FC = () => {
     }, 50);
   }, []);
 
+  shortcutHandlersRef.current = {
+    handleCreateNewTab,
+    handleReopenTab,
+    handleCloseTab,
+    handleOpenFind,
+  };
+
   const handleCloseFind = useCallback(async () => {
     setShowFindHud(false);
     setFindQuery('');
@@ -592,23 +692,26 @@ export const BrowserView: React.FC = () => {
     setContextMenu({ x: e.clientX, y: e.clientY, tabId });
   }, []);
 
-  // 2. History Quick Handler
-  const handleHistoryMenu = useCallback((e: React.MouseEvent) => {
+  // 2. History Quick Handler: Open in a new tab without displacing active website
+  const handleHistoryMenu = useCallback(async (e: React.MouseEvent) => {
     e.preventDefault();
-    handleNavigate(undefined, 'joren://history');
-  }, [handleNavigate]);
+    const newId = `tab_${Date.now()}`;
+    await browserController.createTab(newId, 'joren://history');
+  }, []);
 
-  // 3. Bookmarks Quick Handler
-  const handleBookmarksMenu = useCallback((e: React.MouseEvent) => {
+  // 3. Bookmarks Quick Handler: Open in a new tab without displacing active website
+  const handleBookmarksMenu = useCallback(async (e: React.MouseEvent) => {
     e.preventDefault();
-    handleNavigate(undefined, 'joren://bookmarks');
-  }, [handleNavigate]);
+    const newId = `tab_${Date.now()}`;
+    await browserController.createTab(newId, 'joren://bookmarks');
+  }, []);
 
-  // 4. Downloads Quick Handler
+  // 4. Downloads Quick Handler: Toggle in-place floating drawer
   const handleDownloadsMenu = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
-    handleNavigate(undefined, 'joren://downloads');
-  }, [handleNavigate]);
+    setIsDownloadsDrawerOpen((prev) => !prev);
+    setIsOverflowMenuOpen(false);
+  }, []);
 
   // 5. Profiles Quick Handler
   const handleProfilesMenu = useCallback((e: React.MouseEvent) => {
@@ -622,11 +725,12 @@ export const BrowserView: React.FC = () => {
     handleNavigate(undefined, 'joren://privacy');
   }, [handleNavigate]);
 
-  // 7. Overflow / More Menu Handler
+  // 7. Overflow / More Menu Handler: Toggle floating actions dropdown
   const handleOverflowMenu = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
-    handleNavigate(undefined, 'joren://settings');
-  }, [handleNavigate]);
+    setIsOverflowMenuOpen((prev) => !prev);
+    setIsDownloadsDrawerOpen(false);
+  }, []);
 
   // --- Keyboard Shortcuts Matrix Dispatcher ---
   useEffect(() => {
@@ -706,6 +810,12 @@ export const BrowserView: React.FC = () => {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setShowBookmarksBar((p) => !p);
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         handleNavigate(undefined, 'joren://bookmarks');
@@ -778,61 +888,113 @@ export const BrowserView: React.FC = () => {
   };
 
   return (
-    <div className="flex flex-col h-full w-full bg-[#02050e] text-slate-100 select-none overflow-hidden font-sans">
+    <div className="flex flex-col h-full w-full bg-[#202124] text-slate-100 select-none overflow-hidden font-sans">
       {/* ========================================================================= */}
-      {/* 1. FIXED TOP BROWSER CHROME: TAB STRIP                                   */}
+      {/* 1. CHROME TAB STRIP                                                       */}
       {/* ========================================================================= */}
-      <div className="h-9 bg-[#040813] border-b border-white/[0.08] flex items-center px-2 shrink-0 z-30 overflow-x-auto no-scrollbar">
-        <div className="flex items-center space-x-1.5 flex-1 min-w-0">
+      <div className="h-[38px] bg-[#131720] flex items-end px-2 pt-1.5 gap-1 shrink-0 z-30 relative border-b border-white/[0.04]">
+        {/* Tab Search Dropdown Trigger */}
+        <div className="relative mb-1 shrink-0" ref={tabSearchRef}>
+          <button
+            type="button"
+            onClick={() => setIsTabSearchOpen((p) => !p)}
+            className="w-7 h-7 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-100 hover:bg-white/[0.08] transition"
+            title="Search Tabs"
+            aria-label="Search Tabs"
+          >
+            <ChevronDown className="w-3.5 h-3.5" />
+          </button>
+          {isTabSearchOpen && (
+            <div className="absolute top-9 left-0 w-72 max-h-80 overflow-y-auto rounded-2xl bg-[#202124]/98 backdrop-blur-2xl border border-white/12 shadow-2xl p-2 z-50 flex flex-col gap-1">
+              <div className="px-2 py-1 text-[11px] font-semibold text-slate-400 border-b border-white/10">
+                Open Tabs ({browserState.tabs.length})
+              </div>
+              {browserState.tabs.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    handleSwitchTab(t.id);
+                    setIsTabSearchOpen(false);
+                  }}
+                  className={`w-full px-2.5 py-2 rounded-xl flex items-center gap-2 text-left text-xs transition ${
+                    t.id === browserState.active_tab_id
+                      ? 'bg-blue-500/20 text-blue-200'
+                      : 'hover:bg-white/[0.06] text-slate-300'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-medium">{t.title || 'New Tab'}</div>
+                    <div className="truncate text-[10px] text-slate-500">{t.url}</div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Scrollable Tabs Row */}
+        <div className="flex items-end gap-0.5 flex-1 min-w-0 overflow-x-auto no-scrollbar">
           {browserState.tabs.map((tab) => {
             const isActive = tab.id === browserState.active_tab_id;
+            const grp = tabGroups.find((g) => g.id === tab.group_id);
             return (
               <div
                 key={tab.id}
                 onClick={() => handleSwitchTab(tab.id)}
                 onContextMenu={(e) => handleTabContextMenu(e, tab.id)}
-                className={`group relative flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs transition cursor-pointer max-w-[180px] min-w-[90px] border ${
+                className={`group relative flex items-center gap-2 px-3 h-[32px] text-xs transition-all cursor-pointer select-none ${
+                  tab.is_pinned ? 'max-w-[44px] min-w-[40px] justify-center px-2' : 'max-w-[215px] min-w-[110px] flex-1'
+                } ${
                   isActive
-                    ? 'bg-[#0a1124] border-white/[0.12] text-white shadow-sm'
-                    : 'bg-[#060c1c]/70 border-white/[0.04] text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]'
+                    ? 'bg-[#202124] text-white rounded-t-xl z-10 shadow-[0_-1px_6px_rgba(0,0,0,0.35)] border-t border-x border-white/[0.08]'
+                    : 'bg-transparent text-slate-400 hover:text-slate-200 hover:bg-white/[0.06] rounded-t-lg mb-0.5 h-[28px]'
                 }`}
                 title={tab.title || tab.url}
               >
-                {/* Favicon or Globe */}
-                {tab.favicon ? (
-                  <img src={tab.favicon} alt="" className="w-3.5 h-3.5 rounded shrink-0 object-contain" />
-                ) : tab.is_loading ? (
-                  <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin shrink-0" />
+                {grp && (
+                  <span
+                    className="w-1.5 h-3.5 rounded-full shrink-0"
+                    style={{ backgroundColor: grp.color || '#60a5fa' }}
+                  />
+                )}
+                {tab.is_loading ? (
+                  <Loader2 className="w-3.5 h-3.5 text-blue-400 animate-spin shrink-0" />
+                ) : tab.favicon ? (
+                  <img src={tab.favicon} alt="" className="w-3.5 h-3.5 rounded-sm shrink-0 object-contain" />
                 ) : (
-                  <Globe className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-cyan-400' : 'text-slate-500'}`} />
+                  <Globe className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-blue-400' : 'text-slate-500'}`} />
                 )}
 
-                {/* Tab Title */}
-                <span className="truncate flex-1 font-medium text-[11px]">
-                  {tab.title && tab.title !== 'Simulated Tab'
-                    ? tab.title
-                    : (tab.url === 'joren://newtab' || tab.url === 'edith://newtab' || !tab.url ? 'New Tab' : tab.url)}
-                </span>
+                {!tab.is_pinned && (
+                  <span className="truncate flex-1 font-normal text-[12px] tracking-tight">
+                    {tab.title && tab.title !== 'Simulated Tab'
+                      ? tab.title
+                      : (tab.url === 'joren://newtab' || tab.url === 'edith://newtab' || !tab.url ? 'New Tab' : tab.url)}
+                  </span>
+                )}
 
-                {/* Pin Indicator */}
-                {tab.is_pinned && <Pin className="w-3 h-3 text-cyan-400 shrink-0 rotate-45" />}
-
-                {/* Close Tab Button */}
-                <button
-                  onClick={(e) => handleCloseTab(e, tab.id)}
-                  className="opacity-0 group-hover:opacity-100 hover:bg-white/10 rounded p-0.5 text-slate-400 hover:text-white transition"
-                  title="Close Tab (Ctrl+W)"
-                >
-                  <X className="w-3 h-3" />
-                </button>
+                {!tab.is_pinned && (
+                  <button
+                    type="button"
+                    onClick={(e) => handleCloseTab(e, tab.id)}
+                    className={`rounded-full p-0.5 text-slate-400 hover:text-white hover:bg-white/15 transition shrink-0 ${
+                      isActive ? 'opacity-80 hover:opacity-100' : 'opacity-0 group-hover:opacity-100'
+                    }`}
+                    title="Close Tab (Ctrl+W)"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
               </div>
             );
           })}
 
-          {/* New Tab Button */}
           <button
+            type="button"
             onClick={() => handleCreateNewTab('joren://newtab')}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-cyan-400 hover:bg-white/[0.06] transition shrink-0"
+            className="w-7 h-7 mb-0.5 ml-1 rounded-full flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/[0.1] transition shrink-0"
             title="New Tab (Ctrl+T)"
             aria-label="New Tab"
           >
@@ -842,54 +1004,77 @@ export const BrowserView: React.FC = () => {
       </div>
 
       {/* ========================================================================= */}
-      {/* 2. FIXED BROWSER CHROME: COMPACT NAVIGATION & OMNIBOX TOOLBAR             */}
+      {/* 2. CHROME NAVIGATION & PILL OMNIBOX TOOLBAR                               */}
       {/* ========================================================================= */}
-      <div className="h-11 bg-[#050914] border-b border-white/[0.08] px-3 flex items-center gap-2 shrink-0 z-30">
-        {/* Left Navigation Controls */}
-        <div className="flex items-center space-x-1 shrink-0">
+      <div className="h-[44px] bg-[#202124] border-b border-white/[0.06] px-2.5 flex items-center gap-1.5 shrink-0 z-30">
+        <div className="flex items-center gap-0.5 shrink-0">
           <button
+            type="button"
             onClick={() => browserController.goBack()}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-cyan-400 hover:bg-white/[0.05] transition"
-            title="Back (Alt+Left)"
+            disabled={!canGoBack}
+            className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
+              canGoBack
+                ? 'text-slate-200 hover:bg-white/[0.1] active:bg-white/[0.16] cursor-pointer'
+                : 'text-slate-600 opacity-45 cursor-not-allowed'
+            }`}
+            title="Click to go back (Alt+Left)"
             aria-label="Back"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
           <button
+            type="button"
             onClick={() => browserController.goForward()}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-cyan-400 hover:bg-white/[0.05] transition"
-            title="Forward (Alt+Right)"
+            disabled={!canGoForward}
+            className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
+              canGoForward
+                ? 'text-slate-200 hover:bg-white/[0.1] active:bg-white/[0.16] cursor-pointer'
+                : 'text-slate-600 opacity-45 cursor-not-allowed'
+            }`}
+            title="Click to go forward (Alt+Right)"
             aria-label="Forward"
           >
             <ArrowRight className="w-4 h-4" />
           </button>
           <button
+            type="button"
             onClick={() => browserController.reload()}
-            className={`w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-cyan-400 hover:bg-white/[0.05] transition ${
-              isLoading ? 'animate-spin text-cyan-400' : ''
-            }`}
-            title="Reload (Ctrl+R)"
+            className="w-8 h-8 rounded-full flex items-center justify-center text-slate-200 hover:bg-white/[0.1] active:bg-white/[0.16] transition cursor-pointer"
+            title={isLoading ? 'Reload / Stop (Ctrl+R)' : 'Reload this page (Ctrl+R / F5)'}
             aria-label="Reload"
           >
-            <RotateCw className="w-3.5 h-3.5" />
+            <RotateCw className={`w-4 h-4 ${isLoading ? 'animate-spin text-blue-400' : ''}`} />
+          </button>
+          <button
+            type="button"
+            onClick={() => handleNavigate(undefined, 'joren://newtab')}
+            className="w-8 h-8 rounded-full flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/[0.1] transition cursor-pointer"
+            title="Open Home / New Tab"
+            aria-label="Home"
+          >
+            <Home className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Center: Real Omnibox Address Bar */}
+        {/* Chrome Pill Omnibox */}
         <form onSubmit={handleNavigate} className="flex-1 min-w-[200px] flex items-center">
-          <div className="w-full flex items-center bg-[#090e1a] border border-white/[0.1] focus-within:border-cyan-500/60 rounded-xl px-2.5 py-1 transition shadow-inner">
-            {/* Site Security Lock Icon */}
+          <div className="w-full h-[32px] flex items-center bg-[#121620] hover:bg-[#161b28] border border-white/[0.08] focus-within:border-blue-400/75 focus-within:bg-[#0d111a] focus-within:ring-2 focus-within:ring-blue-500/20 rounded-full px-3 transition">
             <button
               type="button"
               onClick={handleSecurityMenu}
-              className="text-slate-400 hover:text-emerald-400 mr-2 shrink-0 transition"
-              title="Site Security & Connection Info"
+              className="w-6 h-6 -ml-1 mr-1.5 rounded-full hover:bg-white/[0.08] flex items-center justify-center shrink-0 transition"
+              title="View site information & privacy"
               aria-label="Site Security"
             >
-              <Lock className="w-3.5 h-3.5 text-emerald-400" />
+              {activeTab?.url?.startsWith('https://') ? (
+                <Lock className="w-3.5 h-3.5 text-emerald-400" />
+              ) : isInternalPage ? (
+                <Search className="w-3.5 h-3.5 text-blue-400" />
+              ) : (
+                <Shield className="w-3.5 h-3.5 text-amber-400" />
+              )}
             </button>
 
-            {/* Editable Omnibox Input */}
             <input
               ref={omniboxInputRef}
               type="text"
@@ -906,19 +1091,29 @@ export const BrowserView: React.FC = () => {
               }}
               onChange={(e) => setInputUrl(e.target.value)}
               onKeyDown={handleOmniboxKeyDown}
-              placeholder={`Search with ${activeSearchEngine.name} or enter address (Ctrl+L)...`}
-              className="w-full bg-transparent text-xs text-slate-100 placeholder-slate-500 focus:outline-none font-mono"
+              placeholder={`Search ${activeSearchEngine.name} or type a URL`}
+              className="w-full bg-transparent text-[13px] text-slate-100 placeholder-slate-400 focus:outline-none font-sans"
               spellCheck={false}
             />
 
-            {/* Bookmark Star Toggle */}
+            {activeTab && activeTab.zoom_level && Math.abs(activeTab.zoom_level - 1.0) > 0.02 && (
+              <button
+                type="button"
+                onClick={handleZoomReset}
+                className="px-2 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] text-slate-200 font-medium mr-1 shrink-0"
+                title="Reset zoom (Ctrl+0)"
+              >
+                {Math.round(activeTab.zoom_level * 100)}%
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleToggleBookmarkActiveTab}
-              className={`transition shrink-0 ml-1.5 p-0.5 rounded hover:bg-white/[0.08] ${
-                isActiveTabBookmarked ? 'text-amber-400' : 'text-slate-500 hover:text-amber-400'
+              className={`w-6 h-6 -mr-1 rounded-full flex items-center justify-center transition shrink-0 hover:bg-white/[0.1] ${
+                isActiveTabBookmarked ? 'text-blue-400' : 'text-slate-400 hover:text-slate-200'
               }`}
-              title={isActiveTabBookmarked ? 'Bookmarked (Click to remove)' : 'Bookmark this tab (Ctrl+D)'}
+              title={isActiveTabBookmarked ? 'Edit / Remove bookmark' : 'Bookmark this tab (Ctrl+D)'}
               aria-label="Bookmark"
             >
               <Star className={`w-3.5 h-3.5 ${isActiveTabBookmarked ? 'fill-current' : ''}`} />
@@ -926,94 +1121,331 @@ export const BrowserView: React.FC = () => {
           </div>
         </form>
 
-        {/* Right: Compact Browser Actions (Tier B Flyouts & Overflow) */}
-        <div className="flex items-center space-x-1 shrink-0">
-          {/* History Icon */}
+        {/* Right: Chrome Actions & 3-Dot Menu */}
+        <div className="flex items-center gap-0.5 shrink-0 relative">
+          {!isInternalPage && (
+            <button
+              type="button"
+              onClick={() => handleToggleReaderMode(activeTab?.id)}
+              className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer ${
+                activeTab?.is_reader_mode
+                  ? 'bg-blue-500/20 text-blue-300'
+                  : 'text-slate-300 hover:text-white hover:bg-white/[0.1]'
+              }`}
+              title="Toggle Reader View"
+              aria-label="Reader Mode"
+            >
+              <BookOpen className="w-4 h-4" />
+            </button>
+          )}
+
           <button
+            type="button"
+            onClick={handleDownloadsMenu}
+            className="relative w-8 h-8 rounded-full flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/[0.1] transition cursor-pointer"
+            title="Downloads (Ctrl+J)"
+            aria-label="Downloads"
+          >
+            <Download className="w-4 h-4" />
+            {activeDownloadsCount > 0 && (
+              <span className="absolute top-1.5 right-1.5 w-2 h-2 bg-blue-400 rounded-full animate-pulse" />
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={handleHistoryMenu}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-cyan-400 hover:bg-white/[0.05] transition"
+            className="w-8 h-8 rounded-full flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/[0.1] transition cursor-pointer"
             title="History (Ctrl+H)"
             aria-label="History"
           >
             <History className="w-4 h-4" />
           </button>
 
-          {/* Downloads Icon */}
           <button
-            onClick={handleDownloadsMenu}
-            className="relative w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-emerald-400 hover:bg-white/[0.05] transition"
-            title="Downloads (Ctrl+J)"
-            aria-label="Downloads"
-          >
-            <Download className="w-4 h-4" />
-            {activeDownloadsCount > 0 && (
-              <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-emerald-400 rounded-full animate-pulse" />
-            )}
-          </button>
-
-          {/* Bookmarks Icon */}
-          <button
-            onClick={handleBookmarksMenu}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-amber-400 hover:bg-white/[0.05] transition"
-            title="Bookmarks (Ctrl+Shift+O)"
-            aria-label="Bookmarks"
-          >
-            <Bookmark className="w-4 h-4" />
-          </button>
-
-          {/* Profiles Icon */}
-          <button
+            type="button"
             onClick={handleProfilesMenu}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-cyan-400 hover:bg-white/[0.05] transition"
+            className="h-7 px-2 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] flex items-center gap-1.5 text-xs text-slate-200 transition cursor-pointer mx-0.5"
             title={`Profile: ${activeProfileName}`}
             aria-label="Profiles"
           >
-            <User className="w-4 h-4" />
+            <User className="w-3.5 h-3.5 text-blue-400" />
+            <span className="hidden md:inline max-w-[70px] truncate text-[11px] font-medium">{activeProfileName}</span>
           </button>
 
-          {/* Overflow Menu (⋮) */}
           <button
+            type="button"
             onClick={handleOverflowMenu}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/[0.05] transition"
-            title="More Tools & Settings"
+            className="w-8 h-8 rounded-full flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/[0.1] transition cursor-pointer"
+            title="Customize and control Joren Browser"
             aria-label="More"
           >
             <MoreVertical className="w-4 h-4" />
           </button>
+
+          {/* In-place Floating Downloads Drawer */}
+          {isDownloadsDrawerOpen && (
+            <div
+              ref={downloadsDrawerRef}
+              className="absolute top-10 right-10 w-80 sm:w-96 max-h-[460px] bg-[#202124]/98 backdrop-blur-2xl border border-white/12 rounded-2xl shadow-2xl z-50 p-3 flex flex-col gap-2"
+            >
+              <div className="flex items-center justify-between pb-2 border-b border-white/10">
+                <span className="font-semibold text-xs text-white flex items-center gap-1.5">
+                  <Download className="w-3.5 h-3.5 text-blue-400" />
+                  <span>Recent downloads</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const newId = `tab_${Date.now()}`;
+                    browserController.createTab(newId, 'joren://downloads');
+                    setIsDownloadsDrawerOpen(false);
+                  }}
+                  className="text-[11px] text-blue-400 hover:underline cursor-pointer"
+                >
+                  View All
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto space-y-2 max-h-72 custom-scrollbar pr-1">
+                {downloadsList.length === 0 ? (
+                  <div className="text-center py-6 text-slate-400 text-xs">No active or recent downloads</div>
+                ) : (
+                  downloadsList.slice(0, 10).map((d) => (
+                    <div key={d.id} className="p-2.5 rounded-xl bg-white/[0.04] border border-white/5 flex flex-col gap-1 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-200 truncate mr-2" title={d.filename}>{d.filename}</span>
+                        <span className={`text-[10px] uppercase font-bold ${d.status === 'COMPLETED' ? 'text-emerald-400' : d.status === 'DOWNLOADING' ? 'text-blue-400 animate-pulse' : 'text-slate-400'}`}>
+                          {d.status}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] text-slate-400">
+                        <span className="truncate max-w-[200px]">{d.url}</span>
+                        <span>{Math.round(d.progress * 100)}%</span>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Chrome 3-Dot Overflow Menu */}
+          {isOverflowMenuOpen && (
+            <div
+              ref={overflowMenuRef}
+              className="absolute top-10 right-0 w-64 bg-[#202124]/98 backdrop-blur-2xl border border-white/12 rounded-2xl shadow-2xl z-50 p-1.5 text-xs flex flex-col gap-0.5"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  handleCreateNewTab();
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>New tab</span>
+                <span className="text-[10px] text-slate-500">Ctrl+T</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleReopenTab();
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>Reopen closed tab</span>
+                <span className="text-[10px] text-slate-500">Ctrl+Shift+T</span>
+              </button>
+              <div className="h-px bg-white/10 my-1" />
+              <button
+                type="button"
+                onClick={() => {
+                  setShowBookmarksBar((p) => !p);
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>{showBookmarksBar ? 'Hide bookmarks bar' : 'Show bookmarks bar'}</span>
+                <span className="text-[10px] text-slate-500">Ctrl+Shift+B</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const newId = `tab_${Date.now()}`;
+                  browserController.createTab(newId, 'joren://bookmarks');
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>Bookmarks</span>
+                <span className="text-[10px] text-slate-500">Ctrl+Shift+O</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const newId = `tab_${Date.now()}`;
+                  browserController.createTab(newId, 'joren://history');
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>History</span>
+                <span className="text-[10px] text-slate-500">Ctrl+H</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsDownloadsDrawerOpen(true);
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>Downloads</span>
+                <span className="text-[10px] text-slate-500">Ctrl+J</span>
+              </button>
+              <div className="h-px bg-white/10 my-1" />
+              <button
+                type="button"
+                onClick={() => {
+                  handleZoomIn();
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>Zoom in</span>
+                <span className="text-[10px] text-slate-500">Ctrl++</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleZoomOut();
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>Zoom out</span>
+                <span className="text-[10px] text-slate-500">Ctrl+-</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleZoomReset();
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>Reset zoom</span>
+                <span className="text-[10px] text-slate-500">Ctrl+0</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleOpenFind();
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>Find in page...</span>
+                <span className="text-[10px] text-slate-500">Ctrl+F</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handlePrint();
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>Print...</span>
+                <span className="text-[10px] text-slate-500">Ctrl+P</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleSavePageHtml();
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>Save page as...</span>
+                <span className="text-[10px] text-slate-500">Ctrl+S</span>
+              </button>
+              <div className="h-px bg-white/10 my-1" />
+              <button
+                type="button"
+                onClick={() => {
+                  const newId = `tab_${Date.now()}`;
+                  browserController.createTab(newId, 'joren://settings');
+                  setIsOverflowMenuOpen(false);
+                }}
+                className="w-full px-3 py-2 rounded-lg text-left hover:bg-white/[0.08] text-slate-200 flex items-center justify-between cursor-pointer"
+              >
+                <span>Settings</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
       {/* ========================================================================= */}
-      {/* 3. FIXED CONTENT VIEWPORT (Zero Gap, Zero Displacement, Single Surface)  */}
+      {/* 2B. CHROME BOOKMARKS BAR (Collapsible)                                    */}
+      {/* ========================================================================= */}
+      {showBookmarksBar && (
+        <div className="h-[30px] bg-[#202124] border-b border-white/[0.06] px-3 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0 z-20">
+          {bookmarksList.length === 0 ? (
+            <span className="text-[11px] text-slate-500">
+              Click the ★ icon in the address bar to add bookmarks here
+            </span>
+          ) : (
+            bookmarksList.slice(0, 12).map((bm) => (
+              <button
+                key={bm.id}
+                type="button"
+                onClick={() => handleNavigate(undefined, bm.url)}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-full hover:bg-white/[0.08] text-[11px] text-slate-200 max-w-[160px] shrink-0 transition"
+                title={bm.url}
+              >
+                <Globe className="w-3 h-3 text-blue-400 shrink-0" />
+                <span className="truncate">{bm.title || bm.url}</span>
+              </button>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* 3. FIXED CONTENT VIEWPORT (Single Surface for CEF Child HWNDs)            */}
       {/* ========================================================================= */}
       <div
         ref={viewportRef}
         id="joren-browser-viewport-container"
-        className="flex-1 w-full bg-[#02050e] relative overflow-hidden flex flex-col items-center justify-start"
+        className="flex-1 w-full bg-[#12151e] relative overflow-hidden flex flex-col items-center justify-start"
       >
-        {/* Tier C: Dedicated Internal Browser Pages */}
+        {/* Tier C: Chrome-Style Clean Internal Pages */}
         {isNewTab ? (
-          /* --- joren://newtab --- */
-          <div className="w-full h-full overflow-y-auto px-6 py-10 flex flex-col items-center animate-fadeIn z-20">
-            <div className="max-w-3xl w-full flex flex-col items-center gap-7">
-              {/* Joren Branding */}
-              <div className="flex flex-col items-center text-center gap-1.5 mt-4">
-                <div className="flex items-center gap-2.5">
-                  <Globe className="w-9 h-9 text-cyan-400 animate-pulse" />
-                  <h1 className="text-2xl font-black tracking-widest text-transparent bg-clip-text bg-gradient-to-r from-cyan-400 via-blue-400 to-indigo-300 font-mono">
-                    JOREN BROWSER
-                  </h1>
-                </div>
-                <div className="flex items-center gap-2 text-xs text-slate-500 font-mono">
-                  <span>Fast</span>
-                  <span>•</span>
-                  <span>Isolated Profiles</span>
-                  <span>•</span>
-                  <span>Native Core</span>
+          <div className="w-full h-full overflow-y-auto px-6 py-12 flex flex-col items-center animate-fadeIn z-20 bg-gradient-to-b from-[#171a24] to-[#0f1219]">
+            <div className="max-w-2xl w-full flex flex-col items-center gap-7 mt-6">
+              <div className="flex flex-col items-center text-center gap-2">
+                <h1 className="text-4xl font-semibold tracking-tight text-white">Joren</h1>
+                <div className="flex items-center gap-1.5 bg-white/[0.05] p-1 rounded-full border border-white/[0.08] text-[11px]">
+                  {(['google', 'duckduckgo', 'bing'] as SearchEngineId[]).map((eng) => (
+                    <button
+                      key={eng}
+                      type="button"
+                      onClick={() => handleSetSearchEngine(eng)}
+                      className={`px-3 py-0.5 rounded-full capitalize transition ${
+                        activeEngineId === eng
+                          ? 'bg-blue-500 text-white font-medium shadow-sm'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {eng}
+                    </button>
+                  ))}
                 </div>
               </div>
 
-              {/* Central Search Box */}
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -1021,79 +1453,72 @@ export const BrowserView: React.FC = () => {
                     handleNavigate(e, newTabSearchQuery.trim());
                   }
                 }}
-                className="w-full max-w-2xl relative flex items-center shadow-2xl"
+                className="w-full max-w-xl relative flex items-center"
               >
-                <div className="w-full flex items-center bg-[#070e1c]/90 border border-cyan-500/30 focus-within:border-cyan-400 rounded-2xl px-4 py-3 backdrop-blur-xl transition">
-                  <Search className="w-5 h-5 text-cyan-400 mr-3 shrink-0" />
+                <div className="w-full flex items-center bg-[#242834] hover:bg-[#2a2f3d] border border-white/[0.1] focus-within:border-blue-400 rounded-full px-5 py-3 shadow-xl transition">
+                  <Search className="w-4 h-4 text-slate-400 mr-3 shrink-0" />
                   <input
                     type="text"
                     value={newTabSearchQuery}
                     onChange={(e) => setNewTabSearchQuery(e.target.value)}
-                    placeholder={`Search with ${activeSearchEngine.name} or enter address...`}
-                    className="bg-transparent text-sm text-slate-100 placeholder-slate-500 focus:outline-none flex-1 font-mono"
+                    placeholder={`Search ${activeSearchEngine.name} or type a URL`}
+                    className="bg-transparent text-sm text-white placeholder-slate-400 focus:outline-none flex-1 font-sans"
                     autoFocus
                   />
-                  <button
-                    type="submit"
-                    className="px-3.5 py-1 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-black font-bold text-xs transition font-mono shadow-md"
-                  >
-                    Go
-                  </button>
                 </div>
               </form>
 
-              {/* Quick Launch Shortcut Tiles */}
-              <div className="w-full grid grid-cols-3 sm:grid-cols-6 gap-2.5">
+              <div className="w-full grid grid-cols-3 sm:grid-cols-6 gap-3 pt-2">
                 {[
                   { name: 'Google', url: 'https://www.google.com', icon: Globe, color: 'text-blue-400' },
                   { name: 'GitHub', url: 'https://github.com', icon: Code2, color: 'text-purple-400' },
-                  { name: 'Wikipedia', url: 'https://en.wikipedia.org', icon: Globe, color: 'text-slate-300' },
+                  { name: 'YouTube', url: 'https://www.youtube.com', icon: Search, color: 'text-rose-400' },
+                  { name: 'Wikipedia', url: 'https://en.wikipedia.org', icon: Globe, color: 'text-slate-200' },
                   { name: 'Rust Docs', url: 'https://doc.rust-lang.org', icon: Terminal, color: 'text-amber-400' },
-                  { name: 'Tauri v2', url: 'https://v2.tauri.app', icon: Cpu, color: 'text-cyan-400' },
-                  { name: 'YouTube', url: 'https://www.youtube.com', icon: Search, color: 'text-red-400' },
+                  { name: 'ChatGPT', url: 'https://chatgpt.com', icon: Cpu, color: 'text-emerald-400' },
                 ].map((item) => (
                   <button
                     key={item.name}
+                    type="button"
                     onClick={() => handleNavigate(undefined, item.url)}
-                    className="flex flex-col items-center justify-center p-3 rounded-xl bg-black/40 border border-white/5 hover:border-cyan-500/40 hover:bg-cyan-950/20 transition group shadow-sm"
+                    className="flex flex-col items-center justify-center p-3 rounded-2xl hover:bg-white/[0.06] transition group"
                   >
-                    <item.icon className={`w-5 h-5 ${item.color} mb-1.5 group-hover:scale-110 transition-transform`} />
-                    <span className="text-xs font-mono text-slate-300 group-hover:text-cyan-200">{item.name}</span>
+                    <div className="w-11 h-11 rounded-full bg-[#242834] border border-white/[0.08] flex items-center justify-center mb-2 group-hover:scale-105 transition">
+                      <item.icon className={`w-5 h-5 ${item.color}`} />
+                    </div>
+                    <span className="text-xs text-slate-300 group-hover:text-white truncate max-w-full">{item.name}</span>
                   </button>
                 ))}
               </div>
 
-              {/* Bookmarks & Recent History Quick Strip */}
-              <div className="w-full grid grid-cols-1 md:grid-cols-2 gap-4 mt-1">
-                {/* Bookmarks */}
-                <div className="p-4 rounded-2xl bg-[#040813]/80 border border-amber-500/20 backdrop-blur-md flex flex-col gap-2.5">
+              <div className="w-full grid grid-cols-1 md:grid-cols-2 gap-4 mt-2">
+                <div className="p-4 rounded-2xl bg-[#1b1f2b]/90 border border-white/[0.08] flex flex-col gap-2.5">
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-xs font-bold text-amber-300 font-mono">
-                      <Bookmark className="w-4 h-4 text-amber-400" />
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                      <Bookmark className="w-3.5 h-3.5 text-blue-400" />
                       Bookmarks ({bookmarksList.length})
                     </div>
                     <button
+                      type="button"
                       onClick={() => handleNavigate(undefined, 'joren://bookmarks')}
-                      className="text-[10px] text-amber-400/80 hover:text-amber-200 font-mono transition"
+                      className="text-[11px] text-blue-400 hover:text-blue-300"
                     >
-                      View All →
+                      Manage →
                     </button>
                   </div>
                   {bookmarksList.length === 0 ? (
-                    <div className="text-center py-6 text-slate-500 text-xs font-mono">
-                      No bookmarks saved yet. Star pages from the address bar.
-                    </div>
+                    <div className="text-center py-5 text-slate-500 text-xs">No bookmarks saved yet</div>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                       {bookmarksList.slice(0, 6).map((bm) => (
                         <div
                           key={bm.id}
                           onClick={() => handleNavigate(undefined, bm.url)}
-                          className="flex items-center gap-2 p-2 rounded-lg bg-black/40 border border-white/5 hover:border-amber-500/30 cursor-pointer group transition"
+                          className="flex items-center gap-2 p-2 rounded-xl bg-black/25 hover:bg-white/[0.06] cursor-pointer transition"
                         >
-                          <Bookmark className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <Star className="w-3 h-3 text-blue-400 shrink-0" />
                           <div className="truncate flex-1">
-                            <div className="text-xs text-amber-200 font-medium truncate group-hover:text-amber-100">{bm.title}</div>
+                            <div className="text-xs text-slate-200 truncate">{bm.title}</div>
                             <div className="text-[10px] text-slate-500 truncate">{bm.url}</div>
                           </div>
                         </div>
@@ -1102,40 +1527,38 @@ export const BrowserView: React.FC = () => {
                   )}
                 </div>
 
-                {/* Recent History */}
-                <div className="p-4 rounded-2xl bg-[#040813]/80 border border-blue-500/20 backdrop-blur-md flex flex-col gap-2.5">
+                <div className="p-4 rounded-2xl bg-[#1b1f2b]/90 border border-white/[0.08] flex flex-col gap-2.5">
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-xs font-bold text-blue-300 font-mono">
-                      <History className="w-4 h-4 text-blue-400" />
-                      Recent History ({historyList.length})
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                      <History className="w-3.5 h-3.5 text-slate-400" />
+                      Recent tabs & history ({historyList.length})
                     </div>
                     <button
+                      type="button"
                       onClick={() => handleNavigate(undefined, 'joren://history')}
-                      className="text-[10px] text-blue-400/80 hover:text-blue-200 font-mono transition"
+                      className="text-[11px] text-blue-400 hover:text-blue-300"
                     >
-                      View All →
+                      View all →
                     </button>
                   </div>
                   {historyList.length === 0 ? (
-                    <div className="text-center py-6 text-slate-500 text-xs font-mono">
-                      No recent browsing history recorded.
-                    </div>
+                    <div className="text-center py-5 text-slate-500 text-xs">No recent browsing history</div>
                   ) : (
                     <div className="flex flex-col gap-1">
                       {historyList.slice(0, 5).map((entry) => (
                         <div
                           key={entry.id}
                           onClick={() => handleNavigate(undefined, entry.url)}
-                          className="flex items-center justify-between p-1.5 rounded-lg bg-black/40 border border-white/5 hover:border-blue-500/30 cursor-pointer group transition"
+                          className="flex items-center justify-between p-1.5 rounded-xl hover:bg-white/[0.06] cursor-pointer transition"
                         >
                           <div className="flex items-center gap-2 truncate flex-1">
-                            <Globe className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                            <Globe className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                             <div className="truncate flex-1">
-                              <div className="text-xs text-blue-200 font-medium truncate group-hover:text-blue-100">{entry.title}</div>
+                              <div className="text-xs text-slate-200 truncate">{entry.title}</div>
                               <div className="text-[10px] text-slate-500 truncate">{entry.url}</div>
                             </div>
                           </div>
-                          <span className="text-[9px] text-slate-500 font-mono shrink-0 ml-2">
+                          <span className="text-[10px] text-slate-500 shrink-0 ml-2">
                             {new Date(entry.last_visited_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
                         </div>
@@ -1474,7 +1897,7 @@ export const BrowserView: React.FC = () => {
               {/* 3. About Browser */}
               <div className="p-4 rounded-2xl bg-[#040813]/80 border border-white/10 flex flex-col gap-2 text-xs text-slate-400">
                 <div className="font-bold text-slate-200">About Joren Browser</div>
-                <div>Engine: Microsoft WebView2 via Tauri v2 Core</div>
+                <div>Engine: Chromium Embedded Framework (CEF 156) + Joren Core</div>
                 <div>Isolation: Active profile directory ({activeProfileName})</div>
               </div>
             </div>
@@ -1645,6 +2068,7 @@ export const BrowserView: React.FC = () => {
       {/* Tab Context Menu */}
       {contextMenu && (
         <div
+          ref={contextMenuRef}
           className="fixed z-50 bg-[#0d1527] border border-cyan-500/30 rounded-xl py-1.5 shadow-2xl backdrop-blur-md font-mono text-xs text-slate-200 min-w-[200px]"
           style={{ top: contextMenu.y, left: contextMenu.x }}
           onClick={(e) => e.stopPropagation()}

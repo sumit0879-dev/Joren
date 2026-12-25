@@ -69,4 +69,4 @@ jobs:
             ${{ runner.os }}-cargo-ci-v4-joren-
 
       - name: Run Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --test cef_browser_tests

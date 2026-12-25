@@ -51,12 +51,6 @@ const PLUGIN_DEFS: &[PluginDef] = &[
         category: "system",
     },
     PluginDef {
-        id: "dev_agent",
-        name: "Dev Agent (E.D.I.T.H.)",
-        description: "AI coding assistant jo project files read/write/edit kar sakta hai. DevPanel se access karo.",
-        category: "developer",
-    },
-    PluginDef {
         id: "whatsapp",
         name: "WhatsApp Integration",
         description: "Send WhatsApp messages via deep link. 'whatsapp [number] [message]' bolke trigger hota hai.",
@@ -410,7 +404,7 @@ pub fn plugin_whatsapp(number: &str, message: &str) -> String {
 #[command]
 pub fn plugin_gmail(email: &str, message: &str) -> String {
     let url = format!(
-        "mailto:{}?subject=Message from E.D.I.T.H. AI&body={}",
+        "mailto:{}?subject=Message from Joren AI&body={}",
         email,
         urlencoding::encode(message)
     );

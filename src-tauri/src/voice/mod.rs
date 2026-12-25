@@ -20,6 +20,7 @@ pub mod session;
 pub mod stt;
 pub mod telemetry;
 pub mod tts;
+pub mod wake_word;
 
 #[cfg(test)]
 pub mod tests;

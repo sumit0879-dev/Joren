@@ -122,6 +122,18 @@ impl BrowserAdapter {
                 | "downloads_recent"
                 | "download_get"
                 | "extract"
+                | "snapshot"
+                | "get_html"
+                | "extract_text"
+                | "query_selector"
+                | "hover"
+                | "scroll_into_view"
+                | "highlight"
+                | "get_cookies"
+                | "get_storage"
+                | "emulate_device"
+                | "emulate_media"
+                | "set_offline"
         ) {
             return (
                 RiskLevel::Low,
@@ -140,7 +152,12 @@ impl BrowserAdapter {
                 | "download_cancel"
                 | "download_start"
                 | "save_page"
+                | "save_pdf"
                 | "print"
+                | "upload_file"
+                | "execute_script"
+                | "clear_cookies"
+                | "clear_storage"
         ) {
             return (
                 RiskLevel::High,

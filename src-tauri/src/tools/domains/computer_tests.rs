@@ -37,7 +37,7 @@ use std::sync::Arc;
 fn test_01_computer_tool_registration() {
     let registry = ToolRegistry::new();
     let defs = get_computer_definitions();
-    assert_eq!(defs.len(), 14, "Expected 14 registered computer tools");
+    assert_eq!(defs.len(), 18, "Expected 18 registered computer tools");
 
     for def in &defs {
         assert_eq!(def.domain, ToolDomain::Computer);
@@ -45,7 +45,7 @@ fn test_01_computer_tool_registration() {
         assert!(registry.register(def.clone()).is_ok());
     }
 
-    assert_eq!(registry.count(), 14);
+    assert_eq!(registry.count(), 18);
 
     // Verify key operations exist
     assert!(registry.get("computer.observe_screen").is_some());
