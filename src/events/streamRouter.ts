@@ -10,6 +10,7 @@ export interface ActiveStreamState {
   streamId?: string;
   turnId?: string;
   lastSequenceNumber: number;
+  hasSeenFirst: boolean;
   startedAt: number;
   isComplete: boolean;
 }
@@ -22,6 +23,7 @@ export interface ActiveStreamState {
 export class StreamRouter {
   private subscriptions: Set<StreamSubscription> = new Set();
   private streamStates: Map<string, ActiveStreamState> = new Map();
+  private cleanupTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   private unregisterRouter: (() => void) | null = null;
 
   constructor() {
@@ -53,7 +55,8 @@ export class StreamRouter {
       state = {
         streamId: correlation.stream_id,
         turnId: correlation.turn_id,
-        lastSequenceNumber: 0,
+        lastSequenceNumber: -1,
+        hasSeenFirst: false,
         startedAt: envelope.timestamp_ms,
         isComplete: false,
       };
@@ -64,12 +67,13 @@ export class StreamRouter {
       const { text, sequence_number, is_final } = streamData.data;
 
       // Monotonic sequence verification: reject duplicate or out-of-order chunks
-      if (sequence_number <= state.lastSequenceNumber && sequence_number !== 0) {
+      if (state.hasSeenFirst && sequence_number <= state.lastSequenceNumber) {
         console.warn(
           `[StreamRouter] Dropping out-of-order chunk for ${streamKey}: seq=${sequence_number}, last=${state.lastSequenceNumber}`
         );
         return;
       }
+      state.hasSeenFirst = true;
       state.lastSequenceNumber = sequence_number;
 
       // Dispatch strictly to matching subscribers
@@ -114,9 +118,15 @@ export class StreamRouter {
 
       // Cleanup stream tracking state on completion
       if (isTerminal) {
-        setTimeout(() => {
+        const existingTimer = this.cleanupTimers.get(streamKey);
+        if (existingTimer) {
+          clearTimeout(existingTimer);
+        }
+        const timer = setTimeout(() => {
+          this.cleanupTimers.delete(streamKey);
           this.streamStates.delete(streamKey);
         }, 5000);
+        this.cleanupTimers.set(streamKey, timer);
       }
     }
   }
@@ -182,6 +192,8 @@ export class StreamRouter {
       this.unregisterRouter();
       this.unregisterRouter = null;
     }
+    this.cleanupTimers.forEach((timer) => clearTimeout(timer));
+    this.cleanupTimers.clear();
     this.subscriptions.clear();
     this.streamStates.clear();
   }

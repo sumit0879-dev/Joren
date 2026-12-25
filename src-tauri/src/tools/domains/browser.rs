@@ -268,7 +268,7 @@ pub fn get_browser_definitions() -> Vec<ToolDefinition> {
                         "description": "Condition to wait for"
                     },
                     "target": { "type": "string", "description": "Target element_id, text substring, or initial URL" },
-                    "timeout_ms": { "type": "number", "description": "Maximum wait timeout in milliseconds (default: 3000ms)" }
+                    "timeout_ms": { "type": "number", "minimum": 0, "maximum": 60000, "description": "Maximum wait timeout in milliseconds (default: 3000ms)" }
                 },
                 "required": ["tab_id", "condition"]
             }),
@@ -472,7 +472,7 @@ pub fn get_browser_definitions() -> Vec<ToolDefinition> {
                     "element_id": { "type": "string" }
                 }
             }),
-            true,
+            false,
             5000,
         ),
         ToolDefinition::new(
@@ -488,7 +488,7 @@ pub fn get_browser_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["selector"]
             }),
-            true,
+            false,
             5000,
         ),
         ToolDefinition::new(
@@ -794,17 +794,24 @@ impl DomainExecutor for BrowserDomainExecutor {
                 ));
             }
 
-            // Headless / Test mode when Tauri AppHandle is absent
             let app = match &self.app {
                 Some(a) => a,
                 None => {
-                    // Safe mock return for headless tests
-                    return Ok(json!({
-                        "mock": true,
-                        "tool": request.tool_name,
-                        "arguments": request.arguments,
-                        "status": "success"
-                    }));
+                    #[cfg(test)]
+                    {
+                        return Ok(json!({
+                            "mock": true,
+                            "tool": request.tool_name,
+                            "arguments": request.arguments,
+                            "status": "success"
+                        }));
+                    }
+                    #[cfg(not(test))]
+                    {
+                        return Err(ToolExecutionError::ExecutorUnavailable(
+                            "Browser runtime AppHandle is unavailable.".to_string(),
+                        ));
+                    }
                 }
             };
 

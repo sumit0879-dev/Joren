@@ -108,6 +108,12 @@ impl ToolRouter {
             ToolDomain::Browser => {
                 if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
                     ActionTarget::Url(url.to_string())
+                } else if let Some(file_path) = args.get("file_path").and_then(|v| v.as_str()) {
+                    ActionTarget::Path(PathBuf::from(file_path))
+                } else if let Some(filename) = args.get("filename").and_then(|v| v.as_str()) {
+                    ActionTarget::Path(PathBuf::from(filename))
+                } else if let Some(script) = args.get("script").and_then(|v| v.as_str()) {
+                    ActionTarget::SystemTarget(format!("browser_script:{}", script))
                 } else if args.get("element_id").is_some() || args.get("selector").is_some() {
                     ActionTarget::BrowserElement {
                         selector: args
@@ -132,6 +138,59 @@ impl ToolRouter {
                     ActionTarget::SystemTarget(app.to_string())
                 } else if let Some(title) = args.get("title").and_then(|v| v.as_str()) {
                     ActionTarget::SystemTarget(title.to_string())
+                } else if let Some(keys) = args.get("keys").and_then(|v| v.as_array()) {
+                    let joined = keys
+                        .iter()
+                        .filter_map(|k| k.as_str())
+                        .collect::<Vec<_>>()
+                        .join("+");
+                    ActionTarget::SystemTarget(format!("hotkey:{}", joined))
+                } else if let Some(key) = args.get("key").and_then(|v| v.as_str()) {
+                    ActionTarget::SystemTarget(format!("key:{}", key))
+                } else if let Some(text) = args.get("text").and_then(|v| v.as_str()) {
+                    let sensitive = args
+                        .get("is_sensitive")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    ActionTarget::SystemTarget(format!(
+                        "type:chars={}:sensitive={}",
+                        text.chars().count(),
+                        sensitive
+                    ))
+                } else if def.name == "computer.drag" {
+                    let sx = args.get("start_x").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let sy = args.get("start_y").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let ex = args.get("end_x").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let ey = args.get("end_y").and_then(|v| v.as_i64()).unwrap_or(0);
+                    ActionTarget::SystemTarget(format!("drag:({},{})->({},{})", sx, sy, ex, ey))
+                } else if def.name == "computer.scroll" {
+                    let dir = args
+                        .get("direction")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("down");
+                    let amt = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(3);
+                    ActionTarget::SystemTarget(format!("scroll:{}:{}", dir, amt))
+                } else if matches!(
+                    def.name.as_str(),
+                    "computer.click"
+                        | "computer.double_click"
+                        | "computer.right_click"
+                        | "computer.move_cursor"
+                ) {
+                    let x = args.get("x").and_then(|v| v.as_i64());
+                    let y = args.get("y").and_then(|v| v.as_i64());
+                    let button = args
+                        .get("button")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("left");
+                    match (x, y) {
+                        (Some(cx), Some(cy)) => {
+                            ActionTarget::SystemTarget(format!("{}:{}:({},{})", def.name, button, cx, cy))
+                        }
+                        _ => ActionTarget::SystemTarget(format!("{}:{}", def.name, button)),
+                    }
+                } else if let Some(goal) = args.get("goal").and_then(|v| v.as_str()) {
+                    ActionTarget::SystemTarget(format!("vision:{}", goal))
                 } else {
                     ActionTarget::None
                 }
@@ -170,6 +229,11 @@ impl ToolRouter {
                 }
             }
             ToolDomain::Joren | ToolDomain::Edith => {
+                if def.name == "joren.open_browser_url" || def.name == "app.open_browser_url" {
+                    if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
+                        return ActionTarget::Url(url.to_string());
+                    }
+                }
                 if let Some(task_id) = args.get("task_id").and_then(|v| v.as_str()) {
                     ActionTarget::SystemTarget(format!("task:{}", task_id))
                 } else if let Some(exec_id) = args.get("execution_id").and_then(|v| v.as_str()) {
@@ -424,6 +488,7 @@ impl ToolRouter {
                 Err(ToolExecutionError::Cancelled("Execution cancelled during run.".to_string()))
             }
             _ = tokio::time::sleep(timeout_dur) => {
+                cancel_token.cancel();
                 Err(ToolExecutionError::Timeout(format!("Execution timed out after {}ms.", timeout_ms)))
             }
             res = exec_fut => res,

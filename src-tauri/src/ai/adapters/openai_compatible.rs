@@ -1,5 +1,5 @@
 use crate::ai::capabilities::{Capability, CapabilitySet};
-use crate::ai::errors::{normalize_http_error, ProviderError};
+use crate::ai::errors::{normalize_http_error, sanitize_error_message, ProviderError};
 use crate::ai::model::ModelMetadata;
 use crate::ai::provider::{
     GenerateRequest, GenerateResponse, ModelDiscoveryCapability, Provider, StreamChunk,
@@ -70,8 +70,17 @@ impl OpenAICompatibleAdapter {
     pub fn from_json_value(val: &Value) -> Option<Self> {
         let id = val.get("id").and_then(|i| i.as_str())?;
         let name = val.get("name").and_then(|n| n.as_str()).unwrap_or(id);
-        let base_url = val.get("baseUrl").and_then(|u| u.as_str()).unwrap_or("");
+        let base_url = val.get("baseUrl").and_then(|u| u.as_str()).unwrap_or("").trim();
         if base_url.is_empty() {
+            return None;
+        }
+        let lower_url = base_url.to_lowercase();
+        if !lower_url.starts_with("http://") && !lower_url.starts_with("https://") {
+            eprintln!(
+                "[OpenAICompatibleAdapter] Rejecting custom provider '{}' with unsupported baseUrl scheme: {}",
+                id,
+                sanitize_error_message(base_url)
+            );
             return None;
         }
 
@@ -156,6 +165,9 @@ impl TextGenerationCapability for OpenAICompatibleAdapter {
                 "temperature": req.temperature,
                 "stream": false
             });
+            if let Some(max_tokens) = req.max_tokens {
+                body["max_tokens"] = json!(max_tokens);
+            }
 
             if let Some(ref tools) = req.tools {
                 if !tools.is_empty() {
@@ -202,7 +214,9 @@ impl TextGenerationCapability for OpenAICompatibleAdapter {
                 .map_err(|e| ProviderError::NetworkFailure {
                     message: format!(
                         "Failed to reach provider '{}' at {}: {}",
-                        self.id, self.chat_endpoint, e
+                        self.id,
+                        self.chat_endpoint,
+                        sanitize_error_message(&e.to_string())
                     ),
                 })?;
 
@@ -216,7 +230,11 @@ impl TextGenerationCapability for OpenAICompatibleAdapter {
                 .json()
                 .await
                 .map_err(|e| ProviderError::MalformedResponse {
-                    message: format!("Failed to parse response from '{}': {}", self.id, e),
+                    message: format!(
+                        "Failed to parse response from '{}': {}",
+                        self.id,
+                        sanitize_error_message(&e.to_string())
+                    ),
                 })?;
 
             let text = val["choices"][0]["message"]["content"]
@@ -275,6 +293,9 @@ impl StreamingTextCapability for OpenAICompatibleAdapter {
                 "temperature": req.temperature,
                 "stream": true
             });
+            if let Some(max_tokens) = req.max_tokens {
+                body["max_tokens"] = json!(max_tokens);
+            }
 
             if let Some(ref tools) = req.tools {
                 if !tools.is_empty() {
@@ -321,7 +342,9 @@ impl StreamingTextCapability for OpenAICompatibleAdapter {
                 .map_err(|e| ProviderError::NetworkFailure {
                     message: format!(
                         "Failed to reach provider '{}' at {}: {}",
-                        self.id, self.chat_endpoint, e
+                        self.id,
+                        self.chat_endpoint,
+                        sanitize_error_message(&e.to_string())
                     ),
                 })?;
 
@@ -336,62 +359,102 @@ impl StreamingTextCapability for OpenAICompatibleAdapter {
             let mut partial_tool_calls: std::collections::HashMap<usize, ToolCall> =
                 std::collections::HashMap::new();
             let mut emitted_done = false;
+            let mut byte_buf: Vec<u8> = Vec::new();
 
-            'stream_loop: while let Ok(Some(chunk)) = res.chunk().await {
-                let chunk_str = String::from_utf8_lossy(&chunk);
-                for line in chunk_str.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("data: ") {
-                        let data = &trimmed[6..].trim();
-                        if *data == "[DONE]" {
-                            if !emitted_done {
-                                emitted_done = true;
-                                on_chunk(StreamChunk {
-                                    text: String::new(),
-                                    is_done: true,
-                                    tool_calls: None,
-                                });
-                            }
-                            break 'stream_loop;
-                        }
+            let mut process_line = |raw_line: &[u8]| -> bool {
+                let line = String::from_utf8_lossy(raw_line);
+                let trimmed = line.trim();
+                let Some(data_raw) = trimmed.strip_prefix("data:") else {
+                    return false;
+                };
+                let data = data_raw.trim();
+                if data == "[DONE]" {
+                    if !emitted_done {
+                        emitted_done = true;
+                        on_chunk(StreamChunk {
+                            text: String::new(),
+                            is_done: true,
+                            tool_calls: None,
+                        });
+                    }
+                    return true;
+                }
 
-                        if let Ok(parsed) = serde_json::from_str::<Value>(data) {
-                            if let Some(content) = parsed["choices"][0]["delta"]["content"].as_str()
-                            {
-                                full_text.push_str(content);
-                                on_chunk(StreamChunk {
-                                    text: content.to_string(),
-                                    is_done: false,
-                                    tool_calls: None,
-                                });
-                            }
-                            if let Some(delta_tool_calls) =
-                                parsed["choices"][0]["delta"]["tool_calls"].as_array()
-                            {
-                                for tc in delta_tool_calls {
-                                    let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                                    let entry = partial_tool_calls.entry(idx).or_insert_with(|| {
-                                        ToolCall {
-                                            id: String::new(),
-                                            name: String::new(),
-                                            arguments: String::new(),
-                                        }
+                if let Ok(parsed) = serde_json::from_str::<Value>(data) {
+                    if let Some(content) = parsed["choices"][0]["delta"]["content"].as_str() {
+                        full_text.push_str(content);
+                        on_chunk(StreamChunk {
+                            text: content.to_string(),
+                            is_done: false,
+                            tool_calls: None,
+                        });
+                    }
+                    if let Some(delta_tool_calls) =
+                        parsed["choices"][0]["delta"]["tool_calls"].as_array()
+                    {
+                        for tc in delta_tool_calls {
+                            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                            let entry =
+                                partial_tool_calls
+                                    .entry(idx)
+                                    .or_insert_with(|| ToolCall {
+                                        id: String::new(),
+                                        name: String::new(),
+                                        arguments: String::new(),
                                     });
-                                    if let Some(id) = tc["id"].as_str() {
-                                        entry.id.push_str(id);
-                                    }
-                                    if let Some(name) = tc["function"]["name"].as_str() {
-                                        entry.name.push_str(name);
-                                    }
-                                    if let Some(args) = tc["function"]["arguments"].as_str() {
-                                        entry.arguments.push_str(args);
-                                    }
-                                }
+                            if let Some(id) = tc["id"].as_str() {
+                                entry.id.push_str(id);
                             }
-                            if let Some(reason) = parsed["choices"][0]["finish_reason"].as_str() {
-                                finish_reason = Some(reason.to_string());
+                            if let Some(name) = tc["function"]["name"].as_str() {
+                                entry.name.push_str(name);
+                            }
+                            if let Some(args) = tc["function"]["arguments"].as_str() {
+                                entry.arguments.push_str(args);
                             }
                         }
+                    }
+                    if let Some(reason) = parsed["choices"][0]["finish_reason"].as_str() {
+                        finish_reason = Some(reason.to_string());
+                    }
+                }
+                false
+            };
+
+            'stream_loop: loop {
+                match res.chunk().await {
+                    Ok(Some(chunk)) => {
+                        byte_buf.extend_from_slice(&chunk);
+                        while let Some(nl_pos) = byte_buf.iter().position(|&b| b == b'\n') {
+                            let mut line_bytes: Vec<u8> = byte_buf.drain(..=nl_pos).collect();
+                            if line_bytes.last() == Some(&b'\n') {
+                                line_bytes.pop();
+                            }
+                            if line_bytes.last() == Some(&b'\r') {
+                                line_bytes.pop();
+                            }
+                            if process_line(&line_bytes) {
+                                break 'stream_loop;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if !byte_buf.is_empty() {
+                            if byte_buf.last() == Some(&b'\r') {
+                                byte_buf.pop();
+                            }
+                            let _ = process_line(&byte_buf);
+                            byte_buf.clear();
+                        }
+                        break 'stream_loop;
+                    }
+                    Err(e) => {
+                        return Err(ProviderError::NetworkFailure {
+                            message: format!(
+                                "Stream from provider '{}' interrupted: {}",
+                                self.id,
+                                sanitize_error_message(&e.to_string())
+                            ),
+                        });
                     }
                 }
             }
@@ -440,7 +503,9 @@ impl ModelDiscoveryCapability for OpenAICompatibleAdapter {
                 .map_err(|e| ProviderError::NetworkFailure {
                     message: format!(
                         "Failed to query models from '{}' at {}: {}",
-                        self.id, self.models_endpoint, e
+                        self.id,
+                        self.models_endpoint,
+                        sanitize_error_message(&e.to_string())
                     ),
                 })?;
 
@@ -454,7 +519,11 @@ impl ModelDiscoveryCapability for OpenAICompatibleAdapter {
                 .json()
                 .await
                 .map_err(|e| ProviderError::MalformedResponse {
-                    message: format!("Failed to parse models JSON from '{}': {}", self.id, e),
+                    message: format!(
+                        "Failed to parse models JSON from '{}': {}",
+                        self.id,
+                        sanitize_error_message(&e.to_string())
+                    ),
                 })?;
 
             let mut discovered = Vec::new();

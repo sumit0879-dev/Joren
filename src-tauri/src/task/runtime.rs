@@ -224,6 +224,9 @@ impl TaskRuntime {
 
         let text = status_text.into();
         let mut task = handle_arc.write().await;
+        if task.status.is_terminal() {
+            return Ok(());
+        }
         task.progress = TaskProgress {
             step,
             max_steps,

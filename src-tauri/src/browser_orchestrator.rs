@@ -1,8 +1,8 @@
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -152,7 +152,10 @@ fn current_timestamp_ms() -> u64 {
 impl OrchestratorManager {
     /// Returns or creates a per-tab mutex guaranteeing strict serialization on the same tab (Step 2)
     pub fn get_tab_lock(&self, tab_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.tab_action_locks.lock().unwrap();
+        let mut locks = self
+            .tab_action_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         locks
             .entry(tab_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -161,7 +164,10 @@ impl OrchestratorManager {
 
     /// Sets tab ownership (User vs AgentTemporary vs AgentShared)
     pub fn set_tab_ownership(&self, tab_id: &str, ownership: TabOwnership) {
-        let mut ownerships = self.tab_ownerships.lock().unwrap();
+        let mut ownerships = self
+            .tab_ownerships
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         ownerships.insert(tab_id.to_string(), ownership);
     }
 
@@ -172,7 +178,10 @@ impl OrchestratorManager {
         browser_state: &State<'_, BrowserState>,
     ) {
         let temp_tabs: Vec<String> = {
-            let ownerships = self.tab_ownerships.lock().unwrap();
+            let ownerships = self
+                .tab_ownerships
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             ownerships
                 .iter()
                 .filter(|(_, &own)| own == TabOwnership::AgentTemporary)
@@ -182,12 +191,30 @@ impl OrchestratorManager {
 
         for tab_id in temp_tabs {
             let _ = browser_close_tab(app.clone(), tab_id.clone(), browser_state.clone()).await;
-            let mut ownerships = self.tab_ownerships.lock().unwrap();
+            let mut ownerships = self
+                .tab_ownerships
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             ownerships.remove(&tab_id);
-            let mut locks = self.tab_action_locks.lock().unwrap();
+            let mut locks = self
+                .tab_action_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             locks.remove(&tab_id);
         }
     }
+}
+
+fn try_consume_global_step(counter: &AtomicU32, max_global_steps: u32) -> bool {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            if cur < max_global_steps {
+                Some(cur + 1)
+            } else {
+                None
+            }
+        })
+        .is_ok()
 }
 
 // ============================================================================
@@ -200,6 +227,9 @@ async fn execute_tab_worker(
     work: BrowserTabWork,
     concurrency_semaphore: Arc<Semaphore>,
     completed_map: Arc<RwLock<HashMap<String, BrowserSubtaskResult>>>,
+    known_work_ids: Arc<HashSet<String>>,
+    global_step_counter: Arc<AtomicU32>,
+    max_global_steps: u32,
     cancel_flag: Arc<AtomicBool>,
     deadline: Instant,
 ) -> BrowserSubtaskResult {
@@ -212,6 +242,25 @@ async fn execute_tab_worker(
 
     // Step 5: Handle Cross-Tab Dependency
     if let Some(ref dep_work_id) = work.depends_on {
+        if !known_work_ids.contains(dep_work_id) {
+            let now = current_timestamp_ms();
+            return BrowserSubtaskResult {
+                work_id,
+                tab_id,
+                status: TabWorkStatus::Failed,
+                summary: format!(
+                    "Dependency '{}' does not exist in orchestration. Subtask aborted.",
+                    dep_work_id
+                ),
+                evidence: Vec::new(),
+                steps_taken: 0,
+                started_at: now,
+                completed_at: now,
+                duration_ms: 0,
+                error: Some(format!("DEPENDENCY_NOT_FOUND: {}", dep_work_id)),
+            };
+        }
+
         let mut dep_resolved = false;
         while Instant::now() < deadline && !cancel_flag.load(Ordering::Relaxed) {
             {
@@ -225,15 +274,15 @@ async fn execute_tab_worker(
                         dep_resolved = true;
                         break;
                     } else {
-                        // Dependency failed -> fail subtask deterministically
+                        // Dependency failed or cancelled -> fail subtask deterministically
                         let now = current_timestamp_ms();
-                        return BrowserSubtaskResult {
+                        let res = BrowserSubtaskResult {
                             work_id,
                             tab_id,
                             status: TabWorkStatus::Failed,
                             summary: format!(
-                                "Dependency '{}' failed. Subtask aborted.",
-                                dep_work_id
+                                "Dependency '{}' did not complete ({:?}). Subtask aborted.",
+                                dep_work_id, dep_result.status
                             ),
                             evidence: Vec::new(),
                             steps_taken: 0,
@@ -242,6 +291,12 @@ async fn execute_tab_worker(
                             duration_ms: 0,
                             error: Some(format!("DEPENDENCY_FAILED: {}", dep_work_id)),
                         };
+                        drop(map);
+                        completed_map
+                            .write()
+                            .await
+                            .insert(res.work_id.clone(), res.clone());
+                        return res;
                     }
                 }
             }
@@ -250,7 +305,7 @@ async fn execute_tab_worker(
 
         if !dep_resolved && (Instant::now() >= deadline || cancel_flag.load(Ordering::Relaxed)) {
             let now = current_timestamp_ms();
-            return BrowserSubtaskResult {
+            let res = BrowserSubtaskResult {
                 work_id,
                 tab_id,
                 status: TabWorkStatus::Cancelled,
@@ -262,6 +317,11 @@ async fn execute_tab_worker(
                 duration_ms: 0,
                 error: Some("CANCELLED".to_string()),
             };
+            completed_map
+                .write()
+                .await
+                .insert(res.work_id.clone(), res.clone());
+            return res;
         }
     }
 
@@ -292,7 +352,10 @@ async fn execute_tab_worker(
 
     // Step 3: Real Autonomous Worker Action Loop (Observe -> Navigate/Act -> Verify -> Conclude)
     // 1. Initial observation of target tab
-    if Instant::now() < deadline && !cancel_flag.load(Ordering::Relaxed) && steps_taken < max_steps
+    if Instant::now() < deadline
+        && !cancel_flag.load(Ordering::Relaxed)
+        && steps_taken < max_steps
+        && try_consume_global_step(&global_step_counter, max_global_steps)
     {
         let obs_res = execute_browser_tool(
             app.clone(),
@@ -318,6 +381,8 @@ async fn execute_tab_worker(
                 worker_error = Some(e);
             }
         }
+    } else if global_step_counter.load(Ordering::Acquire) >= max_global_steps {
+        worker_error = Some("GLOBAL_MAX_STEPS_REACHED".to_string());
     }
 
     // 2. Autonomous Navigation / Interaction cycle based on objective
@@ -331,48 +396,67 @@ async fn execute_tab_worker(
             objective
                 .split_whitespace()
                 .find(|w| w.starts_with("http://") || w.starts_with("https://"))
-                .map(|w| w.to_string())
+                .map(|w| {
+                    w.trim_end_matches([',', '.', ';', ':', ')', ']', '"', '\'', '!', '?'])
+                        .to_string()
+                })
+                .filter(|w| !w.is_empty())
         } else {
             None
         };
 
         if let Some(url) = target_url {
-            let nav_res = execute_browser_tool(
-                app.clone(),
-                "browser_navigate",
-                &json!({ "tab_id": tab_id, "url": url }),
-                browser_state.clone(),
-            )
-            .await;
+            if !try_consume_global_step(&global_step_counter, max_global_steps) {
+                worker_error = Some("GLOBAL_MAX_STEPS_REACHED".to_string());
+            } else {
+                let nav_res = execute_browser_tool(
+                    app.clone(),
+                    "browser_open_url",
+                    &json!({ "tab_id": tab_id, "url": url }),
+                    browser_state.clone(),
+                )
+                .await;
 
-            match nav_res {
-                Ok(_) => {
-                    steps_taken += 1;
-                    collected_evidence.push(format!("Navigated to {}", url));
-
-                    // Follow-up verification observation
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    let verif_obs = execute_browser_tool(
-                        app.clone(),
-                        "browser_observe",
-                        &json!({ "tab_id": tab_id, "scope": "visible_viewport" }),
-                        browser_state.clone(),
-                    )
-                    .await;
-
-                    if let Ok(v_res) = verif_obs {
+                match nav_res {
+                    Ok(res) if res.success => {
                         steps_taken += 1;
-                        if let Some(d) = v_res.data {
-                            if let Some(title) = d.get("title").and_then(|v| v.as_str()) {
-                                collected_evidence.push(format!("Verified Page Title: {}", title));
+                        collected_evidence.push(format!("Navigated to {}", url));
+
+                        // Follow-up verification observation
+                        if try_consume_global_step(&global_step_counter, max_global_steps) {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            let verif_obs = execute_browser_tool(
+                                app.clone(),
+                                "browser_observe",
+                                &json!({ "tab_id": tab_id, "scope": "visible_viewport" }),
+                                browser_state.clone(),
+                            )
+                            .await;
+
+                            if let Ok(v_res) = verif_obs {
+                                steps_taken += 1;
+                                if let Some(d) = v_res.data {
+                                    if let Some(title) = d.get("title").and_then(|v| v.as_str()) {
+                                        collected_evidence
+                                            .push(format!("Verified Page Title: {}", title));
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                Err(e) => {
-                    worker_error = Some(e);
+                    Ok(res) => {
+                        worker_error = Some(
+                            res.error
+                                .unwrap_or_else(|| format!("Navigation to {} failed", url)),
+                        );
+                    }
+                    Err(e) => {
+                        worker_error = Some(e);
+                    }
                 }
             }
+        } else if !try_consume_global_step(&global_step_counter, max_global_steps) {
+            worker_error = Some("GLOBAL_MAX_STEPS_REACHED".to_string());
         } else {
             // General verification scroll/observation
             let scroll_res = execute_browser_tool(
@@ -470,7 +554,10 @@ pub async fn run_multi_tab_orchestration(
 
     // Enforce Single Active Master Orchestration Policy
     {
-        let active = orchestrator.active_orchestration.lock().unwrap();
+        let active = orchestrator
+            .active_orchestration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(ref current) = *active {
             if current.status == OrchestrationStatus::Running
                 || current.status == OrchestrationStatus::Planning
@@ -486,7 +573,10 @@ pub async fn run_multi_tab_orchestration(
     let orchestration_id = uuid::Uuid::new_v4().to_string();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
-        let mut flags = orchestrator.cancellation_flags.lock().unwrap();
+        let mut flags = orchestrator
+            .cancellation_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         flags.insert(orchestration_id.clone(), cancel_flag.clone());
     }
 
@@ -520,7 +610,9 @@ pub async fn run_multi_tab_orchestration(
         let (tab_id, ownership) = if i < existing_tabs.len() {
             (existing_tabs[i].clone(), TabOwnership::AgentShared)
         } else {
-            let temp_tab_id = format!("tab_{}", (b'a' + (i as u8 % 26)) as char);
+            static NEXT_ORCH_TAB_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = NEXT_ORCH_TAB_SEQ.fetch_add(1, Ordering::Relaxed);
+            let temp_tab_id = format!("tab_orch_{}_{}", current_timestamp_ms(), seq);
             let temp_profile = format!("agent_{}", orchestration_id);
             let new_tab_res = browser_create_tab(
                 app.clone(),
@@ -536,7 +628,20 @@ pub async fn run_multi_tab_orchestration(
                     orchestrator.set_tab_ownership(&new_tab.id, TabOwnership::AgentTemporary);
                     (new_tab.id, TabOwnership::AgentTemporary)
                 }
-                Err(_) => (temp_tab_id, TabOwnership::AgentTemporary),
+                Err(e) => {
+                    orchestrator
+                        .cleanup_temporary_tabs(&app, &browser_state)
+                        .await;
+                    let mut flags = orchestrator
+                        .cancellation_flags
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    flags.remove(&orchestration_id);
+                    return Err(format!(
+                        "TAB_CREATE_FAILED: Failed to create temporary tab '{}': {}",
+                        temp_tab_id, e
+                    ));
+                }
             }
         };
 
@@ -585,7 +690,10 @@ pub async fn run_multi_tab_orchestration(
         error: None,
     };
 
-    *orchestrator.active_orchestration.lock().unwrap() = Some(master_task);
+    *orchestrator
+        .active_orchestration
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(master_task);
 
     let _ = app.emit(
         "browser-orchestration-status",
@@ -599,6 +707,13 @@ pub async fn run_multi_tab_orchestration(
 
     // Step 1: Real Bounded Parallel Execution across Tab Workers
     let completed_map = Arc::new(RwLock::new(HashMap::<String, BrowserSubtaskResult>::new()));
+    let known_work_ids = Arc::new(
+        subtasks
+            .iter()
+            .map(|s| s.work_id.clone())
+            .collect::<HashSet<String>>(),
+    );
+    let global_step_counter = Arc::new(AtomicU32::new(0));
     let mut worker_futures = Vec::new();
 
     for subtask in subtasks.clone() {
@@ -606,10 +721,24 @@ pub async fn run_multi_tab_orchestration(
         let orch_id_c = orchestration_id.clone();
         let sem_c = concurrency_semaphore.clone();
         let map_c = completed_map.clone();
+        let known_c = known_work_ids.clone();
+        let global_steps_c = global_step_counter.clone();
         let cancel_c = cancel_flag.clone();
 
         worker_futures.push(tokio::spawn(async move {
-            execute_tab_worker(app_c, orch_id_c, subtask, sem_c, map_c, cancel_c, deadline).await
+            execute_tab_worker(
+                app_c,
+                orch_id_c,
+                subtask,
+                sem_c,
+                map_c,
+                known_c,
+                global_steps_c,
+                max_global_steps,
+                cancel_c,
+                deadline,
+            )
+            .await
         }));
     }
 
@@ -671,10 +800,15 @@ pub async fn run_multi_tab_orchestration(
     let combined_summary = combined_summary_parts.join("\n");
 
     // Update active orchestration record
+    let final_global_steps = global_step_counter.load(Ordering::Acquire);
     {
-        let mut active = orchestrator.active_orchestration.lock().unwrap();
+        let mut active = orchestrator
+            .active_orchestration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(ref mut task) = *active {
             task.status = final_status;
+            task.global_step_count = final_global_steps;
             task.completed_count = completed_count;
             task.failed_count = failed_count;
             task.final_summary = Some(combined_summary.clone());
@@ -683,7 +817,10 @@ pub async fn run_multi_tab_orchestration(
 
     // Cleanup cancellation flag
     {
-        let mut flags = orchestrator.cancellation_flags.lock().unwrap();
+        let mut flags = orchestrator
+            .cancellation_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         flags.remove(&orchestration_id);
     }
 
@@ -744,7 +881,10 @@ pub async fn browser_orchestrator_run_task(
 #[tauri::command]
 pub fn browser_orchestrator_cancel_task(orchestration_id: String) -> Result<bool, String> {
     let orchestrator = GLOBAL_ORCHESTRATOR.clone();
-    let flags = orchestrator.cancellation_flags.lock().unwrap();
+    let flags = orchestrator
+        .cancellation_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(flag) = flags.get(&orchestration_id) {
         flag.store(true, Ordering::Relaxed);
         Ok(true)
@@ -756,6 +896,10 @@ pub fn browser_orchestrator_cancel_task(orchestration_id: String) -> Result<bool
 #[tauri::command]
 pub fn browser_orchestrator_get_current_task() -> Result<Option<BrowserOrchestrationTask>, String> {
     let orchestrator = GLOBAL_ORCHESTRATOR.clone();
-    let task = orchestrator.active_orchestration.lock().unwrap().clone();
+    let task = orchestrator
+        .active_orchestration
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     Ok(task)
 }

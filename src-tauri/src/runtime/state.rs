@@ -305,6 +305,8 @@ impl EdithRuntimeState {
         let active = self.task_runtime.list_active_tasks().await;
         let all = self.task_runtime.list_all_tasks().await;
 
+        let total_active = active.len();
+
         let items: Vec<TaskSummaryItem> = active
             .into_iter()
             .take(limit)
@@ -322,7 +324,7 @@ impl EdithRuntimeState {
             .collect();
 
         TasksSummary {
-            total_active: items.len(),
+            total_active,
             total_tasks: all.len(),
             active_tasks: items,
         }
@@ -353,9 +355,18 @@ impl EdithRuntimeState {
         if let Some(ref app) = self.app_handle {
             use tauri::Manager;
             if let Some(browser_state) = app.try_state::<BrowserState>() {
-                let tabs_guard = browser_state.tabs.lock().unwrap();
-                let active_id_guard = browser_state.active_tab_id.lock().unwrap();
-                let is_visible = *browser_state.is_visible.lock().unwrap();
+                let tabs_guard = browser_state
+                    .tabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let active_id_guard = browser_state
+                    .active_tab_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let is_visible = *browser_state
+                    .is_visible
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
 
                 let active_id = active_id_guard.clone();
                 let tab_controls = GLOBAL_CONTROL_MGR.get_all_tab_controls();

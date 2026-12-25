@@ -22,6 +22,12 @@ impl AudioNormalizer {
             target_rms: target_rms.clamp(0.01, 0.5),
         }
     }
+
+    /// Resets the internal high-pass filter state.
+    pub fn reset(&mut self) {
+        self.prev_input = 0.0;
+        self.prev_output = 0.0;
+    }
 }
 
 impl Default for AudioNormalizer {

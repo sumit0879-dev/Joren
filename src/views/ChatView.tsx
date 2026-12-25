@@ -58,11 +58,14 @@ export const ChatView: React.FC = () => {
   const [isSessionDrawerOpen, setIsSessionDrawerOpen] = useState(true);
   const [isAutoScroll, setIsAutoScroll] = useState(true);
   const [hasNewMessagesBelow, setHasNewMessagesBelow] = useState(false);
+  const [prefillDraft, setPrefillDraft] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const isAutoScrollRef = useRef<boolean>(true);
   const pendingSessionIdRef = useRef<string | null>(null);
   const currentTurnIdRef = useRef<string | null>(null);
   const isSubmittingRef = useRef<boolean>(false);
+  isAutoScrollRef.current = isAutoScroll;
 
   const handleCancelTurn = async () => {
     if (currentTurnIdRef.current) {
@@ -143,9 +146,11 @@ export const ChatView: React.FC = () => {
 
   // Backward compatibility fallback for legacy un-keyed stream chunks (yields to streamRouter)
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
 
     tauriService.onChatChunk((chunk) => {
+      if (cancelled) return;
       if (tauriService.streamRouter.getActiveStreamCount() > 0) return;
 
       setMessages((prev) => {
@@ -165,19 +170,24 @@ export const ChatView: React.FC = () => {
         return prev;
       });
 
-      if (isAutoScroll) {
+      if (isAutoScrollRef.current) {
         setTimeout(scrollToBottom, 50);
       } else {
         setHasNewMessagesBelow(true);
       }
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
 
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
-  }, [isAutoScroll]);
+  }, []);
 
   const sendMessageRef = useRef<((text: string) => void) | null>(null);
 
@@ -198,8 +208,11 @@ export const ChatView: React.FC = () => {
     const onPrefillChat = (e: Event) => {
       const detail = (e as CustomEvent).detail || {};
       const prompt = typeof detail.prompt === 'string' ? detail.prompt.trim() : '';
-      if (prompt) {
+      if (!prompt) return;
+      if (detail.autoSubmit === true) {
         sendMessageRef.current?.(prompt);
+      } else {
+        setPrefillDraft(prompt);
       }
     };
     window.addEventListener('joren-wake-word-activated', onWakeActivated);
@@ -216,7 +229,12 @@ export const ChatView: React.FC = () => {
 
     let targetSessionId = activeSessionId;
     if (!targetSessionId) {
-      targetSessionId = await createSession(text.slice(0, 26));
+      const createdId = await createSession(text.slice(0, 26));
+      if (!createdId) {
+        isSubmittingRef.current = false;
+        return;
+      }
+      targetSessionId = createdId;
       pendingSessionIdRef.current = targetSessionId;
     }
 
@@ -263,7 +281,7 @@ export const ChatView: React.FC = () => {
         )
       );
 
-      if (isAutoScroll) {
+      if (isAutoScrollRef.current) {
         setTimeout(scrollToBottom, 50);
       } else {
         setHasNewMessagesBelow(true);
@@ -696,7 +714,7 @@ export const ChatView: React.FC = () => {
                         </div>
 
                         {/* Markdown Rendered Content */}
-                        <div className={`prose-dark text-sm break-words whitespace-pre-wrap ${isError ? 'text-rose-200' : ''}`}>
+                        <div className={`prose-dark text-sm break-words ${isError ? 'text-rose-200' : ''}`}>
                           <ReactMarkdown
                             remarkPlugins={[remarkGfm]}
                             components={{
@@ -705,19 +723,22 @@ export const ChatView: React.FC = () => {
                                   <a
                                     href={href}
                                     onClick={async (e) => {
+                                      if (!href) return;
+                                      const trimmedHref = href.trim();
+                                      if (trimmedHref.startsWith('#') || /^(mailto:|tel:)/i.test(trimmedHref)) {
+                                        return;
+                                      }
                                       e.preventDefault();
                                       e.stopPropagation();
-                                      if (href) {
-                                        try {
-                                          const targetUrl = /^(https?:\/\/|joren:\/\/|about:)/i.test(href)
-                                            ? href
-                                            : `https://${href}`;
-                                          await browserController.createTab(`tab_${Date.now()}`, targetUrl);
-                                          setActiveTab('browser');
-                                          await browserController.showActive();
-                                        } catch (err) {
-                                          console.error('Failed to open link in Joren browser:', err);
-                                        }
+                                      try {
+                                        const targetUrl = /^(https?:\/\/|joren:\/\/|about:)/i.test(trimmedHref)
+                                          ? trimmedHref
+                                          : `https://${trimmedHref}`;
+                                        await browserController.createTab(`tab_${Date.now()}`, targetUrl);
+                                        setActiveTab('browser');
+                                        await browserController.showActive();
+                                      } catch (err) {
+                                        console.error('Failed to open link in Joren browser:', err);
                                       }
                                     }}
                                     className="text-cyan-400 hover:text-cyan-300 underline underline-offset-2 cursor-pointer"
@@ -762,6 +783,8 @@ export const ChatView: React.FC = () => {
           onCancelTurn={handleCancelTurn}
           showScrollToBottom={!isAutoScroll && messages.length > 0}
           hasNewMessagesBelow={hasNewMessagesBelow}
+          prefillText={prefillDraft}
+          onPrefillConsumed={() => setPrefillDraft(null)}
           onScrollToBottom={() => {
             setIsAutoScroll(true);
             setHasNewMessagesBelow(false);

@@ -163,12 +163,15 @@ impl RealtimeVoiceEngine {
         provider_id: impl Into<String>,
         adapter: Arc<dyn RealtimeSessionAdapter>,
     ) -> Result<VoiceSessionId, VoiceError> {
-        let mut lock = self.active_session.write().await;
+        // Detach any previous session without holding active_session lock across .await points
+        let prev_session = {
+            let mut lock = self.active_session.write().await;
+            lock.take()
+        };
 
-        // Ensure any previous session is fully halted and capture released
-        if let Some(ref prev) = *lock {
+        if let Some(prev) = prev_session {
             prev.cancellation_token.cancel();
-            let _ = self.cancel_active_turn(prev, "new_session_started").await;
+            let _ = self.cancel_active_turn(&prev, "new_session_started").await;
             let _ = self.capture_driver.cancel_capture();
             let _ = self.audio_output.stop();
         }
@@ -183,6 +186,13 @@ impl RealtimeVoiceEngine {
 
         // 1. Acquire single authoritative microphone capture
         self.capture_driver.start_capture(&session_id)?;
+
+        // 2. Store active session under a brief lock
+        {
+            let mut lock = self.active_session.write().await;
+            *lock = Some(Arc::clone(&session));
+        }
+        self.is_fallback_triggered.store(false, Ordering::SeqCst);
 
         self.emit_voice_event(
             &session,
@@ -210,7 +220,7 @@ impl RealtimeVoiceEngine {
             },
         );
 
-        // 2. Spawn event processing and output loop
+        // 3. Spawn event processing and output loop
         let engine_self = self.clone_for_task();
         let session_clone = Arc::clone(&session);
         let adapter_clone = Arc::clone(&adapter);
@@ -221,8 +231,6 @@ impl RealtimeVoiceEngine {
                 .await;
         });
 
-        *lock = Some(session);
-        self.is_fallback_triggered.store(false, Ordering::SeqCst);
         Ok(session_id)
     }
 
@@ -236,7 +244,18 @@ impl RealtimeVoiceEngine {
         let mut accumulated_assistant = String::new();
 
         while !session.cancellation_token.is_cancelled() {
-            match adapter.next_event().await {
+            let next_res = tokio::select! {
+                _ = async {
+                    while !session.cancellation_token.is_cancelled() {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                } => {
+                    break;
+                }
+                res = adapter.next_event() => res,
+            };
+
+            match next_res {
                 Ok(Some(event)) => match event {
                     RealtimeProviderEvent::Connected => {
                         self.emit_voice_event(
@@ -401,8 +420,26 @@ impl RealtimeVoiceEngine {
             }
         }
 
-        // Teardown turn if still in-flight
+        // Close provider adapter and teardown turn/resources cleanly on exit
+        let _ = adapter.close();
         let _ = self.cancel_active_turn(&session, "session_ended").await;
+
+        let cleared_active = {
+            let mut lock = self.active_session.write().await;
+            if lock
+                .as_ref()
+                .is_some_and(|active| active.id == session.id)
+            {
+                lock.take();
+                true
+            } else {
+                false
+            }
+        };
+        if cleared_active {
+            let _ = self.capture_driver.cancel_capture();
+            let _ = self.audio_output.stop();
+        }
     }
 
     /// Executes low-latency barge-in interruption.
@@ -546,8 +583,11 @@ impl RealtimeVoiceEngine {
 
     /// Halts active session and releases capture and playback devices.
     pub async fn stop_session(&self) -> Result<(), VoiceError> {
-        let mut lock = self.active_session.write().await;
-        if let Some(session) = lock.take() {
+        let session_opt = {
+            let mut lock = self.active_session.write().await;
+            lock.take()
+        };
+        if let Some(session) = session_opt {
             session.cancellation_token.cancel();
             let _ = self
                 .cancel_active_turn(&session, "session_stopped_by_user")

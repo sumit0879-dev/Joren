@@ -219,8 +219,8 @@ pub fn dispatch_event_to_browser(event_name: &str, payload_json: &str) {
 }
 
 unsafe fn deliver_event_on_ui(event_name: &str, payload_json: &str) {
-    let guard = MAIN_BROWSER.lock().unwrap();
-    if let Some(browser_ptr) = *guard {
+    let browser_ptr = { *MAIN_BROWSER.lock().unwrap() };
+    if let Some(browser_ptr) = browser_ptr {
         unsafe {
             let browser = browser_ptr as *mut _cef_browser_t;
             if !browser.is_null() {
@@ -230,14 +230,20 @@ unsafe fn deliver_event_on_ui(event_name: &str, payload_json: &str) {
                     if !frame.is_null() {
                         let f = &*frame;
                         if let Some(exec_js) = f.execute_java_script {
+                            let safe_payload = payload_json
+                                .replace('\u{2028}', "\\u2028")
+                                .replace('\u{2029}', "\\u2029");
                             let script = format!(
                                 "window.dispatchEvent(new CustomEvent('joren-event', {{ detail: {{ event: {}, payload: {} }} }}));",
                                 serde_json::to_string(event_name).unwrap_or_else(|_| "\"\"".to_string()),
-                                payload_json
+                                safe_payload
                             );
                             let cef_code = cef_string_from_str(&script);
                             let cef_url = cef_string_from_str("joren://app/event");
                             exec_js(frame, &cef_code, &cef_url, 0);
+                        }
+                        if let Some(release) = (*frame).base.release {
+                            release(&mut (*frame).base);
                         }
                     }
                 }

@@ -229,6 +229,7 @@ pub async fn chat_command(
 
     let is_search = msg_lower.starts_with("search ") || msg_lower.starts_with("research ");
 
+    let mut has_memory_context = false;
     if is_search {
         if !plugin_enabled(&db_state, "web_search")? {
             return Ok(plugin_disabled_response("web_search"));
@@ -258,6 +259,7 @@ pub async fn chat_command(
     } else {
         if let Ok(chunks) = crate::memory::search_memory_cmd(app.clone(), message.clone()).await {
             if !chunks.is_empty() {
+                has_memory_context = true;
                 sys.push_str("\n\n[Stored Knowledge / Memory Context]:\n");
                 for ch in &chunks {
                     sys.push_str(&format!("- (Source: {}) {}\n", ch.source, ch.text));
@@ -266,6 +268,12 @@ pub async fn chat_command(
             }
         }
     }
+
+    let has_custom_sys_context = !custom_instr.is_empty()
+        || !nickname.is_empty()
+        || !occupation.is_empty()
+        || !more_about_you.is_empty();
+    let has_client_history = !history.is_empty();
 
     let temp: f64 = app_settings
         .get("temperature")
@@ -316,9 +324,12 @@ pub async fn chat_command(
             .to_string()
     };
 
+    let mut has_custom_providers = false;
     let mut registry = crate::ai::ProviderRegistry::standard_builtins();
     if let Some(custom_providers_raw) = app_settings.get("customProviders").and_then(|v| v.as_str())
     {
+        has_custom_providers = !custom_providers_raw.trim().is_empty()
+            && custom_providers_raw.trim() != "[]";
         registry.load_custom_providers(custom_providers_raw);
     }
 
@@ -343,22 +354,38 @@ pub async fn chat_command(
         })
         .collect();
 
-    if let Some(core) = app.try_state::<crate::conversation::ConversationCore>() {
-        let existing_turn = core.get_turn_status(&crate::events::TurnId::from_string(&effective_turn_id)).await;
-        if existing_turn.is_none() {
-            let sub_req = crate::conversation::TurnSubmissionRequest {
-                session_id: session_id.clone(),
-                message: message.clone(),
-                provider_id: Some(provider_id.clone()),
-                model_id: Some(model.clone()),
-                temperature: Some(temp),
-                client_turn_id: Some(effective_turn_id.clone()),
-            };
-            let sub_res = core.submit_turn(sub_req).await.map_err(|e| e.to_string())?;
-            let turn_id = crate::events::TurnId::from_string(&sub_res.turn_id);
-            let final_text = core.execute_turn(&turn_id, creds).await.map_err(|e| e.to_string())?;
-            return Ok(ChatResponse::new(final_text, "text".to_string())
-                .with_stream(&sub_res.stream_id, &sub_res.turn_id));
+    // Only delegate to ConversationCore when no enriched context would be dropped.
+    // ConversationCore::submit_turn/execute_turn does not accept custom system prompts,
+    // client-supplied history, web search/memory context, or per-request customProviders.
+    let can_use_conversation_core = !has_custom_sys_context
+        && !is_search
+        && !has_memory_context
+        && !has_client_history
+        && !has_custom_providers;
+
+    if can_use_conversation_core {
+        if let Some(core) = app.try_state::<crate::conversation::ConversationCore>() {
+            let existing_turn = core
+                .get_turn_status(&crate::events::TurnId::from_string(&effective_turn_id))
+                .await;
+            if existing_turn.is_none() {
+                let sub_req = crate::conversation::TurnSubmissionRequest {
+                    session_id: session_id.clone(),
+                    message: message.clone(),
+                    provider_id: Some(provider_id.clone()),
+                    model_id: Some(model.clone()),
+                    temperature: Some(temp),
+                    client_turn_id: Some(effective_turn_id.clone()),
+                };
+                let sub_res = core.submit_turn(sub_req).await.map_err(|e| e.to_string())?;
+                let turn_id = crate::events::TurnId::from_string(&sub_res.turn_id);
+                let final_text = core
+                    .execute_turn(&turn_id, creds)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(ChatResponse::new(final_text, "text".to_string())
+                    .with_stream(&sub_res.stream_id, &sub_res.turn_id));
+            }
         }
     }
 

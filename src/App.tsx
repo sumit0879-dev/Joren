@@ -54,7 +54,7 @@ const MainLayout: React.FC = () => {
     }
   }, [activeTab]);
 
-  // Global Keyboard Shortcuts (Ctrl+B for Telemetry Dock, Alt+1..4 for Tab navigation)
+  // Global Keyboard Shortcuts (Ctrl+B for Telemetry Dock, Alt+1..7 for Tab navigation)
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Toggle Telemetry Dock: Ctrl+B / Cmd+B

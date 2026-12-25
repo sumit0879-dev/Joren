@@ -182,9 +182,17 @@ pub fn evaluate_window_for_hint(win: &PlatformWindowInfo, was_long_idle: bool) -
 
 impl AwarenessService {
     pub fn get_status(&self) -> AwarenessStatus {
-        let mut st = self.last_status.lock().unwrap().clone();
+        let mut st = self
+            .last_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         st.enabled = self.enabled.load(Ordering::SeqCst);
-        st.last_hint = self.last_hint.lock().unwrap().clone();
+        st.last_hint = self
+            .last_hint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         st
     }
 
@@ -208,7 +216,7 @@ pub fn start_proactive_watcher(app: AppHandle, rt_handle: tokio::runtime::Handle
     }
 
     rt_handle.spawn(async move {
-        let mut last_hint_at = Instant::now() - Duration::from_secs(600);
+        let mut last_hint_at: Option<Instant> = Instant::now().checked_sub(Duration::from_secs(600));
         let mut last_category_key = String::new();
         let mut max_idle_seen = 0u64;
 
@@ -248,7 +256,10 @@ pub fn start_proactive_watcher(app: AppHandle, rt_handle: tokio::runtime::Handle
             };
 
             {
-                let mut st = GLOBAL_AWARENESS_SVC.last_status.lock().unwrap();
+                let mut st = GLOBAL_AWARENESS_SVC
+                    .last_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 st.idle_seconds = idle_secs;
                 st.active_app = win_opt.as_ref().map(|w| w.process_name.clone());
                 st.active_title = win_opt.as_ref().map(|w| w.title.clone());
@@ -262,10 +273,21 @@ pub fn start_proactive_watcher(app: AppHandle, rt_handle: tokio::runtime::Handle
             if let Some(ref win) = win_opt {
                 if let Some(hint) = evaluate_window_for_hint(win, returned_from_idle) {
                     let dedup_key = format!("{}:{}", hint.category, hint.app_name);
-                    if last_hint_at.elapsed() >= Duration::from_secs(300) || dedup_key != last_category_key && last_hint_at.elapsed() >= Duration::from_secs(60) {
-                        last_hint_at = Instant::now();
+                    let cooldown_ok = match last_hint_at {
+                        None => true,
+                        Some(prev) => {
+                            prev.elapsed() >= Duration::from_secs(300)
+                                || (dedup_key != last_category_key
+                                    && prev.elapsed() >= Duration::from_secs(60))
+                        }
+                    };
+                    if cooldown_ok {
+                        last_hint_at = Some(Instant::now());
                         last_category_key = dedup_key;
-                        *GLOBAL_AWARENESS_SVC.last_hint.lock().unwrap() = Some(hint.clone());
+                        *GLOBAL_AWARENESS_SVC
+                            .last_hint
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(hint.clone());
                         let _ = app.emit("joren-proactive-hint", hint);
                     }
                 }

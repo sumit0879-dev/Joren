@@ -31,6 +31,80 @@ lazy_static! {
     static ref LOCAL_SERVER_PROCESS: Mutex<Option<Child>> = Mutex::new(None);
 }
 
+/// Validates outbound LLM/provider URLs to prevent SSRF and credential leaks.
+/// - Allows only `http://` and `https://` schemes.
+/// - Always blocks cloud metadata and link-local addresses (`169.254.0.0/16`, `metadata.google.internal`, `fe80::/10`).
+/// - Allows `http://` only for explicit localhost / loopback (`localhost`, `127.0.0.1`, `::1`).
+/// - Blocks RFC1918 private IPs (`10.x`, `172.16-31.x`, `192.168.x`) when attaching an API key.
+pub fn validate_outbound_url(raw_url: &str, has_api_key: bool) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw_url.trim())
+        .map_err(|e| format!("Invalid provider URL '{}': {}", raw_url, e))?;
+
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(format!(
+            "Blocked provider URL scheme '{}': only https:// (or http:// for localhost) is allowed.",
+            scheme
+        ));
+    }
+
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| "Provider URL is missing a host.".to_string())?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+
+    if host_str == "metadata.google.internal" || host_str == "metadata.goog" {
+        return Err("Blocked cloud metadata endpoint.".to_string());
+    }
+
+    let is_localhost_name = host_str == "localhost";
+    let mut is_loopback = is_localhost_name;
+
+    if let Ok(ip) = host_str.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                if v4.is_loopback() {
+                    is_loopback = true;
+                }
+                if v4.is_link_local() || v4.is_unspecified() {
+                    return Err(format!("Blocked link-local/metadata IP '{}'.", v4));
+                }
+                if has_api_key && v4.is_private() {
+                    return Err(format!(
+                        "Refusing to send API key to private IP address '{}'.",
+                        v4
+                    ));
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_loopback() {
+                    is_loopback = true;
+                }
+                let seg0 = v6.segments()[0];
+                if (seg0 & 0xffc0) == 0xfe80 || v6.is_unspecified() {
+                    return Err(format!("Blocked link-local IPv6 address '{}'.", v6));
+                }
+                if has_api_key && (seg0 & 0xfe00) == 0xfc00 {
+                    return Err(format!(
+                        "Refusing to send API key to private IPv6 address '{}'.",
+                        v6
+                    ));
+                }
+            }
+        }
+    }
+
+    if scheme == "http" && !is_loopback {
+        return Err(format!(
+            "Insecure http:// URL '{}' is only permitted for localhost/127.0.0.1.",
+            raw_url
+        ));
+    }
+
+    Ok(parsed)
+}
+
 #[tauri::command]
 pub async fn api_chat_cloud(
     app: AppHandle,
@@ -39,6 +113,9 @@ pub async fn api_chat_cloud(
     request: ChatRequest,
     emit_event: Option<String>,
 ) -> Result<String, String> {
+    let has_key = !api_key.trim().is_empty();
+    let validated_url = validate_outbound_url(&url, has_key)?;
+
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -50,8 +127,8 @@ pub async fn api_chat_cloud(
         "stream": true
     });
 
-    let mut request_builder = client.post(&url).json(&req_body);
-    if !api_key.is_empty() {
+    let mut request_builder = client.post(validated_url).json(&req_body);
+    if has_key {
         request_builder = request_builder.bearer_auth(&api_key);
     }
 
@@ -95,27 +172,36 @@ pub async fn api_chat_cloud(
     }
 
     let mut full_text = String::new();
+    let mut sse_buffer = String::new();
 
-    while let Ok(Some(chunk)) = res.chunk().await {
-        let chunk_str = String::from_utf8_lossy(&chunk);
-        let lines: Vec<&str> = chunk_str.split('\n').collect();
-
-        for line in lines {
-            if line.starts_with("data: ") {
-                let data = &line[6..];
-                if data == "[DONE]" {
-                    continue;
-                }
-                if let Ok(parsed) = serde_json::from_str::<Value>(data) {
-                    if let Some(content) = parsed["choices"][0]["delta"]["content"].as_str() {
-                        full_text.push_str(content);
-                        if let Some(ref ev) = emit_event {
-                            let _ = app.emit(ev, content.to_string());
-                        }
+    let process_sse_line = |line: &str, full_text: &mut String| {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(data) = trimmed.strip_prefix("data: ") {
+            if data == "[DONE]" {
+                return;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(data) {
+                if let Some(content) = parsed["choices"][0]["delta"]["content"].as_str() {
+                    full_text.push_str(content);
+                    if let Some(ref ev) = emit_event {
+                        let _ = app.emit(ev, content.to_string());
                     }
                 }
             }
         }
+    };
+
+    while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
+        sse_buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(newline_pos) = sse_buffer.find('\n') {
+            let line = sse_buffer[..newline_pos].to_string();
+            sse_buffer.drain(..=newline_pos);
+            process_sse_line(&line, &mut full_text);
+        }
+    }
+
+    if !sse_buffer.is_empty() {
+        process_sse_line(&sse_buffer, &mut full_text);
     }
 
     Ok(full_text)

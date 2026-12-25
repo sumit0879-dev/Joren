@@ -86,7 +86,11 @@ export const ALLOWED_INTERNAL_ROUTES = new Set([
   'bookmarks',
   'downloads',
   'settings',
+  'profiles',
+  'privacy',
 ]);
+
+const BLOCKED_SCHEMES = /^(javascript|data|vbscript|file):/i;
 
 /**
  * Normalizes user input into a direct HTTPS URL or a deterministic search engine query URL.
@@ -97,9 +101,10 @@ export function normalizeBrowserUrl(input: string, engineId?: SearchEngineId): s
     return 'joren://newtab';
   }
 
-  // Security check: Block javascript: execution
-  if (trimmed.toLowerCase().startsWith('javascript:')) {
-    console.warn('Blocked execution of javascript: URL from omnibox.');
+  // Strip ASCII control characters and whitespace when checking the URL scheme
+  const schemeCheck = trimmed.replace(/[\x00-\x20\x7f]+/g, '');
+  if (BLOCKED_SCHEMES.test(schemeCheck)) {
+    console.warn('Blocked execution of disallowed URL scheme from omnibox.');
     return 'about:blank';
   }
 
@@ -127,17 +132,19 @@ export function normalizeBrowserUrl(input: string, engineId?: SearchEngineId): s
   }
 
   if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('about:')
+    lower.startsWith('http://') ||
+    lower.startsWith('https://') ||
+    lower.startsWith('about:')
   ) {
     return trimmed;
   }
 
   // Detect domain format (e.g. example.com, sub.domain.org/path, localhost:1420)
+  // Guard against file:///..., localhosting, or non-domain strings with slashes/spaces
+  const isLocalhost = /^localhost(:\d+)?([/?#].*)?$/i.test(trimmed);
   const isDomain =
-    (trimmed.includes('.') && !trimmed.includes(' ') && !trimmed.startsWith('.')) ||
-    trimmed.startsWith('localhost');
+    isLocalhost ||
+    /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:\d+)?([/?#].*)?$/i.test(trimmed);
 
   if (isDomain) {
     return `https://${trimmed}`;
@@ -146,6 +153,9 @@ export function normalizeBrowserUrl(input: string, engineId?: SearchEngineId): s
   // Fallback to configured search query
   return formatSearchUrl(trimmed, engineId);
 }
+
+export type ClippingRect = { x: number; y: number; width: number; height: number };
+export type ClippingSource = 'browser' | 'topbar' | 'visualhub';
 
 export type BrowserStateListener = (state: BrowserMultiStateInfo) => void;
 
@@ -156,6 +166,8 @@ class BrowserController {
   private currentBounds: BrowserViewportBounds | null = null;
   private listeners: Set<BrowserStateListener> = new Set();
   private eventsInitialized = false;
+  private clippingSources: Map<ClippingSource, ClippingRect[]> = new Map();
+  private lastMergedClipKey = '';
 
   constructor() {
     this.initBackendEvents();
@@ -399,10 +411,30 @@ class BrowserController {
     }
   }
 
-  public async setClippingRegion(cutouts: Array<{ x: number; y: number; width: number; height: number }>): Promise<void> {
+  public async setClippingRegion(
+    cutouts: ClippingRect[],
+    source: ClippingSource = 'browser'
+  ): Promise<void> {
+    if (cutouts.length > 0) {
+      this.clippingSources.set(source, cutouts);
+    } else {
+      this.clippingSources.delete(source);
+    }
+    const merged: ClippingRect[] = [];
+    for (const rects of this.clippingSources.values()) {
+      for (const r of rects) {
+        if (r.width > 0 && r.height > 0) {
+          merged.push(r);
+        }
+      }
+    }
+    const key = JSON.stringify(merged);
+    if (key === this.lastMergedClipKey) return;
+    this.lastMergedClipKey = key;
     try {
-      await tauriService.browserSetClippingRegion(cutouts);
+      await tauriService.browserSetClippingRegion(merged);
     } catch (e) {
+      this.lastMergedClipKey = '';
       console.warn('Failed to set clipping region:', e);
     }
   }

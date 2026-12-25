@@ -328,6 +328,16 @@ pub fn get_favicon_url(url_str: &str) -> Option<String> {
     None
 }
 
+/// Escapes untrusted text for safe insertion into HTML element content or attributes.
+fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#x27;")
+}
+
 /// Navigation policy engine: Sanitizes and normalizes user input or programmatic URLs
 pub fn normalize_url(input: &str) -> Result<String, String> {
     let trimmed = input.trim();
@@ -335,15 +345,25 @@ pub fn normalize_url(input: &str) -> Result<String, String> {
         return Ok("https://example.com".to_string());
     }
 
-    // Explicit security check: Disallow dangerous schemes like javascript: from omnibox
-    if trimmed.to_lowercase().starts_with("javascript:") {
+    // Strip whitespace and ASCII control characters before scheme policy checks
+    let scheme_probe: String = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_ascii_control())
+        .collect::<String>()
+        .to_lowercase();
+
+    // Explicit security check: Disallow dangerous schemes from omnibox
+    if scheme_probe.starts_with("javascript:")
+        || scheme_probe.starts_with("vbscript:")
+        || scheme_probe.starts_with("data:")
+    {
         return Err(
-            "Security Policy: 'javascript:' execution from omnibox is strictly prohibited."
+            "Security Policy: Dangerous URI scheme ('javascript:', 'vbscript:', 'data:') is strictly prohibited."
                 .to_string(),
         );
     }
 
-    if trimmed.to_lowercase().starts_with("file:") {
+    if scheme_probe.starts_with("file:") {
         return Err(
             "Security Policy: Local 'file:' system URLs are restricted from remote browser tabs."
                 .to_string(),
@@ -366,16 +386,16 @@ pub fn normalize_url(input: &str) -> Result<String, String> {
         return Ok(mapped);
     }
 
-    // Supported direct protocols
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("about:")
+    // Supported direct protocols (case-insensitive)
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("about:")
     {
         return Ok(trimmed.to_string());
     }
 
     // External protocols like mailto: and tel: are safe to open via system handler
-    if trimmed.starts_with("mailto:") || trimmed.starts_with("tel:") {
+    if lower.starts_with("mailto:") || lower.starts_with("tel:") {
         let _ = open::that(trimmed);
         return Ok("about:blank".to_string());
     }
@@ -1512,14 +1532,26 @@ pub async fn browser_observe_tab(
         viewport.height = b.height;
     }
 
-    if !live_url.is_empty() && live_url.starts_with("http") {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(4))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
-            .build()
-            .map_err(|e| e.to_string())?;
+    if !live_url.is_empty() {
+        if let Ok(safe_url) = crate::browser_download::is_safe_fetch_url(&live_url) {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(4))
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 10 {
+                        attempt.error("Too many redirects")
+                    } else if let Err(err) =
+                        crate::browser_download::is_safe_fetch_url(attempt.url().as_str())
+                    {
+                        attempt.error(err)
+                    } else {
+                        attempt.follow()
+                    }
+                }))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+                .build()
+                .map_err(|e| e.to_string())?;
 
-        if let Ok(res) = client.get(&live_url).send().await {
+            if let Ok(res) = client.get(safe_url).send().await {
             if let Ok(html) = res.text().await {
                 let doc = scraper::Html::parse_document(&html);
                 if let Ok(t_sel) = scraper::Selector::parse("title") {
@@ -1725,6 +1757,7 @@ pub async fn browser_observe_tab(
                 }
             }
         }
+        }
     }
 
     if visible_text.is_empty() {
@@ -1871,19 +1904,26 @@ pub async fn browser_click_element(
 
     let initial_url = webview.url().map(|u| u.to_string()).unwrap_or_default();
 
-    // Parameterized deterministic click script
-    let escaped_eid = element_id.replace('"', "\\\"").replace('\\', "\\\\");
+    // Parameterized deterministic click script (JSON-escaped to prevent JS/selector injection)
+    let eid_js = serde_json::to_string(&element_id)
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode element_id: {}", e))?;
+    let raw_id_js = serde_json::to_string(element_id.trim_start_matches("id_"))
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode element_id: {}", e))?;
     let click_script = format!(
         r#"
     (function() {{
         try {{
-            var target = document.querySelector('[data-joren-eid="{}"]')
-                      || document.querySelector('[data-edith-eid="{}"]')
-                      || (document.getElementById("{}"))
-                      || document.querySelector('[id="{}"]');
+            var eid = {eid_js};
+            var rawId = {raw_id_js};
+            var escEid = (window.CSS && CSS.escape) ? CSS.escape(eid) : eid.replace(/["\\]/g, '\\$&');
+            var escRaw = (window.CSS && CSS.escape) ? CSS.escape(rawId) : rawId.replace(/["\\]/g, '\\$&');
+            var target = document.querySelector('[data-joren-eid="' + escEid + '"]')
+                      || document.querySelector('[data-edith-eid="' + escEid + '"]')
+                      || document.getElementById(rawId)
+                      || document.querySelector('[id="' + escRaw + '"]');
 
             if (!target) {{
-                return {{ success: false, code: "ELEMENT_NOT_FOUND", msg: "Target element '{}' not found in DOM" }};
+                return {{ success: false, code: "ELEMENT_NOT_FOUND", msg: "Target element '" + eid + "' not found in DOM" }};
             }}
 
             if (window !== window.top) {{
@@ -1918,15 +1958,12 @@ pub async fn browser_click_element(
             return {{ success: false, code: "ACTION_FAILED", msg: e.message || "Failed to execute click" }};
         }}
     }})();
-    "#,
-        &escaped_eid,
-        &escaped_eid,
-        escaped_eid.trim_start_matches("id_"),
-        escaped_eid.trim_start_matches("id_"),
-        &escaped_eid
+    "#
     );
 
-    let _ = webview.eval(&click_script);
+    webview
+        .eval(&click_script)
+        .map_err(|e| format!("EVAL_FAILED: Click script execution failed: {}", e))?;
 
     // Yield small tick for DOM mutation or navigation
     tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
@@ -1974,21 +2011,25 @@ pub async fn browser_type_element(
         .ok_or_else(|| "TAB_NOT_FOUND: Target browser tab does not exist.".to_string())?;
 
     let do_clear = clear_first.unwrap_or(true);
-    let escaped_eid = element_id.replace('"', "\\\"").replace('\\', "\\\\");
-    let escaped_text = text
-        .replace('"', "\\\"")
-        .replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r");
+    let eid_js = serde_json::to_string(&element_id)
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode element_id: {}", e))?;
+    let raw_id_js = serde_json::to_string(element_id.trim_start_matches("id_"))
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode element_id: {}", e))?;
+    let text_js = serde_json::to_string(&text)
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode text: {}", e))?;
 
     let type_script = format!(
         r#"
     (function() {{
         try {{
-            var target = document.querySelector('[data-joren-eid="{}"]')
-                      || document.querySelector('[data-edith-eid="{}"]')
-                      || (document.getElementById("{}"))
-                      || document.querySelector('[id="{}"]');
+            var eid = {eid_js};
+            var rawId = {raw_id_js};
+            var escEid = (window.CSS && CSS.escape) ? CSS.escape(eid) : eid.replace(/["\\]/g, '\\$&');
+            var escRaw = (window.CSS && CSS.escape) ? CSS.escape(rawId) : rawId.replace(/["\\]/g, '\\$&');
+            var target = document.querySelector('[data-joren-eid="' + escEid + '"]')
+                      || document.querySelector('[data-edith-eid="' + escEid + '"]')
+                      || document.getElementById(rawId)
+                      || document.querySelector('[id="' + escRaw + '"]');
 
             if (!target) {{
                 return {{ success: false, code: "ELEMENT_NOT_FOUND", msg: "Target element not found in DOM" }};
@@ -2013,8 +2054,8 @@ pub async fn browser_type_element(
             target.scrollIntoView({{ behavior: 'instant', block: 'center' }});
             target.focus();
 
-            var valToSet = "{}";
-            if ({}) {{
+            var valToSet = {text_js};
+            if ({do_clear}) {{
                 target.value = valToSet;
             }} else {{
                 target.value = (target.value || '') + valToSet;
@@ -2028,16 +2069,12 @@ pub async fn browser_type_element(
             return {{ success: false, code: "ACTION_FAILED", msg: e.message || "Failed to execute type action" }};
         }}
     }})();
-    "#,
-        &escaped_eid,
-        &escaped_eid,
-        escaped_eid.trim_start_matches("id_"),
-        escaped_eid.trim_start_matches("id_"),
-        escaped_text,
-        do_clear
+    "#
     );
 
-    let _ = webview.eval(&type_script);
+    webview
+        .eval(&type_script)
+        .map_err(|e| format!("EVAL_FAILED: Type script execution failed: {}", e))?;
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
     let current_url = webview.url().map(|u| u.to_string()).ok();
@@ -2098,7 +2135,9 @@ pub async fn browser_scroll(
         )),
     };
 
-    let _ = webview.eval(&scroll_script);
+    webview
+        .eval(&scroll_script)
+        .map_err(|e| format!("EVAL_FAILED: Scroll script execution failed: {}", e))?;
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
     let current_url = webview.url().map(|u| u.to_string()).ok();
@@ -2151,25 +2190,29 @@ pub async fn browser_press_key(
         }
     };
 
+    let key_js = serde_json::to_string(key_name)
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode key: {}", e))?;
     let key_script = format!(
         r#"
     (function() {{
         try {{
             var active = document.activeElement || document.body;
-            var opts = {{ key: "{}", keyCode: {}, which: {}, bubbles: true, cancelable: true, view: window }};
+            var keyVal = {key_js};
+            var opts = {{ key: keyVal, keyCode: {key_code}, which: {key_code}, bubbles: true, cancelable: true, view: window }};
             active.dispatchEvent(new KeyboardEvent('keydown', opts));
             active.dispatchEvent(new KeyboardEvent('keypress', opts));
             active.dispatchEvent(new KeyboardEvent('keyup', opts));
-            if ("{}" === "Enter" && active.form) {{
+            if (keyVal === "Enter" && active.form) {{
                 try {{ active.form.submit(); }} catch(e) {{}}
             }}
         }} catch(e) {{}}
     }})();
-    "#,
-        key_name, key_code, key_code, key_name
+    "#
     );
 
-    let _ = webview.eval(&key_script);
+    webview
+        .eval(&key_script)
+        .map_err(|e| format!("EVAL_FAILED: Key press script execution failed: {}", e))?;
     tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
 
     let current_url = webview.url().map(|u| u.to_string()).ok();
@@ -2199,27 +2242,32 @@ pub async fn browser_focus_element(
         .get_webview(&label)
         .ok_or_else(|| "TAB_NOT_FOUND: Target browser tab does not exist.".to_string())?;
 
-    let escaped_eid = element_id.replace('"', "\\\"").replace('\\', "\\\\");
+    let eid_js = serde_json::to_string(&element_id)
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode element_id: {}", e))?;
+    let raw_id_js = serde_json::to_string(element_id.trim_start_matches("id_"))
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode element_id: {}", e))?;
     let focus_script = format!(
         r#"
     (function() {{
-        var target = document.querySelector('[data-joren-eid="{}"]')
-                  || document.querySelector('[data-edith-eid="{}"]')
-                  || (document.getElementById("{}"))
-                  || document.querySelector('[id="{}"]');
+        var eid = {eid_js};
+        var rawId = {raw_id_js};
+        var escEid = (window.CSS && CSS.escape) ? CSS.escape(eid) : eid.replace(/["\\]/g, '\\$&');
+        var escRaw = (window.CSS && CSS.escape) ? CSS.escape(rawId) : rawId.replace(/["\\]/g, '\\$&');
+        var target = document.querySelector('[data-joren-eid="' + escEid + '"]')
+                  || document.querySelector('[data-edith-eid="' + escEid + '"]')
+                  || document.getElementById(rawId)
+                  || document.querySelector('[id="' + escRaw + '"]');
         if (target) {{
             target.scrollIntoView({{ behavior: 'instant', block: 'center' }});
             target.focus();
         }}
     }})();
-    "#,
-        &escaped_eid,
-        &escaped_eid,
-        escaped_eid.trim_start_matches("id_"),
-        escaped_eid.trim_start_matches("id_")
+    "#
     );
 
-    let _ = webview.eval(&focus_script);
+    webview
+        .eval(&focus_script)
+        .map_err(|e| format!("EVAL_FAILED: Focus script execution failed: {}", e))?;
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
     let current_url = webview.url().map(|u| u.to_string()).ok();
@@ -2250,12 +2298,14 @@ pub async fn browser_wait(
     let max_timeout = timeout_ms.unwrap_or(3000).clamp(100, 10000);
     let start = SystemTime::now();
 
+    let mut url_changed = false;
     match condition.to_lowercase().as_str() {
         "timeout" => {
             tokio::time::sleep(tokio::time::Duration::from_millis(max_timeout)).await;
         }
         "url_changed" => {
             let initial_url = target.clone().unwrap_or_default();
+            let mut changed = false;
             while SystemTime::now()
                 .duration_since(start)
                 .unwrap_or_default()
@@ -2266,13 +2316,35 @@ pub async fn browser_wait(
                     .await
                     .unwrap_or_default();
                 if current != initial_url && !current.is_empty() {
+                    changed = true;
                     break;
                 }
                 tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
             }
+            if !changed {
+                let current_url = browser_get_tab_url(app, tab_id.clone(), state).await.ok();
+                return Ok(BrowserActionResult {
+                    success: false,
+                    action: format!("wait_{}", condition),
+                    tab_id,
+                    element_id: target,
+                    page_changed: false,
+                    url_changed: false,
+                    resulting_url: current_url,
+                    error: Some(format!(
+                        "WAIT_TIMEOUT: URL did not change within {}ms.",
+                        max_timeout
+                    )),
+                    error_code: Some("WAIT_TIMEOUT".to_string()),
+                });
+            }
+            url_changed = true;
         }
         "element_present" | "text_present" | "page_load" => {
-            tokio::time::sleep(tokio::time::Duration::from_millis(max_timeout.min(1000))).await;
+            return Err(format!(
+                "WAIT_CONDITION_UNSUPPORTED: Condition '{}' cannot be verified on this webview backend; use 'timeout' or 'url_changed' instead.",
+                condition
+            ));
         }
         _ => {
             return Err(format!(
@@ -2290,7 +2362,7 @@ pub async fn browser_wait(
         tab_id,
         element_id: target,
         page_changed: false,
-        url_changed: false,
+        url_changed,
         resulting_url: current_url,
         error: None,
         error_code: None,
@@ -2310,31 +2382,36 @@ pub async fn browser_select_option(
         .get_webview(&label)
         .ok_or_else(|| "TAB_NOT_FOUND: Target browser tab does not exist.".to_string())?;
 
-    let escaped_eid = element_id.replace('"', "\\\"").replace('\\', "\\\\");
-    let escaped_val = value.replace('"', "\\\"").replace('\\', "\\\\");
+    let eid_js = serde_json::to_string(&element_id)
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode element_id: {}", e))?;
+    let raw_id_js = serde_json::to_string(element_id.trim_start_matches("id_"))
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode element_id: {}", e))?;
+    let val_js = serde_json::to_string(&value)
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode option value: {}", e))?;
 
     let select_script = format!(
         r#"
     (function() {{
         try {{
-            var target = document.querySelector('[data-joren-eid="{}"]')
-                      || document.querySelector('[data-edith-eid="{}"]')
-                      || (document.getElementById("{}"))
-                      || document.querySelector('[id="{}"]');
+            var eid = {eid_js};
+            var rawId = {raw_id_js};
+            var escEid = (window.CSS && CSS.escape) ? CSS.escape(eid) : eid.replace(/["\\]/g, '\\$&');
+            var escRaw = (window.CSS && CSS.escape) ? CSS.escape(rawId) : rawId.replace(/["\\]/g, '\\$&');
+            var target = document.querySelector('[data-joren-eid="' + escEid + '"]')
+                      || document.querySelector('[data-edith-eid="' + escEid + '"]')
+                      || document.getElementById(rawId)
+                      || document.querySelector('[id="' + escRaw + '"]');
             if (!target || target.tagName.toLowerCase() !== 'select') return;
-            target.value = "{}";
+            target.value = {val_js};
             target.dispatchEvent(new Event('change', {{ bubbles: true, cancelable: true }}));
         }} catch(e) {{}}
     }})();
-    "#,
-        &escaped_eid,
-        &escaped_eid,
-        escaped_eid.trim_start_matches("id_"),
-        escaped_eid.trim_start_matches("id_"),
-        escaped_val
+    "#
     );
 
-    let _ = webview.eval(&select_script);
+    webview
+        .eval(&select_script)
+        .map_err(|e| format!("EVAL_FAILED: Select option script execution failed: {}", e))?;
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
     let current_url = webview.url().map(|u| u.to_string()).ok();
@@ -2538,8 +2615,10 @@ pub async fn browser_find_in_page(
 
     let fwd = forward.unwrap_or(true);
     let cs = case_sensitive.unwrap_or(false);
-    let escaped_tab = serde_json::to_string(&tab_id).unwrap_or_else(|_| format!("\"{}\"", tab_id));
-    let escaped_q = serde_json::to_string(q).unwrap_or_else(|_| format!("\"{}\"", q));
+    let escaped_tab = serde_json::to_string(&tab_id)
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode tab_id: {}", e))?;
+    let escaped_q = serde_json::to_string(q)
+        .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode query: {}", e))?;
 
     let script = format!(
         r#"
@@ -2812,10 +2891,35 @@ pub async fn browser_save_page_html(
     let label = get_tab_label(&tab_id);
     let _wv = app.get_webview(&label);
 
-    // Formulate safe destination filename
+    // Formulate safe destination filename (reject traversal / absolute paths)
     let clean_title = title.replace(|c: char| !c.is_alphanumeric() && c != '_' && c != '-', "_");
-    let fname = custom_filename.unwrap_or_else(|| {
-        format!(
+    let fname = if let Some(raw_custom) = custom_filename {
+        let trimmed = raw_custom.trim();
+        if trimmed.is_empty() {
+            return Err("INVALID_FILENAME: Custom filename cannot be empty.".to_string());
+        }
+        let custom_path = std::path::Path::new(trimmed);
+        if trimmed.contains("..")
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || custom_path.is_absolute()
+            || custom_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(format!(
+                "SECURITY_VIOLATION: Path traversal or absolute path rejected in filename '{}'.",
+                raw_custom
+            ));
+        }
+        crate::browser_download::sanitize_filename(trimmed)
+    } else {
+        let default_name = format!(
             "{}_{}.html",
             if clean_title.is_empty() {
                 "page"
@@ -2823,23 +2927,49 @@ pub async fn browser_save_page_html(
                 &clean_title
             },
             current_timestamp()
-        )
-    });
+        );
+        crate::browser_download::sanitize_filename(&default_name)
+    };
 
     let downloads_dir = std::env::var("USERPROFILE")
-        .map(|p| format!("{}\\Downloads", p))
-        .unwrap_or_else(|_| "downloads".to_string());
+        .map(|p| std::path::PathBuf::from(p).join("Downloads"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("downloads"));
     let _ = std::fs::create_dir_all(&downloads_dir);
-    let file_path = format!("{}\\{}", downloads_dir, fname);
+    let canon_downloads_dir = downloads_dir
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve downloads directory: {}", e))?;
+    let file_path_buf = canon_downloads_dir.join(&fname);
+    if file_path_buf.parent() != Some(canon_downloads_dir.as_path()) {
+        return Err("SECURITY_VIOLATION: Resolved save path escapes downloads directory.".to_string());
+    }
+    let file_path = file_path_buf.to_string_lossy().to_string();
 
-    // Fetch sanitized page HTML
-    let mut html_content = format!("<!DOCTYPE html>\n<html><head><title>{}</title></head><body><h1>{}</h1><p>Source URL: <a href=\"{}\">{}</a></p></body></html>", title, title, url, url);
-    if url.starts_with("http") {
+    // Fetch sanitized page HTML (HTML-escape fallback title & url)
+    let escaped_title = html_escape(&title);
+    let escaped_url = html_escape(&url);
+    let mut html_content = format!(
+        "<!DOCTYPE html>\n<html><head><title>{}</title></head><body><h1>{}</h1><p>Source URL: <a href=\"{}\">{}</a></p></body></html>",
+        escaped_title, escaped_title, escaped_url, escaped_url
+    );
+    let url_lower = url.trim().to_lowercase();
+    if url_lower.starts_with("http://") || url_lower.starts_with("https://") {
+        let safe_url = crate::browser_download::is_safe_fetch_url(&url)?;
         if let Ok(client) = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    attempt.error("Too many redirects")
+                } else if let Err(err) =
+                    crate::browser_download::is_safe_fetch_url(attempt.url().as_str())
+                {
+                    attempt.error(err)
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()
         {
-            if let Ok(res) = client.get(&url).send().await {
+            if let Ok(res) = client.get(safe_url).send().await {
                 if let Ok(text) = res.text().await {
                     html_content = text;
                 }
@@ -2847,7 +2977,7 @@ pub async fn browser_save_page_html(
         }
     }
 
-    std::fs::write(&file_path, &html_content)
+    std::fs::write(&file_path_buf, &html_content)
         .map_err(|e| format!("Failed to write page snapshot to '{}': {}", file_path, e))?;
 
     // Record in database for downloads list integration
@@ -2897,8 +3027,8 @@ pub async fn browser_reader_extract(
 
     let label = get_tab_label(&tab_id);
     if let Some(wv) = app.get_webview(&label) {
-        let escaped_tab =
-            serde_json::to_string(&tab_id).unwrap_or_else(|_| format!("\"{}\"", tab_id));
+        let escaped_tab = serde_json::to_string(&tab_id)
+            .map_err(|e| format!("SERIALIZE_ERROR: Failed to encode tab_id: {}", e))?;
         let script = format!(
             r#"
             (function() {{
@@ -3018,6 +3148,12 @@ pub async fn browser_reader_extract(
 
     // Scraper-based fallback if offline or bridge was unavailable
     let clean_text = format!("Article view for {}", fallback_title);
+    let escaped_content_html = format!(
+        "<p>{}</p><p><a href=\"{}\">{}</a></p>",
+        html_escape(&clean_text),
+        html_escape(&url),
+        html_escape(&url)
+    );
     Ok(ReaderDocument {
         tab_id: tab_id.clone(),
         url: url.clone(),
@@ -3025,7 +3161,7 @@ pub async fn browser_reader_extract(
         byline: None,
         published_time: None,
         excerpt: None,
-        content_html: format!("<p>{}</p>", clean_text),
+        content_html: escaped_content_html,
         text_content: clean_text,
         word_count: 5,
         reading_time_minutes: 1,

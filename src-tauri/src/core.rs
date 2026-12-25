@@ -32,7 +32,7 @@ impl JorenCore {
 
         let conn = crate::db::migrate_and_init_db(&db_path, &legacy_dirs)
             .map_err(|e| format!("Database migration failed: {}", e))?;
-        let conn2 = crate::db::init_db_at(&db_path)
+        let conn2 = crate::db::open_secondary_conn(&db_path)
             .map_err(|e| format!("Database secondary connection failed: {}", e))?;
 
         app.manage(crate::db::DbState {
@@ -416,6 +416,12 @@ impl JorenCore {
                 Ok(serde_json::to_value(res).unwrap())
             }
 
+            "tts_set_voice" => {
+                let voice = args.get("voice").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let res = tokio_rt.block_on(crate::tts::tts_set_voice(voice))?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
             "transcribe_audio" => {
                 let samples: Vec<f32> = serde_json::from_value(args.get("samples").cloned().unwrap_or(serde_json::json!([])))
                     .unwrap_or_default();
@@ -491,6 +497,17 @@ impl JorenCore {
                 Ok(serde_json::to_value(res).unwrap())
             }
 
+            "take_screenshot_cmd" => {
+                let res = tokio_rt.block_on(crate::screen::take_screenshot_cmd())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "arrange_windows_cmd" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let res = tokio_rt.block_on(crate::windows::arrange_windows_cmd(action))?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
             "get_weather" => {
                 let lat = args.get("lat").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let lon = args.get("lon").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -562,7 +579,7 @@ impl JorenCore {
                     .unwrap_or("")
                     .to_string();
                 let decision: crate::policy::OperatorDecision = serde_json::from_value(
-                    args.get("decision").cloned().unwrap_or(serde_json::json!("DENIED")),
+                    args.get("decision").cloned().unwrap_or(serde_json::json!("deny")),
                 )
                 .map_err(|e| format!("Invalid decision payload: {}", e))?;
                 let res = tokio_rt.block_on(crate::policy_resolve_approval(
@@ -720,6 +737,33 @@ impl JorenCore {
 
             "stop_local_llm" => {
                 let res = tokio_rt.block_on(crate::llm::stop_local_llm())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "api_chat_cloud" => {
+                let api_key = args
+                    .get("apiKey")
+                    .or_else(|| args.get("api_key"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let request: crate::llm::ChatRequest = serde_json::from_value(
+                    args.get("request").cloned().unwrap_or(serde_json::json!({})),
+                )
+                .map_err(|e| format!("Invalid ChatRequest payload: {}", e))?;
+                let emit_event = args
+                    .get("emitEvent")
+                    .or_else(|| args.get("emit_event"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let res = tokio_rt.block_on(crate::llm::api_chat_cloud(
+                    app.clone(),
+                    api_key,
+                    url,
+                    request,
+                    emit_event,
+                ))?;
                 Ok(serde_json::to_value(res).unwrap())
             }
 
@@ -1332,12 +1376,12 @@ impl JorenCore {
                 let react_ready = args.get("react_ready").and_then(|v| v.as_bool()).unwrap_or(false);
                 let event_received = args.get("event_received").and_then(|v| v.as_bool()).unwrap_or(false);
                 println!("[CORE] smoke_test_ack react_ready={react_ready} event_received={event_received}");
-                if react_ready {
+                if react_ready && event_received {
                     crate::cef::notify_smoke_test_success();
                     Ok(serde_json::json!({ "success": true, "verified": true }))
                 } else {
                     Err(format!(
-                        "Smoke test acknowledgement incomplete (react_ready={react_ready})"
+                        "Smoke test acknowledgement incomplete (react_ready={react_ready}, event_received={event_received})"
                     ))
                 }
             }

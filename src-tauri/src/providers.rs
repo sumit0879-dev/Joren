@@ -137,7 +137,8 @@ pub async fn fetch_custom_models(
             &raw_url
         };
         let tags_url = format!("{}/api/tags", host.trim_end_matches('/'));
-        let res = client.get(&tags_url).send().await;
+        let validated_tags_url = crate::llm::validate_outbound_url(&tags_url, false)?;
+        let res = client.get(validated_tags_url).send().await;
         if let Ok(resp) = res {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<Value>().await {
@@ -180,7 +181,9 @@ pub async fn fetch_custom_models(
             format!("{}/v1/models", raw_url)
         };
 
-        let mut req = client.get(&target_endpoint);
+        let validated_endpoint =
+            crate::llm::validate_outbound_url(&target_endpoint, creds.is_some())?;
+        let mut req = client.get(validated_endpoint);
         if let Some(ref key) = creds {
             req = req.bearer_auth(key);
         }
@@ -191,7 +194,9 @@ pub async fn fetch_custom_models(
         if let Ok(ref resp) = res {
             if resp.status().as_u16() == 404 && target_endpoint.contains("/v1/models") {
                 target_endpoint = target_endpoint.replace("/v1/models", "/models");
-                let mut fallback_req = client.get(&target_endpoint);
+                let validated_fallback =
+                    crate::llm::validate_outbound_url(&target_endpoint, creds.is_some())?;
+                let mut fallback_req = client.get(validated_fallback);
                 if let Some(ref key) = creds {
                     fallback_req = fallback_req.bearer_auth(key);
                 }

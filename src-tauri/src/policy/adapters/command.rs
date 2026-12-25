@@ -3,7 +3,70 @@ use crate::policy::types::{
     ActionRequest, ActionTarget, PolicyConstraints, PolicyOutcome, RiskLevel,
 };
 use crate::security::CommandPolicy;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+
+fn normalize_program_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').to_lowercase();
+    let basename = trimmed
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(&trimmed);
+    basename.strip_suffix(".exe").unwrap_or(basename).to_string()
+}
+
+fn normalize_or_canonicalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn path_starts_with(candidate: &Path, root: &Path) -> bool {
+    let c = normalize_or_canonicalize_path(candidate);
+    let r = normalize_or_canonicalize_path(root);
+    if cfg!(windows) {
+        let cs = c.to_string_lossy().to_lowercase();
+        let rs = r.to_string_lossy().to_lowercase();
+        let rs_trimmed = rs.trim_end_matches('\\');
+        cs == rs_trimmed || cs.starts_with(&format!("{}\\", rs_trimmed))
+    } else {
+        c.starts_with(r)
+    }
+}
+
+fn looks_like_path_arg(arg: &str) -> bool {
+    if arg.is_empty() {
+        return false;
+    }
+    if arg.contains('\\') || arg.contains("..") {
+        return true;
+    }
+    // Windows drive path (e.g. C:/foo or C:\foo)
+    let bytes = arg.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    if arg.starts_with('/') {
+        let second = arg.chars().nth(1);
+        if matches!(second, Some('/')) || arg.matches('/').count() >= 2 {
+            return true;
+        }
+        return ["/etc", "/bin", "/usr", "/tmp", "/var", "/home", "/root", "/opt", "/sys", "/proc"]
+            .iter()
+            .any(|p| arg == *p || arg.starts_with(&format!("{}/", p)));
+    }
+    Path::new(arg).exists()
+}
 
 /// Evaluates command-line and filesystem execution requests.
 pub struct CommandAdapter;
@@ -23,14 +86,18 @@ impl CommandAdapter {
             );
         }
 
-        // 2. Extract program and arguments based on target or arguments JSON
-        let (program, args) = match &req.target {
-            ActionTarget::Command { program, args, .. } => (program.clone(), args.clone()),
+        // 2. Extract program, arguments, and optional working_dir from target or arguments JSON
+        let (program, args, target_work_dir) = match &req.target {
+            ActionTarget::Command {
+                program,
+                args,
+                working_dir,
+            } => (program.clone(), args.clone(), working_dir.clone()),
             _ => {
                 // Fallback: inspect arguments JSON
                 if let Some(cmd_val) = req.arguments.get("command").and_then(|v| v.as_str()) {
                     match CommandPolicy::parse_and_validate(cmd_val) {
-                        Ok((prog, parsed_args)) => (prog, parsed_args),
+                        Ok((prog, parsed_args)) => (prog, parsed_args, None),
                         Err(err) => {
                             return (
                                 RiskLevel::Critical,
@@ -51,7 +118,7 @@ impl CommandAdapter {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    (prog_val.to_string(), parsed_args)
+                    (prog_val.to_string(), parsed_args, None)
                 } else {
                     return (
                         RiskLevel::Low,
@@ -62,17 +129,73 @@ impl CommandAdapter {
             }
         };
 
-        // 3. Prohibit direct invocation of shell interpreters
-        let lower_prog = program.trim().to_lowercase();
+        // 3. Normalize executable basename (strip dir path, lowercase, strip .exe)
+        let lower_prog = normalize_program_name(&program);
+
+        // Enforce explicit blocked_programs / allowed_programs constraints
+        if constraints
+            .blocked_programs
+            .iter()
+            .any(|bp| normalize_program_name(bp) == lower_prog)
+        {
+            return (
+                RiskLevel::Critical,
+                PolicyOutcome::Blocked,
+                format!("Program '{}' is explicitly blocked by policy constraints.", lower_prog),
+            );
+        }
+
+        if !constraints.allowed_programs.is_empty()
+            && !constraints
+                .allowed_programs
+                .iter()
+                .any(|ap| normalize_program_name(ap) == lower_prog)
+        {
+            return (
+                RiskLevel::High,
+                PolicyOutcome::Blocked,
+                format!(
+                    "Program '{}' is not in the allowed_programs policy list.",
+                    lower_prog
+                ),
+            );
+        }
+
+        // Prohibit direct invocation of shell interpreters and script hosts
         let is_shell = matches!(
             lower_prog.as_str(),
-            "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "bash" | "sh" | "zsh"
+            "cmd"
+                | "powershell"
+                | "pwsh"
+                | "bash"
+                | "sh"
+                | "zsh"
+                | "fish"
+                | "dash"
+                | "ksh"
+                | "csh"
+                | "tcsh"
+                | "python"
+                | "python3"
+                | "node"
+                | "deno"
+                | "bun"
+                | "ruby"
+                | "perl"
+                | "php"
+                | "wscript"
+                | "cscript"
+                | "mshta"
+                | "rundll32"
+                | "regsvr32"
+                | "certutil"
+                | "bitsadmin"
         );
         if is_shell {
             return (
                 RiskLevel::Critical,
                 PolicyOutcome::Blocked,
-                "Security Policy Violation: Direct invocation of shell interpreters is strictly prohibited."
+                "Security Policy Violation: Direct invocation of shell interpreters or script hosts is strictly prohibited."
                     .to_string(),
             );
         }
@@ -98,17 +221,44 @@ impl CommandAdapter {
         let is_destructive = matches!(
             lower_prog.as_str(),
             "rm" | "del"
+                | "erase"
                 | "rmdir"
+                | "rd"
                 | "format"
                 | "fdisk"
+                | "diskpart"
                 | "kill"
                 | "pkill"
+                | "killall"
+                | "taskkill"
+                | "tskill"
                 | "shutdown"
                 | "reboot"
+                | "restart-computer"
+                | "stop-computer"
                 | "sudo"
+                | "su"
+                | "runas"
+                | "icacls"
+                | "takeown"
+                | "reg"
+                | "sc"
+                | "bcdedit"
+                | "vssadmin"
+                | "wmic"
         );
 
         if is_destructive {
+            if constraints.read_only {
+                return (
+                    RiskLevel::High,
+                    PolicyOutcome::Blocked,
+                    format!(
+                        "Destructive command '{}' is blocked in read-only policy mode.",
+                        lower_prog
+                    ),
+                );
+            }
             return (
                 RiskLevel::High,
                 PolicyOutcome::ConfirmationRequired,
@@ -119,32 +269,99 @@ impl CommandAdapter {
             );
         }
 
-        // 6. Path containment check if working directory or path arguments are provided
-        if let Some(work_dir) = req.arguments.get("working_dir").and_then(|v| v.as_str()) {
-            let path_buf = PathBuf::from(work_dir);
+        // 6. Path containment checks (working_dir from target or arguments + path arguments)
+        let resolved_work_dir = target_work_dir.or_else(|| {
+            req.arguments
+                .get("working_dir")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+        });
+
+        if let Some(ref work_dir) = resolved_work_dir {
+            if constraints
+                .blocked_paths
+                .iter()
+                .any(|bp| path_starts_with(work_dir, bp))
+            {
+                return (
+                    RiskLevel::Critical,
+                    PolicyOutcome::Blocked,
+                    format!(
+                        "Working directory '{}' is within a blocked policy path.",
+                        work_dir.display()
+                    ),
+                );
+            }
+
+            if !constraints.allowed_paths.is_empty()
+                && !constraints
+                    .allowed_paths
+                    .iter()
+                    .any(|ap| path_starts_with(work_dir, ap))
+            {
+                return (
+                    RiskLevel::High,
+                    PolicyOutcome::Blocked,
+                    format!(
+                        "Working directory '{}' is outside allowed_paths policy constraints.",
+                        work_dir.display()
+                    ),
+                );
+            }
+
             if !ctx.workspace_roots.is_empty() {
-                let inside_workspace = ctx.workspace_roots.iter().any(|root| {
-                    if let (Ok(c_path), Ok(c_root)) = (path_buf.canonicalize(), root.canonicalize())
-                    {
-                        c_path.starts_with(c_root)
-                    } else {
-                        false
-                    }
-                });
+                let inside_workspace = ctx
+                    .workspace_roots
+                    .iter()
+                    .any(|root| path_starts_with(work_dir, root));
                 if !inside_workspace {
                     return (
                         RiskLevel::High,
                         PolicyOutcome::ConfirmationRequired,
                         format!(
                             "Working directory '{}' is outside designated workspace boundaries.",
-                            work_dir
+                            work_dir.display()
                         ),
                     );
                 }
             }
         }
 
-        // 7. Security Mode & Risk Evaluation
+        if !constraints.blocked_paths.is_empty() || !constraints.allowed_paths.is_empty() {
+            for arg in &args {
+                if looks_like_path_arg(arg) {
+                    let arg_path = Path::new(arg);
+                    if constraints
+                        .blocked_paths
+                        .iter()
+                        .any(|bp| path_starts_with(arg_path, bp))
+                    {
+                        return (
+                            RiskLevel::Critical,
+                            PolicyOutcome::Blocked,
+                            format!("Argument path '{}' is blocked by policy constraints.", arg),
+                        );
+                    }
+                    if !constraints.allowed_paths.is_empty()
+                        && !constraints
+                            .allowed_paths
+                            .iter()
+                            .any(|ap| path_starts_with(arg_path, ap))
+                    {
+                        return (
+                            RiskLevel::High,
+                            PolicyOutcome::Blocked,
+                            format!(
+                                "Argument path '{}' is outside allowed_paths policy constraints.",
+                                arg
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 7. Security Mode, Read-Only & Risk Evaluation
         match CommandPolicy::evaluate_risk(&lower_prog, &args) {
             Ok((risk_str, req_approval)) => {
                 let risk = match risk_str {
@@ -154,6 +371,17 @@ impl CommandAdapter {
                     "high" => RiskLevel::High,
                     _ => RiskLevel::Medium,
                 };
+
+                if constraints.read_only && (req_approval || risk > RiskLevel::Low) {
+                    return (
+                        risk,
+                        PolicyOutcome::Blocked,
+                        format!(
+                            "Command '{}' is blocked under read-only policy constraints.",
+                            lower_prog
+                        ),
+                    );
+                }
 
                 if req_approval {
                     (
@@ -205,6 +433,16 @@ impl CommandAdapter {
                 }
             }
             Err(err) => {
+                if constraints.read_only {
+                    return (
+                        RiskLevel::High,
+                        PolicyOutcome::Blocked,
+                        format!(
+                            "Unclassified command '{}' is blocked in read-only policy mode: {}",
+                            lower_prog, err
+                        ),
+                    );
+                }
                 // Command is outside catalog or has invalid arguments
                 (
                     RiskLevel::High,

@@ -446,7 +446,12 @@ pub async fn policy_resolve_approval(
     let core_clone = (*core).clone();
     let aid = approval_id.clone();
     tokio::spawn(async move {
-        let _ = core_clone.resume_after_approval(&aid, is_approved).await;
+        if let Err(e) = core_clone.resume_after_approval(&aid, is_approved).await {
+            eprintln!(
+                "[POLICY] Failed to resume conversation after approval '{}': {}",
+                aid, e
+            );
+        }
     });
     Ok(resolved)
 }
@@ -508,9 +513,10 @@ pub fn wake_word_set_enabled(
     enabled: bool,
     db: State<'_, db::DbState>,
 ) -> Result<voice::wake_word::WakeWordStatus, String> {
-    if let Ok(conn) = db.conn.lock() {
-        let _ = db::save_setting(&conn, "wakeWordEnabled", if enabled { "true" } else { "false" });
-    }
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    db::save_setting(&conn, "wakeWordEnabled", if enabled { "true" } else { "false" })
+        .map_err(|e| e.to_string())?;
+    drop(conn);
     Ok(voice::wake_word::GLOBAL_WAKE_WORD_SVC.set_enabled(enabled))
 }
 
@@ -524,9 +530,14 @@ pub fn awareness_set_enabled(
     enabled: bool,
     db: State<'_, db::DbState>,
 ) -> Result<awareness::AwarenessStatus, String> {
-    if let Ok(conn) = db.conn.lock() {
-        let _ = db::save_setting(&conn, "proactiveAwarenessEnabled", if enabled { "true" } else { "false" });
-    }
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    db::save_setting(
+        &conn,
+        "proactiveAwarenessEnabled",
+        if enabled { "true" } else { "false" },
+    )
+    .map_err(|e| e.to_string())?;
+    drop(conn);
     Ok(awareness::GLOBAL_AWARENESS_SVC.set_enabled(enabled))
 }
 
@@ -678,20 +689,22 @@ pub async fn voice_get_status(
 }
 
 #[tauri::command]
+pub fn browser_set_clipping_region(
+    cutouts: Option<Vec<serde_json::Value>>,
+) -> Result<serde_json::Value, String> {
+    cef::tabs::set_clipping_region(&serde_json::json!({ "cutouts": cutouts }))
+}
+
+#[tauri::command]
 pub async fn realtime_voice_start(
-    conversation_id: String,
-    provider_id: Option<String>,
-    engine: State<'_, std::sync::Arc<voice::RealtimeVoiceEngine>>,
+    _conversation_id: String,
+    _provider_id: Option<String>,
+    _engine: State<'_, std::sync::Arc<voice::RealtimeVoiceEngine>>,
 ) -> Result<String, String> {
-    let cid = events::ConversationId::from_string(conversation_id);
-    let prov = provider_id.unwrap_or_else(|| "gemini-live".to_string());
-    let transport = std::sync::Arc::new(voice::MockAudioFrameTransport::new(32));
-    let adapter = std::sync::Arc::new(voice::MockRealtimeSessionAdapter::new(transport));
-    let sid = engine
-        .start_session(cid, prov, adapter)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(sid.to_string())
+    Err(
+        "Realtime S2S voice transport is not implemented yet; use standard push-to-talk voice mode."
+            .to_string(),
+    )
 }
 
 #[tauri::command]
@@ -874,6 +887,7 @@ pub fn run() {
             browser::browser_go_forward,
             browser::browser_reload,
             browser::browser_set_bounds,
+            browser_set_clipping_region,
             browser::browser_get_url,
             browser::browser_get_title,
             browser::browser_get_visible_text,

@@ -23,8 +23,10 @@ export const VisualHubPanel: React.FC = () => {
   const panelRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     listen<VisualHubPayload>('joren-visual-show', (ev) => {
+      if (cancelled) return;
       const payload = ev.payload;
       if (!payload || !payload.title) return;
       const item: VisualHubPayload = {
@@ -37,7 +39,11 @@ export const VisualHubPanel: React.FC = () => {
       setIsOpen(true);
     })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => {});
     const onLocalVisual = (e: Event) => {
@@ -54,27 +60,35 @@ export const VisualHubPanel: React.FC = () => {
     };
     window.addEventListener('joren-visual-local', onLocalVisual);
     return () => {
+      cancelled = true;
       window.removeEventListener('joren-visual-local', onLocalVisual);
       if (unlisten) unlisten();
     };
   }, []);
 
   // Keep native CEF HWND clipped beneath Visual Hub drawer if browser tab is visible
+  const syncVisualClip = () => {
+    if (!isOpen || activeTab !== 'browser' || !panelRef.current) {
+      browserController.setClippingRegion([], 'visualhub');
+      return;
+    }
+    const r = panelRef.current.getBoundingClientRect();
+    browserController.setClippingRegion(
+      [{ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }],
+      'visualhub'
+    );
+  };
+
   useEffect(() => {
     if (isOpen && activeTab === 'browser' && panelRef.current) {
-      const updateClip = () => {
-        if (!panelRef.current) return;
-        const r = panelRef.current.getBoundingClientRect();
-        browserController.setClippingRegion([
-          { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
-        ]);
-      };
-      updateClip();
-      const t = setTimeout(updateClip, 60);
+      syncVisualClip();
+      const t = setTimeout(syncVisualClip, 220);
       return () => {
         clearTimeout(t);
-        browserController.setClippingRegion([]);
+        browserController.setClippingRegion([], 'visualhub');
       };
+    } else {
+      browserController.setClippingRegion([], 'visualhub');
     }
   }, [isOpen, isExpanded, activeTab]);
 
@@ -176,6 +190,7 @@ export const VisualHubPanel: React.FC = () => {
   return (
     <div
       ref={panelRef}
+      onTransitionEnd={syncVisualClip}
       className={`fixed top-14 right-4 bottom-4 z-50 bg-[#080d1a]/98 backdrop-blur-2xl border border-cyan-500/35 rounded-2xl shadow-2xl flex flex-col overflow-hidden transition-all duration-200 ${
         isExpanded ? 'w-[76vw] max-w-5xl' : 'w-[460px] max-w-[92vw]'
       }`}

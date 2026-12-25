@@ -86,7 +86,7 @@ export const TacticalNavRail: React.FC = () => {
       {/* Bottom Section: Security Status Pill */}
       <div className="w-full flex flex-col items-center pt-3 border-t border-white/5 px-2">
         <div
-          className="w-10 h-10 rounded-xl bg-slate-900/60 border border-white/5 flex items-center justify-center text-slate-400 hover:text-cyan-300 hover:border-cyan-500/30 transition cursor-pointer group"
+          className="w-10 h-10 rounded-xl bg-slate-900/60 border border-white/5 flex items-center justify-center text-slate-400 hover:text-cyan-300 hover:border-cyan-500/30 transition group"
           title="Security Protocol: Online"
         >
           <Shield className="w-4 h-4 text-emerald-400 group-hover:animate-pulse" />

@@ -1,8 +1,9 @@
 //! agents/town.rs — Joren's Agent Town Multi-Agent Orchestration & Simulation Engine
 //!
-//! Manages 5 specialized autonomous Joren agents collaborating across shared
-//! tasks, inter-agent message bus, live 2D spatial office coordinates, and real
-//! AI provider + tool execution.
+//! Manages 5 specialized Joren agent personas (1 Lead Architect + 4 specialists)
+//! collaborating across shared tasks, inter-agent message bus, and live 2D spatial
+//! office coordinates using coordinated LLM reasoning passes (`tools: None`).
+//! Direct browser/desktop/shell tool invocation is not performed here.
 
 use crate::ai::credentials::{CredentialStore, SettingsCredentialStore};
 use crate::ai::provider::{ChatMessage, GenerateRequest};
@@ -66,7 +67,7 @@ pub struct TownArtifact {
 pub struct AgentTownState {
     pub mission_id: Option<String>,
     pub goal: Option<String>,
-    pub status: String, // idle | planning | executing | synthesizing | completed | cancelled
+    pub status: String, // idle | planning | executing | synthesizing | completed | failed | cancelled
     pub phase: String,
     pub progress_pct: u8,
     pub agents: Vec<TownAgent>,
@@ -207,8 +208,26 @@ lazy_static::lazy_static! {
     static ref GLOBAL_AGENT_TOWN: Arc<TownRuntime> = Arc::new(TownRuntime::default());
 }
 
+fn lock_state() -> std::sync::MutexGuard<'static, AgentTownState> {
+    GLOBAL_AGENT_TOWN
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_cancel() -> std::sync::MutexGuard<'static, Option<CancellationToken>> {
+    GLOBAL_AGENT_TOWN
+        .cancel_token
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_mission_current(mission_id: &str, cancel: &CancellationToken) -> bool {
+    !cancel.is_cancelled() && lock_state().mission_id.as_deref() == Some(mission_id)
+}
+
 fn emit_town_update(app: &AppHandle) {
-    let snapshot = GLOBAL_AGENT_TOWN.state.lock().unwrap().clone();
+    let snapshot = lock_state().clone();
     let _ = app.emit("joren-agent-town-update", snapshot);
 }
 
@@ -219,7 +238,7 @@ fn push_message(
     kind: &str,
     content: impl Into<String>,
 ) {
-    let mut st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
+    let mut st = lock_state();
     st.messages.push(TownMessage {
         id: format!("msg_{}", uuid::Uuid::new_v4()),
         from_agent: from.to_string(),
@@ -238,7 +257,7 @@ fn push_message(
 
 fn move_agent_to(app: &AppHandle, agent_id: &str, x: f32, y: f32, status: &str, bubble: Option<&str>) {
     {
-        let mut st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
+        let mut st = lock_state();
         if let Some(a) = st.agents.iter_mut().find(|a| a.id == agent_id) {
             a.target_x = x;
             a.target_y = y;
@@ -262,12 +281,12 @@ fn update_agent_work(
     thought: Option<&str>,
 ) {
     {
-        let mut st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
+        let mut st = lock_state();
         if let Some(a) = st.agents.iter_mut().find(|a| a.id == agent_id) {
             a.status = status.to_string();
             if let Some(t) = task_title {
                 a.current_task = Some(t.to_string());
-            } else if status == "idle" || status == "done" {
+            } else if status == "idle" || status == "done" || status == "error" {
                 a.current_task = None;
             }
             if let Some(b) = bubble {
@@ -285,31 +304,53 @@ async fn run_agent_llm(
     app: &AppHandle,
     system_prompt: &str,
     user_prompt: &str,
-) -> Option<String> {
+) -> Result<String, String> {
     let settings_map = {
-        let db_state = app.try_state::<crate::db::DbState>()?;
-        let conn = db_state.conn.lock().ok()?;
-        crate::db::get_all_settings(&conn).ok()?
+        let db_state = app
+            .try_state::<crate::db::DbState>()
+            .ok_or_else(|| "Database state unavailable.".to_string())?;
+        let conn = db_state
+            .conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::db::get_all_settings(&conn)
+            .map_err(|e| format!("Failed to read settings: {}", e))?
     };
 
     let cred_store = SettingsCredentialStore::new(settings_map.clone());
     let provider_id = settings_map
-        .get("activeProvider")
-        .cloned()
+        .get("selectedProvider")
+        .or_else(|| settings_map.get("activeProvider"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "groq".to_string());
     let model_id = settings_map
-        .get("model")
-        .cloned()
+        .get("selectedModel")
+        .or_else(|| settings_map.get("model"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "llama-3.3-70b-versatile".to_string());
-    let creds = cred_store.get_credential(&provider_id).ok().flatten();
-    creds.as_ref()?;
+    let creds = cred_store
+        .get_credential(&provider_id)
+        .map_err(|e| crate::ai::errors::sanitize_error_message(&e.to_string()))?;
+    if creds.is_none() && provider_id != "local" {
+        return Err(format!(
+            "No API key configured for provider '{}'. Configure it in Settings.",
+            provider_id
+        ));
+    }
 
-    let rs = app.try_state::<crate::runtime::EdithRuntimeState>()?;
+    let rs = app
+        .try_state::<crate::runtime::EdithRuntimeState>()
+        .ok_or_else(|| "Runtime state unavailable.".to_string())?;
     let adapter = {
         let reg = rs.provider_registry().read().await;
-        reg.resolve_provider(&provider_id).ok()?
+        reg.resolve_provider(&provider_id)
+            .map_err(|e| crate::ai::errors::sanitize_error_message(&e.to_string()))?
     };
-    let text_cap = adapter.as_text_generation()?;
+    let text_cap = adapter
+        .as_text_generation()
+        .ok_or_else(|| format!("Provider '{}' does not support text generation.", provider_id))?;
     let req = GenerateRequest {
         model: model_id,
         messages: vec![
@@ -323,19 +364,23 @@ async fn run_agent_llm(
         tool_choice: None,
     };
 
-    text_cap.generate(&req, &creds).await.ok().map(|r| r.text)
+    text_cap
+        .generate(&req, &creds)
+        .await
+        .map(|r| r.text)
+        .map_err(|e| crate::ai::errors::sanitize_error_message(&e.to_string()))
 }
 
 pub fn agent_town_get_state() -> Result<AgentTownState, String> {
-    Ok(GLOBAL_AGENT_TOWN.state.lock().unwrap().clone())
+    Ok(lock_state().clone())
 }
 
 pub fn agent_town_stop_mission(app: AppHandle) -> Result<AgentTownState, String> {
-    if let Some(tok) = GLOBAL_AGENT_TOWN.cancel_token.lock().unwrap().take() {
+    if let Some(tok) = lock_cancel().take() {
         tok.cancel();
     }
     {
-        let mut st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
+        let mut st = lock_state();
         if st.status == "planning" || st.status == "executing" || st.status == "synthesizing" {
             st.status = "cancelled".to_string();
             st.phase = "Stopped by operator".to_string();
@@ -365,7 +410,7 @@ pub async fn agent_town_send_message(
     }
 
     let (agent_name, agent_role, agent_specialty, desk_x, desk_y) = {
-        let st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
+        let st = lock_state();
         let ag = st
             .agents
             .iter()
@@ -391,7 +436,7 @@ pub async fn agent_town_send_message(
     );
 
     let mission_ctx = {
-        let st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
+        let st = lock_state();
         format!(
             "Current mission: {:?} (phase: {}). Recent tasks: {}",
             st.goal,
@@ -404,25 +449,38 @@ pub async fn agent_town_send_message(
         "You are {}, the {} in Joren's Agent Town. Specialty: {}. {}. Respond concisely and actionably.",
         agent_name, agent_role, agent_specialty, mission_ctx
     );
-    let reply = run_agent_llm(&app, &sys, &trimmed)
-        .await
-        .unwrap_or_else(|| {
-            format!(
-                "[{} · {}] Direct directive noted: \"{}\". Configure an API key in Settings for live cloud reasoning.",
-                agent_name, agent_role, trimmed
-            )
-        });
-
-    update_agent_work(
-        &app,
-        &agent_id,
-        "idle",
-        None,
-        Some("Replied to operator"),
-        Some(&reply),
-    );
-    push_message(&app, &agent_id, Some("operator"), "direct", reply);
-    agent_town_get_state()
+    match run_agent_llm(&app, &sys, &trimmed).await {
+        Ok(reply) => {
+            update_agent_work(
+                &app,
+                &agent_id,
+                "idle",
+                None,
+                Some("Replied to operator"),
+                Some(&reply),
+            );
+            push_message(&app, &agent_id, Some("operator"), "direct", reply);
+            agent_town_get_state()
+        }
+        Err(err) => {
+            update_agent_work(
+                &app,
+                &agent_id,
+                "error",
+                None,
+                Some("LLM request failed"),
+                Some(&err),
+            );
+            push_message(
+                &app,
+                &agent_id,
+                Some("operator"),
+                "system",
+                format!("[{} · {}] Failed to respond: {}", agent_name, agent_role, err),
+            );
+            Err(err)
+        }
+    }
 }
 
 pub async fn agent_town_start_mission(
@@ -435,15 +493,15 @@ pub async fn agent_town_start_mission(
     }
 
     // Cancel any existing mission cleanly
-    if let Some(prev) = GLOBAL_AGENT_TOWN.cancel_token.lock().unwrap().take() {
+    if let Some(prev) = lock_cancel().take() {
         prev.cancel();
     }
     let cancel = CancellationToken::new();
-    *GLOBAL_AGENT_TOWN.cancel_token.lock().unwrap() = Some(cancel.clone());
+    *lock_cancel() = Some(cancel.clone());
 
     let mission_id = format!("mission_{}", uuid::Uuid::new_v4());
     {
-        let mut st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
+        let mut st = lock_state();
         let mut agents = default_agents();
         for (idx, a) in agents.iter_mut().enumerate() {
             if let Some(old) = st.agents.get(idx) {
@@ -484,11 +542,11 @@ pub async fn agent_town_start_mission(
             Some("Decomposing mission plan..."),
         );
         tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-        if cancel.is_cancelled() {
+        if !is_mission_current(&mission_id, &cancel) {
             return;
         }
 
-        // Define 4 focused workstreams across our 4 specialist agents
+        // Define 4 focused workstreams across all 4 specialist agents
         let plan_specs = vec![
             (
                 "browser_scout",
@@ -514,10 +572,21 @@ pub async fn agent_town_start_mission(
                     trimmed_goal
                 ),
             ),
+            (
+                "visual_designer",
+                "Visual layout & briefing structure",
+                format!(
+                    "Propose a clear visual layout, key metrics, and scannable sections for presenting results on: {}",
+                    trimmed_goal
+                ),
+            ),
         ];
 
         {
-            let mut st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
+            let mut st = lock_state();
+            if st.mission_id.as_deref() != Some(mission_id.as_str()) || cancel.is_cancelled() {
+                return;
+            }
             st.status = "executing".to_string();
             st.phase = "Phase 2 · Parallel Specialist Execution".to_string();
             st.progress_pct = 30;
@@ -537,25 +606,35 @@ pub async fn agent_town_start_mission(
             "architect",
             None,
             "handoff",
-            format!("Mission dispatched to Vega (Scout), Kael (Systems), and Lyra (QA) for: {}", trimmed_goal),
+            format!(
+                "Mission dispatched to Vega (Scout), Kael (Systems), Lyra (QA), and Orion (Visual) for: {}",
+                trimmed_goal
+            ),
         );
 
         // Return architect to command desk while specialists collaborate
-        move_agent_to(&app_bg, "architect", 150.0, 135.0, "working", Some("Monitoring team"));
+        move_agent_to(
+            &app_bg,
+            "architect",
+            150.0,
+            135.0,
+            "working",
+            Some("Monitoring team"),
+        );
 
-        // Run the 3 specialists in parallel using tokio::join!
+        // Run all 4 specialists in parallel using tokio::join!
         async fn run_specialist(
             app_c: AppHandle,
+            mission_id_c: String,
             cancel_c: CancellationToken,
-            mission_goal: String,
             agent_id: &'static str,
             role_title: &'static str,
             prompt: String,
             desk_x: f32,
             desk_y: f32,
-        ) -> String {
-            if cancel_c.is_cancelled() {
-                return String::new();
+        ) -> Result<String, String> {
+            if !is_mission_current(&mission_id_c, &cancel_c) {
+                return Err("Mission cancelled".to_string());
             }
             move_agent_to(
                 &app_c,
@@ -566,6 +645,9 @@ pub async fn agent_town_start_mission(
                 Some("Picking up brief..."),
             );
             tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            if !is_mission_current(&mission_id_c, &cancel_c) {
+                return Err("Mission cancelled".to_string());
+            }
             move_agent_to(
                 &app_c,
                 agent_id,
@@ -587,45 +669,79 @@ pub async fn agent_town_start_mission(
                 "You are a specialist agent ({}) inside Joren's Agent Town. Produce a tight, high-signal, factual Markdown section (5-8 bullets max) covering your exact specialty for this mission.",
                 role_title
             );
-            let result = run_agent_llm(&app_c, &sys, &prompt)
-                .await
-                .unwrap_or_else(|| {
-                    format!(
-                        "### {}\n- Evaluated objective `{}`\n- Prepared actionable local execution steps within {}\n- Ready for QA & Visual synthesis.",
-                        role_title, mission_goal, role_title
-                    )
-                });
+            let llm_res = run_agent_llm(&app_c, &sys, &prompt).await;
+            if !is_mission_current(&mission_id_c, &cancel_c) {
+                return Err("Mission cancelled".to_string());
+            }
 
-            {
-                let mut st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
-                if let Some(t) = st.tasks.iter_mut().find(|t| t.assigned_to == agent_id) {
-                    t.status = "completed".to_string();
-                    t.output = Some(result.clone());
-                    t.updated_at_ms = now_ms();
+            match llm_res {
+                Ok(result) => {
+                    {
+                        let mut st = lock_state();
+                        if st.mission_id.as_deref() != Some(mission_id_c.as_str())
+                            || cancel_c.is_cancelled()
+                        {
+                            return Err("Mission cancelled".to_string());
+                        }
+                        if let Some(t) = st.tasks.iter_mut().find(|t| t.assigned_to == agent_id) {
+                            t.status = "completed".to_string();
+                            t.output = Some(result.clone());
+                            t.updated_at_ms = now_ms();
+                        }
+                        if let Some(a) = st.agents.iter_mut().find(|a| a.id == agent_id) {
+                            a.tasks_completed += 1;
+                            a.status = "done".to_string();
+                            a.current_task = None;
+                            a.bubble_text = Some("Deliverable ready".to_string());
+                            a.last_thought = Some(result.clone());
+                        }
+                    }
+                    push_message(
+                        &app_c,
+                        agent_id,
+                        Some("architect"),
+                        "progress",
+                        format!("Completed {} deliverable.", role_title),
+                    );
+                    Ok(result)
                 }
-                if let Some(a) = st.agents.iter_mut().find(|a| a.id == agent_id) {
-                    a.tasks_completed += 1;
-                    a.status = "done".to_string();
-                    a.current_task = None;
-                    a.bubble_text = Some("Deliverable ready".to_string());
-                    a.last_thought = Some(result.clone());
+                Err(err) => {
+                    {
+                        let mut st = lock_state();
+                        if st.mission_id.as_deref() != Some(mission_id_c.as_str())
+                            || cancel_c.is_cancelled()
+                        {
+                            return Err("Mission cancelled".to_string());
+                        }
+                        if let Some(t) = st.tasks.iter_mut().find(|t| t.assigned_to == agent_id) {
+                            t.status = "failed".to_string();
+                            t.output = Some(format!("Error: {}", err));
+                            t.updated_at_ms = now_ms();
+                        }
+                        if let Some(a) = st.agents.iter_mut().find(|a| a.id == agent_id) {
+                            a.status = "error".to_string();
+                            a.current_task = None;
+                            a.bubble_text = Some("Task failed".to_string());
+                            a.last_thought = Some(err.clone());
+                        }
+                    }
+                    push_message(
+                        &app_c,
+                        agent_id,
+                        Some("architect"),
+                        "system",
+                        format!("{} failed: {}", role_title, err),
+                    );
+                    Err(err)
                 }
             }
-            push_message(
-                &app_c,
-                agent_id,
-                Some("architect"),
-                "progress",
-                format!("Completed {} deliverable.", role_title),
-            );
-            result
         }
 
-        let (scout_out, sys_out, qa_out) = tokio::join!(
+        let (scout_out, sys_out, qa_out, vis_out) = tokio::join!(
             run_specialist(
                 app_bg.clone(),
+                mission_id.clone(),
                 cancel.clone(),
-                trimmed_goal.clone(),
                 "browser_scout",
                 "Research & Web Intelligence",
                 plan_specs[0].2.clone(),
@@ -634,8 +750,8 @@ pub async fn agent_town_start_mission(
             ),
             run_specialist(
                 app_bg.clone(),
+                mission_id.clone(),
                 cancel.clone(),
-                trimmed_goal.clone(),
                 "systems_engineer",
                 "Systems & Automation Plan",
                 plan_specs[1].2.clone(),
@@ -644,48 +760,141 @@ pub async fn agent_town_start_mission(
             ),
             run_specialist(
                 app_bg.clone(),
+                mission_id.clone(),
                 cancel.clone(),
-                trimmed_goal.clone(),
                 "qa_reviewer",
                 "Verification & Risk Review",
                 plan_specs[2].2.clone(),
                 230.0,
                 350.0
             ),
+            run_specialist(
+                app_bg.clone(),
+                mission_id.clone(),
+                cancel.clone(),
+                "visual_designer",
+                "Visual Layout & Briefing Design",
+                plan_specs[3].2.clone(),
+                530.0,
+                350.0
+            ),
         );
 
-        if cancel.is_cancelled() {
+        if !is_mission_current(&mission_id, &cancel) {
             return;
         }
 
-        // Phase 3: Visual Designer crafts interactive briefing & Lead Architect synthesizes
+        let all_results = [
+            ("Web Scout", &scout_out),
+            ("Systems Engineer", &sys_out),
+            ("QA Reviewer", &qa_out),
+            ("Visual Designer", &vis_out),
+        ];
+        let succeeded_count = all_results.iter().filter(|(_, r)| r.is_ok()).count();
+        if succeeded_count == 0 {
+            let first_err = all_results
+                .iter()
+                .find_map(|(_, r)| r.as_ref().err().cloned())
+                .unwrap_or_else(|| "All specialist tasks failed.".to_string());
+            {
+                let mut st = lock_state();
+                if st.mission_id.as_deref() != Some(mission_id.as_str()) || cancel.is_cancelled() {
+                    return;
+                }
+                st.status = "failed".to_string();
+                st.phase = "Mission Failed".to_string();
+                st.progress_pct = 100;
+                st.final_summary = Some(format!("Mission failed: {}", first_err));
+                if let Some(a) = st.agents.iter_mut().find(|a| a.id == "architect") {
+                    a.status = "error".to_string();
+                    a.bubble_text = Some("Mission failed".to_string());
+                    a.last_thought = Some(first_err.clone());
+                }
+            }
+            push_message(
+                &app_bg,
+                "architect",
+                None,
+                "system",
+                format!("Mission failed — no specialist succeeded: {}", first_err),
+            );
+            emit_town_update(&app_bg);
+            return;
+        }
+
+        // Phase 3: Lead Architect synthesizes specialist outputs
         {
-            let mut st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
+            let mut st = lock_state();
+            if st.mission_id.as_deref() != Some(mission_id.as_str()) || cancel.is_cancelled() {
+                return;
+            }
             st.status = "synthesizing".to_string();
             st.phase = "Phase 3 · Visual Briefing & Final Synthesis".to_string();
             st.progress_pct = 80;
         }
-        move_agent_to(
-            &app_bg,
-            "visual_designer",
-            530.0,
-            350.0,
-            "working",
-            Some("Rendering Visual Hub brief..."),
-        );
+        emit_town_update(&app_bg);
+
+        let format_section = |label: &str, res: &Result<String, String>| -> String {
+            match res {
+                Ok(text) => format!("[{}]:\n{}", label, text),
+                Err(err) => format!("[{} — FAILED]:\n{}", label, err),
+            }
+        };
 
         let combined_notes = format!(
-            "Mission Goal: {}\n\n[Web Scout]:\n{}\n\n[Systems Engineer]:\n{}\n\n[QA Reviewer]:\n{}",
-            trimmed_goal, scout_out, sys_out, qa_out
+            "Mission Goal: {}\n\n{}\n\n{}\n\n{}\n\n{}",
+            trimmed_goal,
+            format_section("Web Scout", &scout_out),
+            format_section("Systems Engineer", &sys_out),
+            format_section("QA Reviewer", &qa_out),
+            format_section("Visual Designer", &vis_out),
         );
 
-        let synthesis = run_agent_llm(
+        let synth_res = run_agent_llm(
             &app_bg,
-            "You are Nova (Lead Architect) & Orion (Visual Designer) in Joren's Agent Town. Synthesize the specialist findings below into a crystal-clear executive briefing with clear Next Actions.",
+            "You are Nova (Lead Architect) & Orion (Visual Designer) in Joren's Agent Town. Synthesize the specialist findings below into a crystal-clear executive briefing with clear Next Actions. Explicitly note any specialist section marked FAILED.",
             &combined_notes,
         )
-        .await
-        .unwrap_or_else(|| combined_notes.clone());
+        .await;
+
+        if !is_mission_current(&mission_id, &cancel) {
+            return;
+        }
+
+        let synthesis = match synth_res {
+            Ok(s) => s,
+            Err(err) => {
+                {
+                    let mut st = lock_state();
+                    if st.mission_id.as_deref() != Some(mission_id.as_str())
+                        || cancel.is_cancelled()
+                    {
+                        return;
+                    }
+                    st.status = "failed".to_string();
+                    st.phase = "Synthesis Failed".to_string();
+                    st.progress_pct = 100;
+                    st.final_summary = Some(format!(
+                        "Final synthesis failed ({}):\n\n{}",
+                        err, combined_notes
+                    ));
+                    if let Some(a) = st.agents.iter_mut().find(|a| a.id == "architect") {
+                        a.status = "error".to_string();
+                        a.bubble_text = Some("Synthesis failed".to_string());
+                        a.last_thought = Some(err.clone());
+                    }
+                }
+                push_message(
+                    &app_bg,
+                    "architect",
+                    None,
+                    "system",
+                    format!("Final synthesis failed: {}", err),
+                );
+                emit_town_update(&app_bg);
+                return;
+            }
+        };
 
         let artifact = TownArtifact {
             id: format!("art_{}", now_ms()),
@@ -697,18 +906,23 @@ pub async fn agent_town_start_mission(
         };
 
         {
-            let mut st = GLOBAL_AGENT_TOWN.state.lock().unwrap();
+            let mut st = lock_state();
+            if st.mission_id.as_deref() != Some(mission_id.as_str()) || cancel.is_cancelled() {
+                return;
+            }
             st.status = "completed".to_string();
-            st.phase = "Mission Complete".to_string();
+            st.phase = if succeeded_count == all_results.len() {
+                "Mission Complete".to_string()
+            } else {
+                format!(
+                    "Mission Complete ({}/{} specialists succeeded)",
+                    succeeded_count,
+                    all_results.len()
+                )
+            };
             st.progress_pct = 100;
             st.final_summary = Some(synthesis.clone());
             st.artifacts.push(artifact);
-            if let Some(v) = st.agents.iter_mut().find(|a| a.id == "visual_designer") {
-                v.tasks_completed += 1;
-                v.status = "done".to_string();
-                v.bubble_text = Some("Brief published!".to_string());
-                v.last_thought = Some(synthesis.clone());
-            }
             if let Some(a) = st.agents.iter_mut().find(|a| a.id == "architect") {
                 a.tasks_completed += 1;
                 a.status = "done".to_string();

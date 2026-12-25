@@ -8,7 +8,9 @@ import {
   Send,
   Sparkles,
   CheckCircle2,
+  XCircle,
   Clock,
+  Circle,
   MessageSquare,
   FileCode2,
   Terminal,
@@ -144,20 +146,26 @@ export const AgentTownView: React.FC = () => {
   selectedRef.current = selectedAgentId;
 
   useEffect(() => {
+    let cancelled = false;
     getAgentTownState()
       .then((s) => {
-        if (s) setTownState(s);
+        if (!cancelled && s) setTownState(s);
       })
       .catch(() => {});
 
     let unlisten: (() => void) | undefined;
     onAgentTownUpdated((s) => {
-      setTownState(s);
+      if (!cancelled) setTownState(s);
     }).then((u) => {
-      unlisten = u;
+      if (cancelled) {
+        u();
+      } else {
+        unlisten = u;
+      }
     });
 
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, []);
@@ -353,10 +361,28 @@ export const AgentTownView: React.FC = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    const mx = (e.clientX - rect.left) * scaleX;
-    const my = (e.clientY - rect.top) * scaleY;
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    // Account for object-contain letterboxing when mapping click coords to canvas coords
+    const canvasAspect = canvas.width / canvas.height;
+    const rectAspect = rect.width / rect.height;
+    let renderW = rect.width;
+    let renderH = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (rectAspect > canvasAspect) {
+      renderW = rect.height * canvasAspect;
+      offsetX = (rect.width - renderW) / 2;
+    } else if (rectAspect < canvasAspect) {
+      renderH = rect.width / canvasAspect;
+      offsetY = (rect.height - renderH) / 2;
+    }
+    const localX = e.clientX - rect.left - offsetX;
+    const localY = e.clientY - rect.top - offsetY;
+    if (localX < 0 || localY < 0 || localX > renderW || localY > renderH) return;
+
+    const mx = localX * (canvas.width / renderW);
+    const my = localY * (canvas.height / renderH);
 
     for (const agent of townState.agents) {
       const pos = renderPosRef.current[agent.id] || { x: agent.x, y: agent.y };
@@ -389,7 +415,9 @@ export const AgentTownView: React.FC = () => {
       const updated = await stopAgentTownMission();
       setTownState(updated);
       showToast('Agent Town mission stopped', 'info');
-    } catch {}
+    } catch (err: any) {
+      showToast(`Failed to stop mission: ${err?.message || err}`, 'error');
+    }
   };
 
   const handleDirectMessage = async (e: React.FormEvent) => {
@@ -407,15 +435,22 @@ export const AgentTownView: React.FC = () => {
     }
   };
 
-  const selectedAgent: TownAgent =
+  const selectedAgent: TownAgent | undefined =
     townState.agents.find((a) => a.id === selectedAgentId) || townState.agents[0];
   const isMissionRunning =
     townState.status === 'planning' ||
     townState.status === 'executing' ||
     townState.status === 'synthesizing';
 
+  const escapeHtml = (s: string) =>
+    s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
   const openArtifactInVisualHub = (title: string, content: string) => {
-    const safeHtml = `<!DOCTYPE html><html><body style="font-family:system-ui,-apple-system,sans-serif;background:#090e1a;color:#e2e8f0;padding:20px;line-height:1.6;"><h2 style="color:#22d3ee;margin-top:0;">${title.replace(/</g, '&lt;')}</h2><pre style="white-space:pre-wrap;font-family:inherit;background:#0f172a;padding:16px;border-radius:12px;border:1px solid rgba(34,211,238,0.25);">${content.replace(/</g, '&lt;')}</pre></body></html>`;
+    const safeHtml = `<!DOCTYPE html><html><body style="font-family:system-ui,-apple-system,sans-serif;background:#090e1a;color:#e2e8f0;padding:20px;line-height:1.6;"><h2 style="color:#22d3ee;margin-top:0;">${escapeHtml(title)}</h2><pre style="white-space:pre-wrap;font-family:inherit;background:#0f172a;padding:16px;border-radius:12px;border:1px solid rgba(34,211,238,0.25);">${escapeHtml(content)}</pre></body></html>`;
     window.dispatchEvent(
       new CustomEvent('joren-visual-local', {
         detail: {
@@ -582,15 +617,30 @@ export const AgentTownView: React.FC = () => {
                     No active tasks dispatched yet.
                   </div>
                 ) : (
-                  townState.tasks.map((t) => (
+                  townState.tasks.map((t) => {
+                    const statusStyle =
+                      t.status === 'completed'
+                        ? 'text-emerald-400'
+                        : t.status === 'failed'
+                        ? 'text-rose-400'
+                        : t.status === 'cancelled'
+                        ? 'text-slate-400'
+                        : t.status === 'running'
+                        ? 'text-cyan-400'
+                        : 'text-amber-400';
+                    return (
                     <div key={t.id} className="p-3 rounded-xl bg-slate-900/70 border border-white/10 space-y-2">
                       <div className="flex items-center justify-between">
                         <span className="text-[10px] font-mono uppercase text-cyan-300">{t.assigned_to}</span>
-                        <span className="flex items-center gap-1 text-[10px] font-mono text-emerald-400">
+                        <span className={`flex items-center gap-1 text-[10px] font-mono ${statusStyle}`}>
                           {t.status === 'completed' ? (
                             <CheckCircle2 className="w-3 h-3" />
-                          ) : (
+                          ) : t.status === 'failed' || t.status === 'cancelled' ? (
+                            <XCircle className="w-3 h-3" />
+                          ) : t.status === 'running' ? (
                             <Clock className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Circle className="w-3 h-3" />
                           )}
                           {t.status}
                         </span>
@@ -602,7 +652,8 @@ export const AgentTownView: React.FC = () => {
                         </div>
                       )}
                     </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             )}
@@ -678,54 +729,63 @@ export const AgentTownView: React.FC = () => {
           </div>
 
           <div className="flex-1 p-4 overflow-y-auto space-y-3">
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="text-sm font-bold text-white flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-                  <span>{selectedAgent.name}</span>
+            {selectedAgent ? (
+              <>
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-sm font-bold text-white flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                      <span>{selectedAgent.name}</span>
+                    </div>
+                    <div className="text-[11px] font-mono text-cyan-300">{selectedAgent.role}</div>
+                  </div>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-slate-300">
+                    Done: {selectedAgent.tasks_completed}
+                  </span>
                 </div>
-                <div className="text-[11px] font-mono text-cyan-300">{selectedAgent.role}</div>
-              </div>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-slate-300">
-                Done: {selectedAgent.tasks_completed}
-              </span>
-            </div>
 
-            <div className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-1.5">
-              <div className="text-[10px] font-mono uppercase text-slate-400 flex items-center gap-1">
-                <Terminal className="w-3 h-3 text-cyan-400" />
-                <span>Specialty</span>
-              </div>
-              <div className="text-xs text-slate-200">{selectedAgent.specialty}</div>
-            </div>
-
-            {selectedAgent.last_thought && (
-              <div className="p-3 rounded-xl bg-slate-900/70 border border-white/10 space-y-1.5">
-                <div className="text-[10px] font-mono uppercase text-cyan-400">Latest Output / Thought</div>
-                <div className="text-xs text-slate-300 whitespace-pre-wrap max-h-48 overflow-y-auto leading-relaxed">
-                  {selectedAgent.last_thought}
+                <div className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-1.5">
+                  <div className="text-[10px] font-mono uppercase text-slate-400 flex items-center gap-1">
+                    <Terminal className="w-3 h-3 text-cyan-400" />
+                    <span>Specialty</span>
+                  </div>
+                  <div className="text-xs text-slate-200">{selectedAgent.specialty}</div>
                 </div>
+
+                {selectedAgent.last_thought && (
+                  <div className="p-3 rounded-xl bg-slate-900/70 border border-white/10 space-y-1.5">
+                    <div className="text-[10px] font-mono uppercase text-cyan-400">Latest Output / Thought</div>
+                    <div className="text-xs text-slate-300 whitespace-pre-wrap max-h-48 overflow-y-auto leading-relaxed">
+                      {selectedAgent.last_thought}
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="text-xs text-slate-500 font-mono text-center py-6">
+                No agents available.
               </div>
             )}
           </div>
 
           <form onSubmit={handleDirectMessage} className="p-3 border-t border-white/10 bg-[#050811]">
             <div className="text-[10px] font-mono text-slate-400 mb-1.5">
-              Direct Directive to @{selectedAgent.name}
+              {selectedAgent ? `Direct Directive to @${selectedAgent.name}` : 'Select an agent'}
             </div>
             <div className="flex items-center gap-1.5">
               <input
                 type="text"
                 value={directMsgInput}
                 onChange={(e) => setDirectMsgInput(e.target.value)}
-                placeholder={`Ask ${selectedAgent.name}...`}
-                className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/10 text-xs text-white focus:outline-none focus:border-cyan-500"
+                disabled={!selectedAgent}
+                placeholder={selectedAgent ? `Ask ${selectedAgent.name}...` : 'No agent selected'}
+                className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/10 text-xs text-white focus:outline-none focus:border-cyan-500 disabled:opacity-50"
               />
               <button
                 type="submit"
-                disabled={isSendingDirect}
+                disabled={isSendingDirect || !selectedAgent}
                 className="p-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition disabled:opacity-50 cursor-pointer"
-                title={`Send direct message to ${selectedAgent.name}`}
+                title={selectedAgent ? `Send direct message to ${selectedAgent.name}` : 'No agent selected'}
               >
                 <Send className="w-3.5 h-3.5" />
               </button>

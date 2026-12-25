@@ -105,7 +105,7 @@ impl RodioAudioOutputDriver {
     }
 
     fn ensure_started(&self) {
-        let mut lock = self.sender.lock().unwrap();
+        let mut lock = self.sender.lock().unwrap_or_else(|e| e.into_inner());
         if lock.is_some() {
             return;
         }
@@ -114,132 +114,174 @@ impl RodioAudioOutputDriver {
         *lock = Some(tx);
 
         let playing_flag = Arc::clone(&self.is_playing_flag);
+        let sender_ref = Arc::clone(&self.sender);
 
         thread::spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError;
             match rodio::DeviceSinkBuilder::open_default_sink() {
                 Ok(mut handle) => {
                     let mut current_player: Option<Player> = None;
+                    let mut current_session: Option<VoiceSessionId> = None;
                     let mut current_volume: f32 = 1.0;
 
-                    for cmd in rx {
-                        match cmd {
-                            OutputCommand::PlayBuffer {
-                                samples,
-                                channels,
-                                sample_rate,
-                                session_id: _,
-                            } => {
-                                // Stop and drop any active previous playback immediately
-                                if let Some(p) = current_player.take() {
-                                    p.stop();
-                                }
+                    loop {
+                        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                            Ok(cmd) => match cmd {
+                                OutputCommand::PlayBuffer {
+                                    samples,
+                                    channels,
+                                    sample_rate,
+                                    session_id,
+                                } => {
+                                    let ch = NonZeroU16::new(channels)
+                                        .unwrap_or_else(|| NonZeroU16::new(1).unwrap());
+                                    let sr = NonZeroU32::new(sample_rate)
+                                        .unwrap_or_else(|| NonZeroU32::new(24000).unwrap());
+                                    let source = SamplesBuffer::new(ch, sr, samples);
 
-                                let player = Player::connect_new(&handle.mixer());
-                                player.set_volume(current_volume);
-
-                                let ch = NonZeroU16::new(channels)
-                                    .unwrap_or_else(|| NonZeroU16::new(1).unwrap());
-                                let sr = NonZeroU32::new(sample_rate)
-                                    .unwrap_or_else(|| NonZeroU32::new(24000).unwrap());
-
-                                let source = SamplesBuffer::new(ch, sr, samples);
-                                player.append(source);
-                                player.play();
-
-                                current_player = Some(player);
-                                playing_flag.store(true, Ordering::SeqCst);
-                            }
-                            OutputCommand::PlayEncoded {
-                                bytes,
-                                session_id: _,
-                            } => {
-                                if let Some(p) = current_player.take() {
-                                    p.stop();
-                                }
-
-                                let cursor = Cursor::new(bytes);
-                                match Decoder::new(cursor) {
-                                    Ok(source) => {
+                                    // Append streaming chunks belonging to the same session; only stop on session change
+                                    let reuse_player = current_session.as_ref() == Some(&session_id)
+                                        && current_player.is_some();
+                                    if reuse_player {
+                                        if let Some(ref p) = current_player {
+                                            p.append(source);
+                                            p.play();
+                                        }
+                                    } else {
+                                        if let Some(p) = current_player.take() {
+                                            p.stop();
+                                        }
                                         let player = Player::connect_new(&handle.mixer());
                                         player.set_volume(current_volume);
                                         player.append(source);
                                         player.play();
-
                                         current_player = Some(player);
-                                        playing_flag.store(true, Ordering::SeqCst);
+                                        current_session = Some(session_id);
                                     }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "[AudioOutput] Failed to decode audio bytes: {}",
-                                            e
-                                        );
-                                        playing_flag.store(false, Ordering::SeqCst);
-                                    }
-                                }
-                            }
-                            OutputCommand::Stop => {
-                                if let Some(p) = current_player.take() {
-                                    p.stop();
-                                }
-                                playing_flag.store(false, Ordering::SeqCst);
-                            }
-                            OutputCommand::Pause => {
-                                if let Some(ref p) = current_player {
-                                    p.pause();
-                                }
-                                playing_flag.store(false, Ordering::SeqCst);
-                            }
-                            OutputCommand::Resume => {
-                                if let Some(ref p) = current_player {
-                                    p.play();
                                     playing_flag.store(true, Ordering::SeqCst);
                                 }
-                            }
-                            OutputCommand::SetVolume(vol) => {
-                                current_volume = vol.clamp(0.0, 1.0);
-                                if let Some(ref p) = current_player {
-                                    p.set_volume(current_volume);
+                                OutputCommand::PlayEncoded { bytes, session_id } => {
+                                    let cursor = Cursor::new(bytes);
+                                    match Decoder::new(cursor) {
+                                        Ok(source) => {
+                                            let reuse_player =
+                                                current_session.as_ref() == Some(&session_id)
+                                                    && current_player.is_some();
+                                            if reuse_player {
+                                                if let Some(ref p) = current_player {
+                                                    p.append(source);
+                                                    p.play();
+                                                }
+                                            } else {
+                                                if let Some(p) = current_player.take() {
+                                                    p.stop();
+                                                }
+                                                let player = Player::connect_new(&handle.mixer());
+                                                player.set_volume(current_volume);
+                                                player.append(source);
+                                                player.play();
+                                                current_player = Some(player);
+                                                current_session = Some(session_id);
+                                            }
+                                            playing_flag.store(true, Ordering::SeqCst);
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[AudioOutput] Failed to decode audio bytes: {}",
+                                                e
+                                            );
+                                            if current_player
+                                                .as_ref()
+                                                .map(|p| p.empty())
+                                                .unwrap_or(true)
+                                            {
+                                                playing_flag.store(false, Ordering::SeqCst);
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                            OutputCommand::SwitchDevice {
-                                device_name,
-                                device_id: _,
-                            } => {
-                                if let Some(p) = current_player.take() {
-                                    p.stop();
+                                OutputCommand::Stop => {
+                                    if let Some(p) = current_player.take() {
+                                        p.clear();
+                                        p.stop();
+                                    }
+                                    current_session = None;
+                                    playing_flag.store(false, Ordering::SeqCst);
                                 }
-                                use rodio::cpal::traits::{DeviceTrait, HostTrait};
-                                let new_sink_res = if let Some(ref name) = device_name {
-                                    let host = rodio::cpal::default_host();
-                                    if let Ok(mut devs) = host.output_devices() {
-                                        if let Some(d) = devs.find(|dev| {
-                                            dev.name().map(|n| n == *name).unwrap_or(false)
-                                        }) {
-                                            rodio::DeviceSinkBuilder::from_device(d)
-                                                .and_then(|b| b.open_sink_or_fallback())
+                                OutputCommand::Pause => {
+                                    if let Some(ref p) = current_player {
+                                        p.pause();
+                                    }
+                                    playing_flag.store(false, Ordering::SeqCst);
+                                }
+                                OutputCommand::Resume => {
+                                    if let Some(ref p) = current_player {
+                                        if !p.empty() {
+                                            p.play();
+                                            playing_flag.store(true, Ordering::SeqCst);
+                                        }
+                                    }
+                                }
+                                OutputCommand::SetVolume(vol) => {
+                                    current_volume = vol.clamp(0.0, 1.0);
+                                    if let Some(ref p) = current_player {
+                                        p.set_volume(current_volume);
+                                    }
+                                }
+                                OutputCommand::SwitchDevice {
+                                    device_name,
+                                    device_id: _,
+                                } => {
+                                    if let Some(p) = current_player.take() {
+                                        p.clear();
+                                        p.stop();
+                                    }
+                                    current_session = None;
+                                    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+                                    let new_sink_res = if let Some(ref name) = device_name {
+                                        let host = rodio::cpal::default_host();
+                                        if let Ok(mut devs) = host.output_devices() {
+                                            if let Some(d) = devs.find(|dev| {
+                                                dev.name().map(|n| n == *name).unwrap_or(false)
+                                            }) {
+                                                rodio::DeviceSinkBuilder::from_device(d)
+                                                    .and_then(|b| b.open_sink_or_fallback())
+                                            } else {
+                                                rodio::DeviceSinkBuilder::open_default_sink()
+                                            }
                                         } else {
                                             rodio::DeviceSinkBuilder::open_default_sink()
                                         }
                                     } else {
                                         rodio::DeviceSinkBuilder::open_default_sink()
-                                    }
-                                } else {
-                                    rodio::DeviceSinkBuilder::open_default_sink()
-                                };
+                                    };
 
-                                match new_sink_res {
-                                    Ok(h) => {
-                                        handle = h;
+                                    match new_sink_res {
+                                        Ok(h) => {
+                                            handle = h;
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[AudioOutput] Failed to switch audio output sink: {}",
+                                                e
+                                            );
+                                        }
                                     }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "[AudioOutput] Failed to switch audio output sink: {}",
-                                            e
-                                        );
-                                    }
+                                    playing_flag.store(false, Ordering::SeqCst);
                                 }
-                                playing_flag.store(false, Ordering::SeqCst);
+                            },
+                            Err(RecvTimeoutError::Timeout) => {
+                                if let Some(ref p) = current_player {
+                                    if p.empty() {
+                                        current_player = None;
+                                        current_session = None;
+                                        playing_flag.store(false, Ordering::SeqCst);
+                                    }
+                                } else if playing_flag.load(Ordering::SeqCst) {
+                                    playing_flag.store(false, Ordering::SeqCst);
+                                }
                             }
+                            Err(RecvTimeoutError::Disconnected) => break,
                         }
                     }
                     playing_flag.store(false, Ordering::SeqCst);
@@ -252,6 +294,8 @@ impl RodioAudioOutputDriver {
                     playing_flag.store(false, Ordering::SeqCst);
                 }
             }
+            // Clear dead sender so subsequent calls can attempt to restart the audio worker
+            *sender_ref.lock().unwrap_or_else(|e| e.into_inner()) = None;
         });
     }
 }
@@ -265,17 +309,20 @@ impl Default for RodioAudioOutputDriver {
 impl AudioOutputDriver for RodioAudioOutputDriver {
     fn play(&self, buffer: AudioBuffer, session_id: VoiceSessionId) -> Result<(), VoiceError> {
         self.ensure_started();
-        let lock = self.sender.lock().unwrap();
+        let mut lock = self.sender.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref tx) = *lock {
-            tx.send(OutputCommand::PlayBuffer {
+            if let Err(e) = tx.send(OutputCommand::PlayBuffer {
                 samples: buffer.samples,
                 channels: buffer.channels,
                 sample_rate: buffer.sample_rate,
                 session_id,
-            })
-            .map_err(|e| {
-                VoiceError::PlaybackFailure(format!("Failed to send buffer to audio player: {}", e))
-            })?;
+            }) {
+                *lock = None;
+                return Err(VoiceError::PlaybackFailure(format!(
+                    "Failed to send buffer to audio player: {}",
+                    e
+                )));
+            }
             Ok(())
         } else {
             Err(VoiceError::AudioDeviceUnavailable(
@@ -290,15 +337,15 @@ impl AudioOutputDriver for RodioAudioOutputDriver {
         session_id: VoiceSessionId,
     ) -> Result<(), VoiceError> {
         self.ensure_started();
-        let lock = self.sender.lock().unwrap();
+        let mut lock = self.sender.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref tx) = *lock {
-            tx.send(OutputCommand::PlayEncoded { bytes, session_id })
-                .map_err(|e| {
-                    VoiceError::PlaybackFailure(format!(
-                        "Failed to send encoded audio to player: {}",
-                        e
-                    ))
-                })?;
+            if let Err(e) = tx.send(OutputCommand::PlayEncoded { bytes, session_id }) {
+                *lock = None;
+                return Err(VoiceError::PlaybackFailure(format!(
+                    "Failed to send encoded audio to player: {}",
+                    e
+                )));
+            }
             Ok(())
         } else {
             Err(VoiceError::AudioDeviceUnavailable(
@@ -308,35 +355,43 @@ impl AudioOutputDriver for RodioAudioOutputDriver {
     }
 
     fn stop(&self) -> Result<(), VoiceError> {
-        let lock = self.sender.lock().unwrap();
+        let mut lock = self.sender.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref tx) = *lock {
-            let _ = tx.send(OutputCommand::Stop);
+            if tx.send(OutputCommand::Stop).is_err() {
+                *lock = None;
+            }
         }
         self.is_playing_flag.store(false, Ordering::SeqCst);
         Ok(())
     }
 
     fn pause(&self) -> Result<(), VoiceError> {
-        let lock = self.sender.lock().unwrap();
+        let mut lock = self.sender.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref tx) = *lock {
-            let _ = tx.send(OutputCommand::Pause);
+            if tx.send(OutputCommand::Pause).is_err() {
+                *lock = None;
+            }
         }
         self.is_playing_flag.store(false, Ordering::SeqCst);
         Ok(())
     }
 
     fn resume(&self) -> Result<(), VoiceError> {
-        let lock = self.sender.lock().unwrap();
+        let mut lock = self.sender.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref tx) = *lock {
-            let _ = tx.send(OutputCommand::Resume);
+            if tx.send(OutputCommand::Resume).is_err() {
+                *lock = None;
+            }
         }
         Ok(())
     }
 
     fn set_volume(&self, volume: f32) -> Result<(), VoiceError> {
-        let lock = self.sender.lock().unwrap();
+        let mut lock = self.sender.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref tx) = *lock {
-            let _ = tx.send(OutputCommand::SetVolume(volume));
+            if tx.send(OutputCommand::SetVolume(volume)).is_err() {
+                *lock = None;
+            }
         }
         Ok(())
     }
@@ -357,25 +412,47 @@ impl AudioOutputDriver for RodioAudioOutputDriver {
             None
         };
 
-        *self.current_device_id.write().unwrap() = device_id.clone();
-        *self.current_device_name.write().unwrap() = dev_name.clone();
-
-        let lock = self.sender.lock().unwrap();
+        let mut lock = self.sender.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref tx) = *lock {
-            let _ = tx.send(OutputCommand::SwitchDevice {
-                device_name: dev_name,
-                device_id,
-            });
+            if let Err(e) = tx.send(OutputCommand::SwitchDevice {
+                device_name: dev_name.clone(),
+                device_id: device_id.clone(),
+            }) {
+                *lock = None;
+                return Err(VoiceError::AudioDeviceUnavailable(format!(
+                    "Failed to switch output device: {}",
+                    e
+                )));
+            }
+        } else {
+            return Err(VoiceError::AudioDeviceUnavailable(
+                "Audio output worker is unavailable".to_string(),
+            ));
         }
+
+        *self
+            .current_device_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = device_id;
+        *self
+            .current_device_name
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = dev_name;
         Ok(())
     }
 
     fn current_device_id(&self) -> Option<String> {
-        self.current_device_id.read().unwrap().clone()
+        self.current_device_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn current_device_name(&self) -> Option<String> {
-        self.current_device_name.read().unwrap().clone()
+        self.current_device_name
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 

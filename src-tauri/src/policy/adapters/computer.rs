@@ -183,13 +183,14 @@ impl ComputerAdapter {
 
             if title.contains("explorer")
                 || title.contains("edith")
+                || title.contains("joren")
                 || title.contains("task manager")
                 || title.contains("taskmgr")
             {
                 return (
                     RiskLevel::Critical,
                     PolicyOutcome::Blocked,
-                    "Closing core system components, task manager, or E.D.I.T.H. is strictly prohibited.".to_string(),
+                    "Closing core system components, task manager, or Joren/E.D.I.T.H. is strictly prohibited.".to_string(),
                 );
             }
 
@@ -263,23 +264,50 @@ impl ComputerAdapter {
 
         // 10. Key Combinations / Hotkeys (hotkey)
         if op == "hotkey" {
-            let keys: Vec<String> = req
-                .arguments
-                .get("keys")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|k| k.as_str().map(|s| s.to_lowercase()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let normalize_key = |raw: &str| -> String {
+                let k = raw.trim().to_lowercase();
+                match k.as_str() {
+                    "control" | "lctrl" | "rctrl" | "left control" | "right control" => {
+                        "ctrl".to_string()
+                    }
+                    "meta" | "super" | "command" | "cmd" | "windows" | "lwin" | "rwin" | "os" => {
+                        "win".to_string()
+                    }
+                    "delete" => "del".to_string(),
+                    "escape" => "esc".to_string(),
+                    "alternate" | "option" | "lalt" | "ralt" => "alt".to_string(),
+                    "lshift" | "rshift" => "shift".to_string(),
+                    _ => k,
+                }
+            };
 
+            let mut keys: Vec<String> = if let Some(arr) =
+                req.arguments.get("keys").and_then(|v| v.as_array())
+            {
+                arr.iter()
+                    .filter_map(|k| k.as_str())
+                    .flat_map(|s| s.split('+'))
+                    .map(normalize_key)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else if let Some(s) = req.arguments.get("keys").and_then(|v| v.as_str()) {
+                s.split('+')
+                    .map(normalize_key)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            keys.sort();
+            keys.dedup();
+            let has_all = |combo: &[&str]| combo.iter().all(|c| keys.iter().any(|k| k == c));
             let joined = keys.join("+");
 
-            // Strictly prohibited system escalation hotkeys
-            if joined.contains("ctrl+alt+del")
-                || joined.contains("win+r")
-                || joined.contains("win+l")
+            // Strictly prohibited system escalation hotkeys (order-independent & alias-normalized)
+            if has_all(&["alt", "ctrl", "del"])
+                || has_all(&["r", "win"])
+                || has_all(&["l", "win"])
             {
                 return (
                     RiskLevel::Critical,
@@ -289,7 +317,7 @@ impl ComputerAdapter {
             }
 
             // High-risk application termination or management hotkeys
-            if joined.contains("alt+f4") || joined.contains("ctrl+shift+esc") {
+            if has_all(&["alt", "f4"]) || has_all(&["ctrl", "esc", "shift"]) {
                 return (
                     RiskLevel::High,
                     PolicyOutcome::ConfirmationRequired,

@@ -1,8 +1,8 @@
 //! wake_word.rs — Native Always-Listening "Joren" Wake Word Detector
 //!
-//! Uses low-overhead CPAL microphone streaming + RMS VAD energy gating so
-//! network Whisper STT verification only fires on real speech bursts, triggering
-//! strictly on "Joren" (not "Hey Joren").
+//! NOTE: Burst mode currently uses cloud STT (Groq/OpenAI Whisper) gated by RMS
+//! voice activity detection. There is no local neural wake word model yet, so an
+//! STT API key must be configured for wake word detection to actively listen.
 
 use super::audio::{AudioBuffer, CANONICAL_STT_SAMPLE_RATE};
 use super::stt::{CloudSTTAdapter, STTAdapter, STTOptions};
@@ -51,52 +51,51 @@ lazy_static::lazy_static! {
     pub static ref GLOBAL_WAKE_WORD_SVC: Arc<WakeWordService> = Arc::new(WakeWordService::default());
 }
 
-/// Strictly matches "Joren" (and phonetic Whisper variants like Jorin/Joran),
-/// returning `Some(trailing_command)` if matched. Does NOT match "Hey ..." unless
-/// only as punctuation strip; specifically triggers directly on "Joren".
+/// Matches direct "Joren" invocation (and phonetic Whisper variants like Jorin/Joran),
+/// accepting "joren", "hey joren", "ok joren", and "hi joren" at the start of an utterance.
+/// Rejects possessive forms ("joren's") and unrelated mid-sentence mentions ("ask joren", "tell joren").
+/// NOTE: Burst mode uses cloud STT verification (no local neural wake word model yet).
 pub fn matches_joren_wake_word(transcript: &str) -> Option<String> {
-    let cleaned = transcript
-        .trim()
-        .trim_matches(|c: char| !c.is_alphanumeric() && c != ' ')
-        .to_lowercase();
-    if cleaned.is_empty() {
+    let original_words: Vec<&str> = transcript.trim().split_whitespace().collect();
+    if original_words.is_empty() {
         return None;
     }
 
-    let words: Vec<&str> = cleaned.split_whitespace().collect();
-    if words.is_empty() {
-        return None;
-    }
-
-    let is_joren_token = |w: &str| {
-        let stripped = w.trim_matches(|c: char| !c.is_alphanumeric());
-        matches!(stripped, "joren" | "jorin" | "joran" | "joren's" | "joreen")
+    let normalize = |w: &str| {
+        w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+            .to_lowercase()
     };
 
-    // Require direct "Joren" invocation at start (or within first 2 tokens if noise prefix),
-    // but strip out greeting-only triggers so the user only needs to say "Joren".
-    if is_joren_token(words[0]) {
-        let original_words: Vec<&str> = transcript.trim().split_whitespace().collect();
-        let rest = if original_words.len() > 1 {
-            original_words[1..]
+    let is_joren_token = |w: &str| {
+        let norm = normalize(w);
+        if norm.ends_with("'s") || norm.ends_with('\u{2019}') {
+            return false;
+        }
+        matches!(norm.as_str(), "joren" | "jorin" | "joran" | "joreen")
+    };
+
+    let extract_rest = |start_idx: usize| -> String {
+        if original_words.len() > start_idx {
+            original_words[start_idx..]
                 .join(" ")
                 .trim_start_matches(|c: char| c == ',' || c == ':' || c == '-')
                 .trim()
                 .to_string()
         } else {
             String::new()
-        };
-        return Some(rest);
+        }
+    };
+
+    let first = normalize(original_words[0]);
+    if is_joren_token(original_words[0]) {
+        return Some(extract_rest(1));
     }
 
-    if words.len() >= 2 && is_joren_token(words[1]) && words[0] != "hey" && words[0] != "ok" {
-        let original_words: Vec<&str> = transcript.trim().split_whitespace().collect();
-        let rest = if original_words.len() > 2 {
-            original_words[2..].join(" ").trim().to_string()
-        } else {
-            String::new()
-        };
-        return Some(rest);
+    if original_words.len() >= 2
+        && matches!(first.as_str(), "hey" | "ok" | "okay" | "hi")
+        && is_joren_token(original_words[1])
+    {
+        return Some(extract_rest(2));
     }
 
     None
@@ -152,9 +151,20 @@ impl WakeWordService {
             enabled: self.enabled.load(Ordering::SeqCst),
             listening: self.listening.load(Ordering::SeqCst),
             keyword: "Joren".to_string(),
-            last_triggered_ms: *self.last_triggered_ms.lock().unwrap(),
-            last_transcript: self.last_transcript.lock().unwrap().clone(),
-            error: self.last_error.lock().unwrap().clone(),
+            last_triggered_ms: *self
+                .last_triggered_ms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            last_transcript: self
+                .last_transcript
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            error: self
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 
@@ -214,11 +224,26 @@ pub fn start_wake_word_watcher(app: AppHandle, rt_handle: tokio::runtime::Handle
 }
 
 fn run_cpal_burst_loop(app: &AppHandle, rt_handle: &tokio::runtime::Handle) {
+    // Cloud STT burst mode requires a configured Groq or OpenAI API key.
+    if resolve_stt_credentials(app).is_none() {
+        GLOBAL_WAKE_WORD_SVC.listening.store(false, Ordering::SeqCst);
+        *GLOBAL_WAKE_WORD_SVC
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some("No STT API key configured for wake word".to_string());
+        return;
+    }
+
     let host = rodio::cpal::default_host();
     let device = match host.default_input_device() {
         Some(d) => d,
         None => {
-            *GLOBAL_WAKE_WORD_SVC.last_error.lock().unwrap() =
+            GLOBAL_WAKE_WORD_SVC.listening.store(false, Ordering::SeqCst);
+            *GLOBAL_WAKE_WORD_SVC
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
                 Some("No default microphone found".to_string());
             return;
         }
@@ -227,19 +252,26 @@ fn run_cpal_burst_loop(app: &AppHandle, rt_handle: &tokio::runtime::Handle) {
     let config = match device.default_input_config() {
         Ok(c) => c,
         Err(e) => {
-            *GLOBAL_WAKE_WORD_SVC.last_error.lock().unwrap() = Some(e.to_string());
+            GLOBAL_WAKE_WORD_SVC.listening.store(false, Ordering::SeqCst);
+            *GLOBAL_WAKE_WORD_SVC
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
             return;
         }
     };
 
     let sr = config.sample_rate();
-    let channels = config.channels() as usize;
-    let max_samples = (sr as usize) * 2; // 2-second rolling window
+    let channels = (config.channels() as usize).max(1);
+    let max_samples = (sr as usize).saturating_mul(2); // 2-second rolling window
     let ring = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(max_samples + 1024)));
     let ring_cb = ring.clone();
 
+    // Never panic on OS audio callback thread
     let err_fn = |err| {
-        *GLOBAL_WAKE_WORD_SVC.last_error.lock().unwrap() = Some(format!("Mic stream err: {}", err));
+        if let Ok(mut guard) = GLOBAL_WAKE_WORD_SVC.last_error.lock() {
+            *guard = Some(format!("Mic stream err: {}", err));
+        }
     };
 
     let stream = match config.sample_format() {
@@ -247,12 +279,12 @@ fn run_cpal_burst_loop(app: &AppHandle, rt_handle: &tokio::runtime::Handle) {
             &config.into(),
             move |data: &[f32], _| {
                 if let Ok(mut buf) = ring_cb.lock() {
-                    for frame in data.chunks(channels.max(1)) {
-                        let mono = frame.iter().sum::<f32>() / channels.max(1) as f32;
+                    for frame in data.chunks(channels) {
+                        let mono = frame.iter().sum::<f32>() / channels as f32;
                         if buf.len() >= max_samples {
                             buf.pop_front();
                         }
-                        buf.push_back(mono);
+                        buf.push_back(mono.clamp(-1.0, 1.0));
                     }
                 }
             },
@@ -263,36 +295,99 @@ fn run_cpal_burst_loop(app: &AppHandle, rt_handle: &tokio::runtime::Handle) {
             &config.into(),
             move |data: &[i16], _| {
                 if let Ok(mut buf) = ring_cb.lock() {
-                    for frame in data.chunks(channels.max(1)) {
-                        let mono = frame.iter().map(|&s| s as f32 / i16::MAX as f32).sum::<f32>()
-                            / channels.max(1) as f32;
+                    for frame in data.chunks(channels) {
+                        let mono = frame
+                            .iter()
+                            .map(|&s| (s as f32 / 32768.0).clamp(-1.0, 1.0))
+                            .sum::<f32>()
+                            / channels as f32;
                         if buf.len() >= max_samples {
                             buf.pop_front();
                         }
-                        buf.push_back(mono);
+                        buf.push_back(mono.clamp(-1.0, 1.0));
                     }
                 }
             },
             err_fn,
             None,
         ),
-        _ => return,
+        SampleFormat::U16 => device.build_input_stream(
+            &config.into(),
+            move |data: &[u16], _| {
+                if let Ok(mut buf) = ring_cb.lock() {
+                    for frame in data.chunks(channels) {
+                        let mono = frame
+                            .iter()
+                            .map(|&s| ((s as f32 - 32768.0) / 32768.0).clamp(-1.0, 1.0))
+                            .sum::<f32>()
+                            / channels as f32;
+                        if buf.len() >= max_samples {
+                            buf.pop_front();
+                        }
+                        buf.push_back(mono.clamp(-1.0, 1.0));
+                    }
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I32 => device.build_input_stream(
+            &config.into(),
+            move |data: &[i32], _| {
+                if let Ok(mut buf) = ring_cb.lock() {
+                    for frame in data.chunks(channels) {
+                        let mono = frame
+                            .iter()
+                            .map(|&s| (s as f32 / 2_147_483_648.0).clamp(-1.0, 1.0))
+                            .sum::<f32>()
+                            / channels as f32;
+                        if buf.len() >= max_samples {
+                            buf.pop_front();
+                        }
+                        buf.push_back(mono.clamp(-1.0, 1.0));
+                    }
+                }
+            },
+            err_fn,
+            None,
+        ),
+        other => {
+            GLOBAL_WAKE_WORD_SVC.listening.store(false, Ordering::SeqCst);
+            *GLOBAL_WAKE_WORD_SVC
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some(format!("Unsupported wake word mic format: {:?}", other));
+            return;
+        }
     };
 
     let stream = match stream {
         Ok(s) => s,
         Err(e) => {
-            *GLOBAL_WAKE_WORD_SVC.last_error.lock().unwrap() = Some(e.to_string());
+            GLOBAL_WAKE_WORD_SVC.listening.store(false, Ordering::SeqCst);
+            *GLOBAL_WAKE_WORD_SVC
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
             return;
         }
     };
 
-    if stream.play().is_err() {
+    if let Err(e) = stream.play() {
+        GLOBAL_WAKE_WORD_SVC.listening.store(false, Ordering::SeqCst);
+        *GLOBAL_WAKE_WORD_SVC
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
         return;
     }
 
     GLOBAL_WAKE_WORD_SVC.listening.store(true, Ordering::SeqCst);
-    *GLOBAL_WAKE_WORD_SVC.last_error.lock().unwrap() = None;
+    *GLOBAL_WAKE_WORD_SVC
+        .last_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
 
     let mut speech_active = false;
     let mut last_voice_at = Instant::now();
@@ -302,7 +397,7 @@ fn run_cpal_burst_loop(app: &AppHandle, rt_handle: &tokio::runtime::Handle) {
         std::thread::sleep(Duration::from_millis(120));
 
         let recent: Vec<f32> = {
-            let guard = ring.lock().unwrap();
+            let guard = ring.lock().unwrap_or_else(|e| e.into_inner());
             let tail = (sr as usize / 6).min(guard.len());
             guard.iter().skip(guard.len().saturating_sub(tail)).copied().collect()
         };
@@ -321,7 +416,12 @@ fn run_cpal_burst_loop(app: &AppHandle, rt_handle: &tokio::runtime::Handle) {
             speech_active = false;
             last_stt_at = Instant::now();
 
-            let clip: Vec<f32> = ring.lock().unwrap().iter().copied().collect();
+            let clip: Vec<f32> = {
+                let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+                let data: Vec<f32> = guard.iter().copied().collect();
+                guard.clear();
+                data
+            };
             if clip.len() < (sr as usize / 3) {
                 continue;
             }
@@ -345,15 +445,20 @@ fn run_cpal_burst_loop(app: &AppHandle, rt_handle: &tokio::runtime::Handle) {
                 if let Ok(transcript) =
                     rt_handle.block_on(adapter.transcribe(&canonical, &opts, &cancel))
                 {
-                    *GLOBAL_WAKE_WORD_SVC.last_transcript.lock().unwrap() =
-                        Some(transcript.text.clone());
+                    *GLOBAL_WAKE_WORD_SVC
+                        .last_transcript
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(transcript.text.clone());
 
                     if let Some(trailing) = matches_joren_wake_word(&transcript.text) {
                         let now_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_millis() as u64;
-                        *GLOBAL_WAKE_WORD_SVC.last_triggered_ms.lock().unwrap() = Some(now_ms);
+                        *GLOBAL_WAKE_WORD_SVC
+                            .last_triggered_ms
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(now_ms);
                         play_wake_chime();
                         let _ = app.emit(
                             "joren-wake-word",
@@ -366,6 +471,14 @@ fn run_cpal_burst_loop(app: &AppHandle, rt_handle: &tokio::runtime::Handle) {
                         );
                     }
                 }
+            } else {
+                GLOBAL_WAKE_WORD_SVC.listening.store(false, Ordering::SeqCst);
+                *GLOBAL_WAKE_WORD_SVC
+                    .last_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some("No STT API key configured for wake word".to_string());
+                return;
             }
         }
     }
@@ -383,7 +496,13 @@ mod tests {
             matches_joren_wake_word("Joren, open youtube"),
             Some("open youtube".to_string())
         );
+        assert_eq!(matches_joren_wake_word("Hey Joren open youtube"), Some("open youtube".to_string()));
+        assert_eq!(matches_joren_wake_word("Ok Joren, pause"), Some("pause".to_string()));
+        assert_eq!(matches_joren_wake_word("Hi Joren"), Some("".to_string()));
         assert_eq!(matches_joren_wake_word("jorin check weather"), Some("check weather".to_string()));
+        assert_eq!(matches_joren_wake_word("Joren's laptop is slow"), None);
+        assert_eq!(matches_joren_wake_word("ask joren about it"), None);
+        assert_eq!(matches_joren_wake_word("tell joren to come"), None);
         assert_eq!(matches_joren_wake_word("Hey siri open chrome"), None);
         assert_eq!(matches_joren_wake_word("random background speech"), None);
     }

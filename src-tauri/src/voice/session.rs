@@ -202,7 +202,7 @@ impl VoiceController {
     }
 
     /// Commences a new voice session.
-    /// If an active session is currently synthesizing or speaking, triggers barge-in interruption.
+    /// Cancels any prior active session regardless of state (emitting barge-in if synthesizing/speaking).
     pub async fn start_session(
         &self,
         conversation_id: ConversationId,
@@ -210,30 +210,42 @@ impl VoiceController {
     ) -> Result<VoiceSessionId, VoiceError> {
         let mut lock = self.active_session.write().await;
 
-        // Turn Interruption (Barge-in): If already speaking or synthesizing, halt immediately
+        // Cancel any previous non-terminal session before starting a new one
         if let Some(ref mut active) = *lock {
-            if matches!(
+            let is_terminal = matches!(
+                active.state,
+                VoiceSessionState::Cancelled
+                    | VoiceSessionState::Ended
+                    | VoiceSessionState::Failed(_)
+            );
+            let was_speaking = matches!(
                 active.state,
                 VoiceSessionState::Synthesizing | VoiceSessionState::Speaking
-            ) {
-                // Cooperative cancellation
+            );
+            if !is_terminal {
                 active.cancellation_token.cancel();
                 let _ = self.capture_driver.cancel_capture();
                 let _ = self.audio_output.stop();
 
-                self.emit_voice_event(
-                    active,
-                    VoicePayload::BargeInTriggered {
-                        interrupted_source: "tts_playback".to_string(),
-                    },
-                );
+                if was_speaking {
+                    self.emit_voice_event(
+                        active,
+                        VoicePayload::BargeInTriggered {
+                            interrupted_source: "tts_playback".to_string(),
+                        },
+                    );
+                }
 
                 active.state = VoiceSessionState::Cancelled;
                 self.emit_voice_event(
                     active,
                     VoicePayload::SessionEnded {
                         session_id: active.id.to_string(),
-                        reason: Some("interrupted_by_user_barge_in".to_string()),
+                        reason: Some(if was_speaking {
+                            "interrupted_by_user_barge_in".to_string()
+                        } else {
+                            "superseded_by_new_session".to_string()
+                        }),
                     },
                 );
             }
@@ -245,9 +257,12 @@ impl VoiceController {
             self.stt_adapter.name(),
             self.tts_adapter.name(),
         );
+        let session_id = session.id.clone();
+
+        // Start capture BEFORE emitting SessionStarted / listening state
+        self.capture_driver.start_capture(&session_id)?;
 
         session.state = VoiceSessionState::Listening;
-        let session_id = session.id.clone();
 
         self.emit_voice_event(
             &session,
@@ -263,9 +278,6 @@ impl VoiceController {
                 decibel: None,
             },
         );
-
-        // Start capture on designated driver
-        self.capture_driver.start_capture(&session_id)?;
 
         *lock = Some(session);
         Ok(session_id)
@@ -354,14 +366,16 @@ impl VoiceController {
         {
             let mut lock = self.active_session.write().await;
             if let Some(ref mut s) = *lock {
-                s.state = VoiceSessionState::Synthesizing;
-                self.emit_voice_event(
-                    s,
-                    VoicePayload::StateChanged {
-                        state: "synthesizing".to_string(),
-                        decibel: None,
-                    },
-                );
+                if &s.id == session_id {
+                    s.state = VoiceSessionState::Synthesizing;
+                    self.emit_voice_event(
+                        s,
+                        VoicePayload::StateChanged {
+                            state: "synthesizing".to_string(),
+                            decibel: None,
+                        },
+                    );
+                }
             }
         }
 
@@ -381,14 +395,16 @@ impl VoiceController {
         {
             let mut lock = self.active_session.write().await;
             if let Some(ref mut s) = *lock {
-                s.state = VoiceSessionState::Speaking;
-                self.emit_voice_event(
-                    s,
-                    VoicePayload::StateChanged {
-                        state: "speaking".to_string(),
-                        decibel: None,
-                    },
-                );
+                if &s.id == session_id {
+                    s.state = VoiceSessionState::Speaking;
+                    self.emit_voice_event(
+                        s,
+                        VoicePayload::StateChanged {
+                            state: "speaking".to_string(),
+                            decibel: None,
+                        },
+                    );
+                }
             }
         }
 
@@ -653,7 +669,7 @@ impl VoiceController {
     pub async fn trigger_fallback(
         &self,
         conversation_id: ConversationId,
-        _reason: &str,
+        reason: &str,
     ) -> Result<VoiceSessionId, VoiceError> {
         // 1. If Realtime engine is running, halt it cleanly and release capture
         let rt_lock = self.realtime_engine.read().await;
@@ -663,8 +679,25 @@ impl VoiceController {
         drop(rt_lock);
 
         // 2. Start fallback session
-        self.start_session(conversation_id, CaptureOwner::BrowserWebSpeech)
-            .await
+        let session_id = self
+            .start_session(conversation_id.clone(), CaptureOwner::BrowserWebSpeech)
+            .await?;
+
+        // 3. Emit RealtimeFallbackTriggered event
+        if let Some(ref emitter) = self.event_emitter {
+            let correlation = EventCorrelation::for_voice(
+                session_id.to_string(),
+                Some(conversation_id.to_string()),
+            );
+            let _ = emitter.emit_payload(
+                correlation,
+                EdithPayload::Voice(VoicePayload::RealtimeFallbackTriggered {
+                    reason: reason.to_string(),
+                }),
+            );
+        }
+
+        Ok(session_id)
     }
 
     pub fn audio_output(&self) -> &Arc<dyn AudioOutputDriver> {

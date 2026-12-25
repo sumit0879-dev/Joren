@@ -113,9 +113,17 @@ impl BrowserRiskEngine {
         let tool = ctx.tool_name.as_str();
 
         // 1. Navigation Security Assessment (Step 8)
-        if tool == "browser_open_url" {
+        if matches!(
+            tool,
+            "browser_open_url" | "browser_bookmark_open" | "browser_navigate"
+        ) {
             if let Some(ref target_url) = ctx.url {
-                let lower_url = target_url.trim().to_lowercase();
+                // Strip whitespace and ASCII control characters before scheme checks to prevent bypasses
+                let lower_url: String = target_url
+                    .chars()
+                    .filter(|c| !c.is_whitespace() && !c.is_ascii_control())
+                    .collect::<String>()
+                    .to_lowercase();
 
                 if lower_url.starts_with("javascript:") {
                     return BrowserRiskAssessment {
@@ -137,12 +145,18 @@ impl BrowserRiskEngine {
                     };
                 }
 
-                if lower_url.starts_with("data:text/html") || lower_url.starts_with("vbscript:") {
+                if lower_url.starts_with("vbscript:")
+                    || lower_url.starts_with("data:text/html")
+                    || lower_url.starts_with("data:image/svg+xml")
+                    || lower_url.starts_with("data:application/xhtml+xml")
+                    || lower_url.starts_with("blob:")
+                    || lower_url.starts_with("filesystem:")
+                {
                     return BrowserRiskAssessment {
                         risk_level: BrowserRiskLevel::Blocked,
                         decision: BrowserRiskDecision::Block,
                         policy_code: "UNSAFE_DATA_SCHEME".to_string(),
-                        reason: "Unsafe data: or script execution URI scheme is prohibited."
+                        reason: "Unsafe data:, blob:, filesystem:, or script execution URI scheme is prohibited."
                             .to_string(),
                         user_explanation:
                             "Blocked: Unsafe URI scheme rejected by browser security policy."
@@ -202,7 +216,12 @@ impl BrowserRiskEngine {
         // 3. Typing Security & Sensitive Input Analysis (Step 6)
         if tool == "browser_type" {
             // Password fields -> STRICTLY BLOCKED
-            if ctx.is_password || ctx.input_type.as_deref() == Some("password") {
+            let is_pw_type = ctx
+                .input_type
+                .as_deref()
+                .map(|t| t.trim().eq_ignore_ascii_case("password"))
+                .unwrap_or(false);
+            if ctx.is_password || is_pw_type {
                 return BrowserRiskAssessment {
                     risk_level: BrowserRiskLevel::Blocked,
                     decision: BrowserRiskDecision::Block,
@@ -364,7 +383,6 @@ impl BrowserRiskEngine {
             || tool == "browser_bookmarks_list"
             || tool == "browser_bookmarks_search"
             || tool == "browser_bookmark_add"
-            || tool == "browser_bookmark_open"
         {
             return BrowserRiskAssessment {
                 risk_level: BrowserRiskLevel::Low,
@@ -677,6 +695,9 @@ impl BrowserRiskEngine {
         ctx: BrowserActionContext,
         assessment: BrowserRiskAssessment,
     ) -> String {
+        const APPROVAL_TTL_SECS: u64 = 300;
+        const MAX_PENDING_APPROVALS: usize = 256;
+
         let approval_id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now().timestamp() as u64;
         let record = PendingBrowserActionApproval {
@@ -689,28 +710,59 @@ impl BrowserRiskEngine {
         };
 
         if let Ok(mut store) = PENDING_APPROVALS.lock() {
+            // Prune expired or already-resolved stale entries
+            store.retain(|_, r| now.saturating_sub(r.created_at) <= APPROVAL_TTL_SECS);
+            if store.len() >= MAX_PENDING_APPROVALS {
+                if let Some(oldest_key) = store
+                    .iter()
+                    .min_by_key(|(_, r)| r.created_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    store.remove(&oldest_key);
+                }
+            }
             store.insert(approval_id.clone(), record);
         }
         approval_id
     }
 
-    /// Resolves a pending approval (Approved / Rejected).
+    /// Resolves a pending approval (approved / rejected) with validation and TTL enforcement.
     pub fn resolve_approval(
         approval_id: &str,
         decision: &str,
     ) -> Result<PendingBrowserActionApproval, String> {
+        const APPROVAL_TTL_SECS: u64 = 300;
+
+        let normalized = decision.trim().to_lowercase();
+        if normalized != "approved" && normalized != "rejected" {
+            return Err(format!(
+                "INVALID_DECISION: Decision must be 'approved' or 'rejected' (got '{}').",
+                decision
+            ));
+        }
+
+        let now = chrono::Utc::now().timestamp() as u64;
         let mut store = PENDING_APPROVALS.lock().map_err(|e| e.to_string())?;
+        store.retain(|_, r| now.saturating_sub(r.created_at) <= APPROVAL_TTL_SECS);
+
         if let Some(record) = store.get_mut(approval_id) {
+            if now.saturating_sub(record.created_at) > APPROVAL_TTL_SECS {
+                record.status = "expired".to_string();
+                return Err(format!("Approval '{}' has expired.", approval_id));
+            }
             if record.status != "pending" {
                 return Err(format!(
                     "Approval '{}' is already resolved as '{}'.",
                     approval_id, record.status
                 ));
             }
-            record.status = decision.to_lowercase();
+            record.status = normalized;
             Ok(record.clone())
         } else {
-            Err(format!("Pending approval '{}' not found.", approval_id))
+            Err(format!(
+                "Pending approval '{}' not found or expired.",
+                approval_id
+            ))
         }
     }
 }

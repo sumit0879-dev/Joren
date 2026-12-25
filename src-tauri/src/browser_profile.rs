@@ -130,11 +130,17 @@ pub fn get_profile_data_dir(profile_id: &str, is_temporary: bool) -> PathBuf {
 
 impl BrowserProfileManager {
     pub fn get_active_profile_id(&self) -> String {
-        self.active_profile_id.lock().unwrap().clone()
+        self.active_profile_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn set_active_profile_id(&self, id: &str) {
-        *self.active_profile_id.lock().unwrap() = id.to_string();
+        *self
+            .active_profile_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = id.to_string();
     }
 
     pub fn create_profile(
@@ -144,6 +150,11 @@ impl BrowserProfileManager {
         profile_type_str: &str,
         custom_id: Option<&str>,
     ) -> Result<BrowserProfileRecord, String> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err("INVALID_NAME: Profile name cannot be empty.".to_string());
+        }
+
         let p_type = BrowserProfileType::from_str(profile_type_str);
         let id = custom_id
             .map(|s| sanitize_profile_id(s))
@@ -156,13 +167,20 @@ impl BrowserProfileManager {
                 format!("profile_{}", suffix)
             });
 
+        if id == "profile_default" {
+            return Err(
+                "CANNOT_OVERWRITE_DEFAULT: Custom profile ID cannot be 'profile_default'."
+                    .to_string(),
+            );
+        }
+
         let is_temp = p_type == BrowserProfileType::AgentTemporary;
         let data_dir = get_profile_data_dir(&id, is_temp);
         let now = current_timestamp_ms();
 
         let record = BrowserProfileRecord {
             id: id.clone(),
-            name: name.trim().to_string(),
+            name: trimmed_name.to_string(),
             profile_type: p_type.as_str().to_string(),
             user_data_dir: data_dir.to_string_lossy().to_string(),
             created_at: now,
@@ -217,7 +235,10 @@ impl BrowserProfileManager {
         }
 
         // Step 8 & 27: Verify no active tabs are using this profile
-        let tabs = browser_state.tabs.lock().unwrap();
+        let tabs = browser_state
+            .tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let active_count = tabs.iter().filter(|t| t.profile_id == profile_id).count();
         if active_count > 0 {
             return Err(format!("PROFILE_IN_USE: Cannot delete profile '{}' because {} active tab(s) are currently attached to it.", profile_id, active_count));
@@ -236,9 +257,11 @@ impl BrowserProfileManager {
             let path = PathBuf::from(&record.user_data_dir);
             let root = get_profile_root_dir();
 
-            // Path security check (Step 26 & 27): ensure path is inside root
-            if path.starts_with(&root) && path != root {
-                let _ = std::fs::remove_dir_all(&path);
+            // Path security check (Step 26 & 27): canonicalize both before starts_with
+            if let (Ok(canon_root), Ok(canon_path)) = (root.canonicalize(), path.canonicalize()) {
+                if canon_path.starts_with(&canon_root) && canon_path != canon_root {
+                    let _ = std::fs::remove_dir_all(&canon_path);
+                }
             }
         }
 
@@ -275,8 +298,24 @@ impl BrowserProfileManager {
         profile_id: &str,
         browser_state: &BrowserState,
     ) -> Result<bool, String> {
-        if !profile_id.starts_with("agent_") && !profile_id.contains("temporary") {
-            return Err("INVALID_OPERATION: cleanup_agent_temporary_profile can only be used on temporary profiles.".to_string());
+        let db_state = app
+            .try_state::<DbState>()
+            .ok_or_else(|| "Database state not initialized.".to_string())?;
+        let profile_type = {
+            let conn = db_state.conn.lock().map_err(|e| e.to_string())?;
+            let record = db::get_browser_profile(&conn, profile_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "PROFILE_NOT_FOUND: Profile '{}' does not exist.",
+                        profile_id
+                    )
+                })?;
+            record.profile_type
+        };
+
+        if profile_type != "AGENT_TEMPORARY" {
+            return Err("INVALID_OPERATION: cleanup_agent_temporary_profile can only be used on AGENT_TEMPORARY profiles.".to_string());
         }
         self.delete_profile(app, profile_id, browser_state)
     }
@@ -329,6 +368,11 @@ pub fn browser_profile_rename(
     new_name: String,
     db_state: State<'_, DbState>,
 ) -> Result<BrowserProfileRecord, String> {
+    let trimmed_name = new_name.trim();
+    if trimmed_name.is_empty() {
+        return Err("INVALID_NAME: Profile name cannot be empty.".to_string());
+    }
+
     let conn = db_state.conn.lock().map_err(|e| e.to_string())?;
     let mut profile = db::get_browser_profile(&conn, &profile_id)
         .map_err(|e| e.to_string())?
@@ -339,7 +383,7 @@ pub fn browser_profile_rename(
             )
         })?;
 
-    profile.name = new_name.trim().to_string();
+    profile.name = trimmed_name.to_string();
     profile.updated_at = current_timestamp_ms();
 
     db::upsert_browser_profile(&conn, &profile).map_err(|e| e.to_string())?;

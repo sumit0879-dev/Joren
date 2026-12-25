@@ -17,6 +17,8 @@ interface FloatingCommandBarProps {
   showScrollToBottom?: boolean;
   hasNewMessagesBelow?: boolean;
   onScrollToBottom?: () => void;
+  prefillText?: string | null;
+  onPrefillConsumed?: () => void;
   className?: string;
 }
 
@@ -27,12 +29,22 @@ export const FloatingCommandBar: React.FC<FloatingCommandBarProps> = ({
   showScrollToBottom = false,
   hasNewMessagesBelow = false,
   onScrollToBottom,
+  prefillText = null,
+  onPrefillConsumed,
   className = '',
 }) => {
   const { isRecording, toggleRecording, settings } = useApp();
   const [inputText, setInputText] = useState('');
   const [decibels, setDecibels] = useState<number[]>([35, 60, 45, 80, 50]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (prefillText !== null && prefillText !== undefined) {
+      setInputText(prefillText);
+      onPrefillConsumed?.();
+      textareaRef.current?.focus();
+    }
+  }, [prefillText, onPrefillConsumed]);
 
   // Audio decibel meter level simulation when recording
   useEffect(() => {
@@ -106,8 +118,9 @@ export const FloatingCommandBar: React.FC<FloatingCommandBarProps> = ({
                 type="button"
                 onClick={() =>
                   toggleRecording((transcript) => {
-                    if (transcript.trim()) {
-                      setInputText(transcript);
+                    const trimmed = transcript.trim();
+                    if (trimmed) {
+                      setInputText((prev) => (prev.trim() ? `${prev.trim()} ${trimmed}` : trimmed));
                     }
                   })
                 }
@@ -178,7 +191,9 @@ export const FloatingCommandBar: React.FC<FloatingCommandBarProps> = ({
           <div className="flex items-center justify-between px-2 pt-1.5 mt-1 border-t border-white/5 text-[10px] font-mono text-slate-500">
             <span className="flex items-center gap-1.5 truncate mr-2">
               <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
-              <span className="truncate">Active Model: {settings.selectedModel || 'llama-3.3-70b'}</span>
+              <span className="truncate">
+                Active Model: {settings.aiMode === 'local' ? 'Local LLM' : (settings.selectedModel || 'llama-3.3-70b')}
+              </span>
             </span>
             <span className="shrink-0 text-slate-400">Press Enter ↵ to dispatch</span>
           </div>

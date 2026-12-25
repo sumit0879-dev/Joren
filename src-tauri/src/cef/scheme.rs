@@ -161,6 +161,12 @@ impl JorenResourceHandler {
                 ),
             );
         }
+        if data_out.is_null() || bytes_to_read <= 0 {
+            if !bytes_read.is_null() {
+                *bytes_read = 0;
+            }
+            return 0;
+        }
         if this.read_offset >= this.response_data.len() {
             if !bytes_read.is_null() {
                 *bytes_read = 0;
@@ -274,13 +280,36 @@ impl JorenSchemeHandlerFactory {
             }
         };
 
-        if method.eq_ignore_ascii_case("OPTIONS") {
-            return JorenResourceHandler::new(Vec::new(), "text/plain".to_string(), 204);
-        }
-
         if parsed.host != "app" {
             crate::cef::log_startup("SECURITY", &format!("Rejecting untrusted joren host: {}", parsed.host));
             return JorenResourceHandler::new(b"Forbidden".to_vec(), "text/plain".to_string(), 403);
+        }
+
+        let origin_allowed = if let Some(get_header) = req.get_header_by_name {
+            let origin_name = cef_string_from_str("Origin");
+            let origin_ptr = get_header(request, &origin_name);
+            let origin = cef_string_userfree_to_string_and_free(origin_ptr);
+            if !origin.is_empty() {
+                origin == "joren://app"
+            } else {
+                let referer_name = cef_string_from_str("Referer");
+                let referer_ptr = get_header(request, &referer_name);
+                let referer = cef_string_userfree_to_string_and_free(referer_ptr);
+                referer.is_empty()
+                    || parse_joren_url(&referer)
+                        .map(|p| p.host == "app")
+                        .unwrap_or(false)
+            }
+        } else {
+            true
+        };
+
+        if method.eq_ignore_ascii_case("OPTIONS") {
+            if !origin_allowed {
+                crate::cef::log_startup("SECURITY", "Rejecting cross-origin OPTIONS preflight");
+                return JorenResourceHandler::new(b"Forbidden".to_vec(), "text/plain".to_string(), 403);
+            }
+            return JorenResourceHandler::new(Vec::new(), "text/plain".to_string(), 204);
         }
 
         if parsed.path == "/api/invoke" {
@@ -288,14 +317,9 @@ impl JorenSchemeHandlerFactory {
                 crate::cef::log_startup("SECURITY", &format!("Rejecting {} /api/invoke", method));
                 return JorenResourceHandler::new(b"Method Not Allowed".to_vec(), "text/plain".to_string(), 405);
             }
-            if let Some(get_header) = req.get_header_by_name {
-                let origin_name = cef_string_from_str("Origin");
-                let origin_ptr = get_header(request, &origin_name);
-                let origin = cef_string_userfree_to_string_and_free(origin_ptr);
-                if !origin.is_empty() && origin != "joren://app" && origin != "null" {
-                    crate::cef::log_startup("SECURITY", &format!("Rejecting IPC from origin {}", origin));
-                    return JorenResourceHandler::new(b"Forbidden".to_vec(), "text/plain".to_string(), 403);
-                }
+            if !origin_allowed {
+                crate::cef::log_startup("SECURITY", "Rejecting IPC from disallowed or null origin");
+                return JorenResourceHandler::new(b"Forbidden".to_vec(), "text/plain".to_string(), 403);
             }
             let mut post_bytes = Vec::new();
             if let Some(get_post_data) = req.get_post_data {
@@ -327,8 +351,14 @@ impl JorenSchemeHandlerFactory {
                                         post_bytes.extend_from_slice(&buf);
                                     }
                                 }
+                                if let Some(release) = (*el).base.release {
+                                    release(&mut (*el).base);
+                                }
                             }
                         }
+                    }
+                    if let Some(release) = (*post_data).base.release {
+                        release(&mut (*post_data).base);
                     }
                     crate::cef::log_startup("IPC_POST", &format!("Read {} POST bytes from {} elements", post_bytes.len(), count));
                 }
@@ -350,8 +380,8 @@ impl JorenSchemeHandlerFactory {
                         tab_id = Some(t.to_string());
                     }
 
-                    let guard = DISPATCHER.lock().unwrap();
-                    if let Some(dispatcher) = guard.as_ref() {
+                    let dispatcher_opt = DISPATCHER.lock().unwrap().clone();
+                    if let Some(dispatcher) = dispatcher_opt {
                         match dispatcher(cmd, args) {
                             Ok(res) => {
                                 response_body = res;

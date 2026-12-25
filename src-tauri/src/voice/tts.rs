@@ -13,6 +13,18 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::io::Cursor;
 use std::pin::Pin;
+use std::sync::OnceLock;
+
+fn markdown_sanitize_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[*`_~#]").expect("static regex is valid"))
+}
+
+async fn wait_tts_cancelled(token: &CancellationToken) {
+    while !token.is_cancelled() {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
 
 /// Configuration options for speech synthesis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,9 +120,8 @@ impl TTSAdapter for EdgeTtsAdapter {
                 return Ok(AudioBuffer::empty(CANONICAL_TTS_SAMPLE_RATE));
             }
 
-            // Sanitize markdown formatting and artifacts
-            let re = Regex::new(r"[*`_~#]").map_err(|e| VoiceError::Internal(e.to_string()))?;
-            let clean_text = re.replace_all(trimmed, "").to_string();
+            // Sanitize markdown formatting and artifacts using cached regex
+            let clean_text = markdown_sanitize_regex().replace_all(trimmed, "").to_string();
 
             let client = EdgeTtsClient::new().map_err(|e| {
                 VoiceError::TTSUnavailable(format!("Failed to initialize EdgeTTS client: {}", e))
@@ -127,13 +138,18 @@ impl TTSAdapter for EdgeTtsAdapter {
                 ..Default::default()
             };
 
-            // Synthesize via edge_tts_rust
-            let res = client
-                .synthesize(clean_text, speak_opts)
-                .await
-                .map_err(|e| {
+            // Synthesize via edge_tts_rust, racing against cancellation
+            let synth_fut = client.synthesize(clean_text, speak_opts);
+            let res = tokio::select! {
+                _ = wait_tts_cancelled(cancellation) => {
+                    return Err(VoiceError::Cancelled(
+                        "TTS cancelled during synthesis".to_string(),
+                    ));
+                }
+                r = synth_fut => r.map_err(|e| {
                     VoiceError::TTSUnavailable(format!("EdgeTTS synthesis request failed: {}", e))
-                })?;
+                })?,
+            };
 
             if cancellation.is_cancelled() {
                 return Err(VoiceError::Cancelled(
@@ -141,20 +157,25 @@ impl TTSAdapter for EdgeTtsAdapter {
                 ));
             }
 
-            // Decode MP3 payload into canonical AudioBuffer via Rodio Decoder
-            let cursor = Cursor::new(res.audio);
-            let decoder = Decoder::new(cursor).map_err(|e| {
-                VoiceError::PlaybackFailure(format!(
-                    "Failed to decode synthesized MP3 stream: {}",
-                    e
-                ))
-            })?;
+            // Offload blocking MP3 decoding onto Tokio's blocking thread pool
+            let audio_bytes = res.audio;
+            tokio::task::spawn_blocking(move || -> Result<AudioBuffer, VoiceError> {
+                let cursor = Cursor::new(audio_bytes);
+                let decoder = Decoder::new(cursor).map_err(|e| {
+                    VoiceError::PlaybackFailure(format!(
+                        "Failed to decode synthesized MP3 stream: {}",
+                        e
+                    ))
+                })?;
 
-            let sample_rate = decoder.sample_rate().get();
-            let channels = decoder.channels().get();
-            let samples: Vec<f32> = decoder.collect();
+                let sample_rate = decoder.sample_rate().get();
+                let channels = decoder.channels().get();
+                let samples: Vec<f32> = decoder.collect();
 
-            Ok(AudioBuffer::new(sample_rate, channels, samples))
+                Ok(AudioBuffer::new(sample_rate, channels, samples))
+            })
+            .await
+            .map_err(|e| VoiceError::PlaybackFailure(format!("MP3 decode task failed: {}", e)))?
         })
     }
 

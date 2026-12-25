@@ -5,7 +5,7 @@
 use super::api::{cef_string_from_str, cef_string_userfree_to_string_and_free, get_cef_api};
 use super::types::*;
 use super::{host_hwnd, log_startup, JorenCefClient};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::os::raw::c_int;
 use std::sync::{Mutex, OnceLock};
@@ -33,12 +33,48 @@ pub enum InternalRoute {
     Settings,
 }
 
+fn is_forbidden_url_scheme(url: &str) -> Option<&'static str> {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("joren://") || lower.starts_with("edith://") {
+        Some("Access to privileged or unlisted internal route is forbidden")
+    } else if lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("file:")
+    {
+        Some("Forbidden URL scheme")
+    } else {
+        None
+    }
+}
+
+fn next_tab_id() -> String {
+    static TAB_ID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TAB_ID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("tab_{}_{}", now_ms(), seq)
+}
+
+fn js_string_literal(s: &str) -> String {
+    serde_json::to_string(s)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 pub fn match_allowed_internal_route(url: &str) -> Option<InternalRoute> {
-    let trimmed = url.trim().trim_end_matches('/');
+    let trimmed = url.trim().trim_end_matches('/').to_ascii_lowercase();
     let norm = if let Some(stripped) = trimmed.strip_prefix("edith://") {
         format!("joren://{}", stripped)
     } else {
-        trimmed.to_string()
+        trimmed
     };
     match norm.as_str() {
         "joren://newtab" | "about:blank" => Some(InternalRoute::NewTab),
@@ -481,7 +517,10 @@ pub unsafe fn claim_created_browser(browser: *mut _cef_browser_t, hwnd: isize) -
         if let Some(get_host) = b.get_host {
             let host = get_host(browser);
             if !host.is_null() {
-                ensure_devtools_observer_on_host(host);
+                ensure_devtools_observer_on_host(browser as usize, host);
+                if let Some(release) = (*host).base.release {
+                    release(&mut (*host).base);
+                }
             }
         }
         emit_browser_state_snapshot();
@@ -504,6 +543,8 @@ pub unsafe fn note_closed(browser: *mut _cef_browser_t) -> bool {
         let tab = guard.closing_tabs.remove(pos);
         let stored_ptr = tab.browser;
         drop(guard);
+        cleanup_devtools_observer(stored_ptr);
+        cleanup_devtools_observer(ptr);
         release_browser(stored_ptr);
         log_startup("TAB", &format!("CEF closing tab '{}' released OnBeforeClose", tab.id));
         return true;
@@ -519,6 +560,8 @@ pub unsafe fn note_closed(browser: *mut _cef_browser_t) -> bool {
             guard.active_id = guard.tabs.last().map(|t| t.id.clone());
         }
         drop(guard);
+        cleanup_devtools_observer(stored_ptr);
+        cleanup_devtools_observer(ptr);
         release_browser(stored_ptr);
         emit_browser_state_snapshot();
         log_startup("TAB", &format!("CEF tab '{}' closed externally", tab.id));
@@ -759,12 +802,9 @@ pub fn create_tab(args: &serde_json::Value) -> Result<serde_json::Value, String>
         return Ok(tab_json(tab_ref, true, false));
     }
 
-    // Security check against privileged or unlisted internal routes
-    if url.starts_with("joren://") || url.starts_with("edith://") {
-        return Err("Access to privileged or unlisted internal route is forbidden".to_string());
-    }
-    if url.starts_with("javascript:") {
-        return Err("Javascript URLs are forbidden".to_string());
+    // Security check against privileged, unlisted, or dangerous URL schemes (case-insensitive & trimmed)
+    if let Some(reason) = is_forbidden_url_scheme(&url) {
+        return Err(reason.to_string());
     }
 
     let id2 = id.clone();
@@ -777,12 +817,17 @@ pub fn navigate_tab(args: &serde_json::Value) -> Result<serde_json::Value, Strin
     } else {
         active_or(args)?
     };
-    let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if url.is_empty() {
         return Err("browser navigation requires a url".to_string());
     }
-    if url.starts_with("javascript:") {
-        return Err("Javascript URLs are forbidden".to_string());
+    let url_lower = url.to_ascii_lowercase();
+    if url_lower.starts_with("javascript:")
+        || url_lower.starts_with("vbscript:")
+        || url_lower.starts_with("data:")
+        || url_lower.starts_with("file:")
+    {
+        return Err("Forbidden URL scheme".to_string());
     }
 
     // Check allowlisted internal route
@@ -824,9 +869,9 @@ pub fn navigate_tab(args: &serde_json::Value) -> Result<serde_json::Value, Strin
         })?;
     }
 
-    // Reject privileged or unlisted internal schemes
-    if url.starts_with("joren://") || url.starts_with("edith://") {
-        return Err("Refusing to navigate website tab to privileged or unlisted internal route".to_string());
+    // Reject privileged or unlisted internal schemes (case-insensitive & trimmed)
+    if let Some(reason) = is_forbidden_url_scheme(&url) {
+        return Err(reason.to_string());
     }
 
     // External URL navigation
@@ -960,6 +1005,7 @@ pub fn show_active(args: &serde_json::Value) -> Result<serde_json::Value, String
         guard.visible = true;
         let active = guard.active_id.clone();
         let mut shown = None;
+        let mut to_hide = Vec::new();
         for tab in guard.tabs.iter_mut() {
             let is_active = active.as_deref() == Some(tab.id.as_str());
             if is_active && bounds.width > 0 {
@@ -968,11 +1014,13 @@ pub fn show_active(args: &serde_json::Value) -> Result<serde_json::Value, String
             if is_active && !tab.is_internal {
                 shown = Some((tab.hwnd, tab.bounds));
             } else {
-                let hwnd = tab.hwnd;
-                place_hwnd(hwnd, tab.bounds, false);
+                to_hide.push((tab.hwnd, tab.bounds));
             }
         }
         drop(guard);
+        for (hwnd, rect) in to_hide {
+            place_hwnd(hwnd, rect, false);
+        }
         if let Some((hwnd, rect)) = shown {
             place_hwnd(hwnd, rect, true);
             log_startup("TAB", &format!("Showed active website tab at {}x{}", rect.width, rect.height));
@@ -984,16 +1032,20 @@ pub fn show_active(args: &serde_json::Value) -> Result<serde_json::Value, String
 pub fn set_bounds(args: &serde_json::Value) -> Result<serde_json::Value, String> {
     let bounds = bounds_from(args.get("bounds"));
     run_on_ui(move || {
-        let mut guard = state().lock().unwrap();
-        let active = guard.active_id.clone();
-        let visible = guard.visible;
-        for tab in guard.tabs.iter_mut() {
-            if active.as_deref() == Some(tab.id.as_str()) {
-                tab.bounds = bounds;
-                let hwnd = tab.hwnd;
-                let should_show = visible && !tab.is_internal;
-                place_hwnd(hwnd, bounds, should_show);
+        let mut to_place = Vec::new();
+        {
+            let mut guard = state().lock().unwrap();
+            let active = guard.active_id.clone();
+            let visible = guard.visible;
+            for tab in guard.tabs.iter_mut() {
+                if active.as_deref() == Some(tab.id.as_str()) {
+                    tab.bounds = bounds;
+                    to_place.push((tab.hwnd, bounds, visible && !tab.is_internal));
+                }
             }
+        }
+        for (hwnd, rect, should_show) in to_place {
+            place_hwnd(hwnd, rect, should_show);
         }
         Ok(serde_json::json!({ "success": true }))
     })?
@@ -1311,8 +1363,18 @@ pub fn restore_session(args: &serde_json::Value) -> Result<serde_json::Value, St
             let mut created = 0;
             for item in val {
                 if let Some(url) = item.get("url").and_then(|u| u.as_str()) {
-                    let tid = format!("tab_{}", now_ms());
-                    let u = url.to_string();
+                    let trimmed = url.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if match_allowed_internal_route(trimmed).is_none()
+                        && is_forbidden_url_scheme(trimmed).is_some()
+                    {
+                        log_startup("SECURITY", &format!("Skipping forbidden URL in restore_session: {}", trimmed));
+                        continue;
+                    }
+                    let tid = next_tab_id();
+                    let u = trimmed.to_string();
                     let _ = run_on_ui(move || create_tab_on_ui(tid, u, bounds, "profile_default".to_string()));
                     created += 1;
                 }
@@ -1623,8 +1685,28 @@ impl JorenDevToolsObserver {
 type DevToolsCallback = Box<dyn FnOnce(Result<serde_json::Value, String>) + Send>;
 static PENDING_DEVTOOLS: Mutex<Option<HashMap<i32, DevToolsCallback>>> = Mutex::new(None);
 static NEXT_DEVTOOLS_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(100);
-static REGISTERED_HOSTS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static REGISTERED_HOSTS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static GLOBAL_DEVTOOLS_OBSERVER: OnceLock<usize> = OnceLock::new();
+
+fn cleanup_devtools_observer(browser_ptr: usize) {
+    if browser_ptr == 0 {
+        return;
+    }
+    let reg_opt = {
+        let mut guard = REGISTERED_HOSTS.lock().unwrap();
+        guard.as_mut().and_then(|map| map.remove(&browser_ptr))
+    };
+    if let Some(reg_ptr) = reg_opt {
+        if reg_ptr != 0 {
+            unsafe {
+                let reg = reg_ptr as *mut _cef_registration_t;
+                if let Some(release) = (*reg).base.release {
+                    release(&mut (*reg).base);
+                }
+            }
+        }
+    }
+}
 
 fn notify_devtools_result(id: i32, success: bool, val: Option<serde_json::Value>) {
     let mut guard = PENDING_DEVTOOLS.lock().unwrap();
@@ -1646,14 +1728,13 @@ fn notify_devtools_result(id: i32, success: bool, val: Option<serde_json::Value>
     }
 }
 
-unsafe fn ensure_devtools_observer_on_host(host: *mut _cef_browser_host_t) {
-    if host.is_null() {
+unsafe fn ensure_devtools_observer_on_host(browser_ptr: usize, host: *mut _cef_browser_host_t) {
+    if browser_ptr == 0 || host.is_null() {
         return;
     }
     let mut guard = REGISTERED_HOSTS.lock().unwrap();
-    let set = guard.get_or_insert_with(HashSet::new);
-    let host_addr = host as usize;
-    if !set.contains(&host_addr) {
+    let map = guard.get_or_insert_with(HashMap::new);
+    if !map.contains_key(&browser_ptr) {
         let obs_ptr = *GLOBAL_DEVTOOLS_OBSERVER.get_or_init(|| {
             JorenDevToolsObserver::new() as usize
         }) as *mut _cef_dev_tools_message_observer_t;
@@ -1661,8 +1742,9 @@ unsafe fn ensure_devtools_observer_on_host(host: *mut _cef_browser_host_t) {
         let h = &*host;
         if let Some(add_obs) = h.add_dev_tools_message_observer {
             let reg = add_obs(host, obs_ptr);
-            let _ = reg; // Kept alive for browser host lifetime
-            set.insert(host_addr);
+            if !reg.is_null() {
+                map.insert(browser_ptr, reg as usize);
+            }
         }
     }
 }
@@ -1728,7 +1810,7 @@ pub fn send_devtools_cmd(
                 return Ok::<(), String>(());
             }
 
-            ensure_devtools_observer_on_host(host);
+            ensure_devtools_observer_on_host(ptr, host);
 
             let h = &*host;
             if let Some(send_fn) = h.send_dev_tools_message {
@@ -1739,6 +1821,9 @@ pub fn send_devtools_cmd(
                 }
             } else {
                 notify_devtools_result(msg_id, false, Some(serde_json::json!({ "message": "send_dev_tools_message not available" })));
+            }
+            if let Some(release) = (*host).base.release {
+                release(&mut (*host).base);
             }
         }
         Ok::<(), String>(())
@@ -2037,12 +2122,16 @@ pub fn click_element(args: &serde_json::Value) -> Result<serde_json::Value, Stri
     if element_id.is_empty() {
         return Err("click_element requires elementId".to_string());
     }
-    let escaped = element_id.replace('\\', "\\\\").replace('\'', "\\'");
+    let eid_json = js_string_literal(element_id);
     let script = format!(
         r#"(function(){{
+            var q = {eid_json};
             var t = null;
-            try {{ t = document.querySelector('{escaped}'); }} catch(e) {{}}
-            if (!t) {{ t = document.querySelector('[data-joren-eid="{escaped}"]') || document.getElementById('{escaped}'); }}
+            try {{ t = document.querySelector(q); }} catch(e) {{}}
+            if (!t) {{
+                var esc = (window.CSS && CSS.escape) ? CSS.escape(q) : q.replace(/"/g, '\\"');
+                t = document.querySelector('[data-joren-eid="' + esc + '"]') || document.getElementById(q);
+            }}
             if (!t) return {{ found: false }};
             t.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
             t.focus();
@@ -2050,9 +2139,8 @@ pub fn click_element(args: &serde_json::Value) -> Result<serde_json::Value, Stri
             return {{ found: true }};
         }})()"#
     );
-    let res = eval_script(&id, &script);
-    match res {
-        Ok(v) if v.get("found").and_then(|f| f.as_bool()) == Some(false) => {
+    match eval_script(&id, &script)? {
+        v if v.get("found").and_then(|f| f.as_bool()) == Some(false) => {
             Err(format!("Element '{}' not found in tab '{}'", element_id, id))
         }
         _ => {
@@ -2076,16 +2164,21 @@ pub fn type_element(args: &serde_json::Value) -> Result<serde_json::Value, Strin
     }
     let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let clear_first = args.get("clearFirst").and_then(|v| v.as_bool()).unwrap_or(true);
-    let escaped_id = element_id.replace('\\', "\\\\").replace('\'', "\\'");
-    let escaped_text = text.replace('\\', "\\\\").replace('\'', "\\'");
+    let eid_json = js_string_literal(element_id);
+    let text_json = js_string_literal(text);
     let script = format!(
         r#"(function(){{
+            var q = {eid_json};
+            var txt = {text_json};
             var t = null;
-            try {{ t = document.querySelector('{escaped_id}'); }} catch(e) {{}}
-            if (!t) {{ t = document.querySelector('[data-joren-eid="{escaped_id}"]') || document.getElementById('{escaped_id}'); }}
+            try {{ t = document.querySelector(q); }} catch(e) {{}}
+            if (!t) {{
+                var esc = (window.CSS && CSS.escape) ? CSS.escape(q) : q.replace(/"/g, '\\"');
+                t = document.querySelector('[data-joren-eid="' + esc + '"]') || document.getElementById(q);
+            }}
             if (!t) return {{ found: false }};
             t.focus();
-            var nextVal = {clear_flag} ? '{escaped_text}' : ((t.value || '') + '{escaped_text}');
+            var nextVal = {clear_flag} ? txt : ((t.value || '') + txt);
             try {{
                 var proto = t.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
                 var setter = Object.getOwnPropertyDescriptor(proto, 'value');
@@ -2097,9 +2190,8 @@ pub fn type_element(args: &serde_json::Value) -> Result<serde_json::Value, Strin
         }})()"#,
         clear_flag = if clear_first { "true" } else { "false" }
     );
-    let res = eval_script(&id, &script);
-    match res {
-        Ok(v) if v.get("found").and_then(|f| f.as_bool()) == Some(false) => {
+    match eval_script(&id, &script)? {
+        v if v.get("found").and_then(|f| f.as_bool()) == Some(false) => {
             Err(format!("Element '{}' not found in tab '{}'", element_id, id))
         }
         _ => {
@@ -2122,22 +2214,25 @@ pub fn select_option(args: &serde_json::Value) -> Result<serde_json::Value, Stri
         return Err("select_option requires elementId".to_string());
     }
     let value = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
-    let escaped_id = element_id.replace('\\', "\\\\").replace('\'', "\\'");
-    let escaped_value = value.replace('\\', "\\\\").replace('\'', "\\'");
+    let eid_json = js_string_literal(element_id);
+    let val_json = js_string_literal(value);
     let script = format!(
         r#"(function(){{
+            var q = {eid_json};
             var t = null;
-            try {{ t = document.querySelector('{escaped_id}'); }} catch(e) {{}}
-            if (!t) {{ t = document.querySelector('[data-joren-eid="{escaped_id}"]') || document.getElementById('{escaped_id}'); }}
+            try {{ t = document.querySelector(q); }} catch(e) {{}}
+            if (!t) {{
+                var esc = (window.CSS && CSS.escape) ? CSS.escape(q) : q.replace(/"/g, '\\"');
+                t = document.querySelector('[data-joren-eid="' + esc + '"]') || document.getElementById(q);
+            }}
             if (!t) return {{ found: false }};
-            t.value = '{escaped_value}';
+            t.value = {val_json};
             t.dispatchEvent(new Event('change', {{ bubbles: true }}));
             return {{ found: true }};
         }})()"#
     );
-    let res = eval_script(&id, &script);
-    match res {
-        Ok(v) if v.get("found").and_then(|f| f.as_bool()) == Some(false) => {
+    match eval_script(&id, &script)? {
+        v if v.get("found").and_then(|f| f.as_bool()) == Some(false) => {
             Err(format!("Element '{}' not found in tab '{}'", element_id, id))
         }
         _ => {
@@ -2159,20 +2254,23 @@ pub fn focus_element(args: &serde_json::Value) -> Result<serde_json::Value, Stri
     if element_id.is_empty() {
         return Err("focus_element requires elementId".to_string());
     }
-    let escaped = element_id.replace('\\', "\\\\").replace('\'', "\\'");
+    let eid_json = js_string_literal(element_id);
     let script = format!(
         r#"(function(){{
+            var q = {eid_json};
             var t = null;
-            try {{ t = document.querySelector('{escaped}'); }} catch(e) {{}}
-            if (!t) {{ t = document.querySelector('[data-joren-eid="{escaped}"]') || document.getElementById('{escaped}'); }}
+            try {{ t = document.querySelector(q); }} catch(e) {{}}
+            if (!t) {{
+                var esc = (window.CSS && CSS.escape) ? CSS.escape(q) : q.replace(/"/g, '\\"');
+                t = document.querySelector('[data-joren-eid="' + esc + '"]') || document.getElementById(q);
+            }}
             if (!t) return {{ found: false }};
             t.focus();
             return {{ found: true }};
         }})()"#
     );
-    let res = eval_script(&id, &script);
-    match res {
-        Ok(v) if v.get("found").and_then(|f| f.as_bool()) == Some(false) => {
+    match eval_script(&id, &script)? {
+        v if v.get("found").and_then(|f| f.as_bool()) == Some(false) => {
             Err(format!("Element '{}' not found in tab '{}'", element_id, id))
         }
         _ => {
@@ -2263,10 +2361,10 @@ pub fn press_key(args: &serde_json::Value) -> Result<serde_json::Value, String> 
             }
         }
     });
-    let escaped = key.replace('\\', "\\\\").replace('\'', "\\'");
+    let key_json = js_string_literal(key);
     let _ = run_script(
         args,
-        format!("document.activeElement&&document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{{key:'{escaped}',bubbles:true}}));"),
+        format!("document.activeElement&&document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{{key:{key_json},bubbles:true}}));"),
     );
     Ok(serde_json::json!({
         "success": true,
@@ -2284,44 +2382,56 @@ pub fn wait_for_condition(args: &serde_json::Value) -> Result<serde_json::Value,
     let timeout_ms = args.get("timeout_ms").or_else(|| args.get("timeout")).and_then(|v| v.as_u64()).unwrap_or(5000);
 
     let start = std::time::Instant::now();
-    let escaped_target = target.replace('\\', "\\\\").replace('\'', "\\'");
+    let target_json = js_string_literal(target);
 
     let check_script = match condition {
         "element_text" => {
             let sel = args.get("selector").or_else(|| args.get("target")).and_then(|v| v.as_str()).unwrap_or("");
             let exp = args.get("expected_text").or_else(|| args.get("expected")).and_then(|v| v.as_str()).unwrap_or("");
-            let esc_sel = sel.replace('\\', "\\\\").replace('\'', "\\'");
-            let esc_exp = exp.replace('\\', "\\\\").replace('\'', "\\'");
+            let sel_json = js_string_literal(sel);
+            let exp_json = js_string_literal(exp);
             format!(
                 r#"(function() {{
+                    var q = {sel_json};
                     var el = null;
-                    try {{ el = document.querySelector('{esc_sel}'); }} catch(e) {{}}
-                    if (!el) {{ el = document.querySelector('[data-joren-eid="{esc_sel}"]') || document.getElementById('{esc_sel}'); }}
+                    try {{ el = document.querySelector(q); }} catch(e) {{}}
+                    if (!el) {{
+                        var esc = (window.CSS && CSS.escape) ? CSS.escape(q) : q.replace(/"/g, '\\"');
+                        el = document.querySelector('[data-joren-eid="' + esc + '"]') || document.getElementById(q);
+                    }}
                     if (!el) return false;
-                    return (el.innerText || el.value || '').includes('{esc_exp}');
+                    return (el.innerText || el.value || '').includes({exp_json});
                 }})()"#
             )
         },
         "element_exists" => format!(
             r#"(function() {{
+                var q = {target_json};
                 var el = null;
-                try {{ el = document.querySelector('{escaped_target}'); }} catch(e) {{}}
-                if (!el) {{ el = document.querySelector('[data-joren-eid="{escaped_target}"]') || document.getElementById('{escaped_target}'); }}
+                try {{ el = document.querySelector(q); }} catch(e) {{}}
+                if (!el) {{
+                    var esc = (window.CSS && CSS.escape) ? CSS.escape(q) : q.replace(/"/g, '\\"');
+                    el = document.querySelector('[data-joren-eid="' + esc + '"]') || document.getElementById(q);
+                }}
                 return !!el;
             }})()"#
         ),
         "element_visible" => format!(
             r#"(function() {{
+                var q = {target_json};
                 var el = null;
-                try {{ el = document.querySelector('{escaped_target}'); }} catch(e) {{}}
-                if (!el) {{ el = document.querySelector('[data-joren-eid="{escaped_target}"]') || document.getElementById('{escaped_target}'); }}
+                try {{ el = document.querySelector(q); }} catch(e) {{}}
+                if (!el) {{
+                    var esc = (window.CSS && CSS.escape) ? CSS.escape(q) : q.replace(/"/g, '\\"');
+                    el = document.querySelector('[data-joren-eid="' + esc + '"]') || document.getElementById(q);
+                }}
                 if (!el) return false;
                 var r = el.getBoundingClientRect();
                 return r.width > 0 && r.height > 0;
             }})()"#
         ),
-        "url_contains" => format!("window.location.href.includes('{escaped_target}')"),
-        "url_matches" => format!("window.location.href === '{escaped_target}'"),
+        "url_contains" => format!("window.location.href.includes({target_json})"),
+        "url_matches" => format!("window.location.href === {target_json}"),
         _ => "document.readyState === 'complete'".to_string(),
     };
 
@@ -2382,13 +2492,7 @@ pub fn screenshot_tab(args: &serde_json::Value) -> Result<serde_json::Value, Str
         }
     }
 
-    // 3. Fallback placeholder if tab is empty / unrendered
-    Ok(serde_json::json!({
-        "tab_id": id,
-        "data_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-        "width": 1,
-        "height": 1,
-    }))
+    Err(format!("Failed to capture screenshot for tab '{}'", id))
 }
 
 pub fn zoom_set(args: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -2448,10 +2552,10 @@ pub fn find_in_page(args: &serde_json::Value) -> Result<serde_json::Value, Strin
     let query = args.get("query").or_else(|| args.get("text")).and_then(|v| v.as_str()).unwrap_or("");
     let forward = args.get("forward").and_then(|v| v.as_bool()).unwrap_or(true);
     let case_sensitive = args.get("caseSensitive").and_then(|v| v.as_bool()).unwrap_or(false);
-    let escaped = query.replace('\\', "\\\\").replace('\'', "\\'");
+    let query_json = js_string_literal(query);
     let script = format!(
         r#"(function(){{
-            var q='{escaped}'; if(!q) return {{match_found:false,matches_count:0,active_match_ordinal:0}};
+            var q={query_json}; if(!q) return {{match_found:false,matches_count:0,active_match_ordinal:0}};
             var bodyText = document.body ? (document.body.innerText || '') : '';
             var flags = {cs} ? 'g' : 'gi';
             var rx = new RegExp(q.replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&'), flags);
@@ -2494,7 +2598,9 @@ pub fn save_page_html(args: &serde_json::Value) -> Result<serde_json::Value, Str
     }
     let guard = state().lock().unwrap();
     let tab = guard.tabs.iter().find(|t| t.id == id).ok_or("Tab not found")?;
-    let html = format!("<!DOCTYPE html><html><head><title>{}</title></head><body><h1>{}</h1><p>{}</p></body></html>", tab.title, tab.title, tab.url);
+    let safe_title = html_escape(&tab.title);
+    let safe_url = html_escape(&tab.url);
+    let html = format!("<!DOCTYPE html><html><head><title>{}</title></head><body><h1>{}</h1><p>{}</p></body></html>", safe_title, safe_title, safe_url);
     Ok(serde_json::Value::String(html))
 }
 
@@ -2503,24 +2609,34 @@ pub fn open_link_tab(args: &serde_json::Value) -> Result<serde_json::Value, Stri
         .get("url")
         .and_then(|v| v.as_str())
         .unwrap_or("https://example.com")
+        .trim()
         .to_string();
+    if url.is_empty() {
+        return Err("open_link_tab requires a non-empty url".to_string());
+    }
+    if match_allowed_internal_route(&url).is_none() {
+        if let Some(reason) = is_forbidden_url_scheme(&url) {
+            return Err(reason.to_string());
+        }
+    }
     let bounds = bounds_from(args.get("bounds"));
-    let new_id = format!("tab_{}", now_ms());
+    let new_id = next_tab_id();
     run_on_ui(move || create_tab_on_ui(new_id, url, bounds, "profile_default".to_string()))?
 }
 
 pub fn reader_extract(args: &serde_json::Value) -> Result<serde_json::Value, String> {
     let id = active_or(args)?;
     let script = r#"(function(){
+        function escHtml(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
         var title = document.title || '';
         var article = document.querySelector('article, main, [role="main"]') || document.body;
         var text = article ? (article.innerText || '').trim() : '';
         var paras = Array.from((article || document).querySelectorAll('h1,h2,h3,p,li')).map(function(el){
             var tag = el.tagName.toLowerCase();
             var content = (el.innerText || '').trim();
-            return content ? '<' + tag + '>' + content.replace(/</g,'&lt;') + '</' + tag + '>' : '';
+            return content ? '<' + tag + '>' + escHtml(content) + '</' + tag + '>' : '';
         }).filter(Boolean).slice(0, 120).join('');
-        return { title: title, content_html: paras || ('<p>' + text.slice(0, 8000) + '</p>'), text_content: text.slice(0, 20000), length: text.length };
+        return { title: title, content_html: paras || ('<p>' + escHtml(text.slice(0, 8000)) + '</p>'), text_content: text.slice(0, 20000), length: text.length };
     })()"#;
     if let Ok(res) = eval_script(&id, script) {
         let title = res.get("title").and_then(|v| v.as_str()).unwrap_or("Reader Article").to_string();
@@ -2538,11 +2654,12 @@ pub fn reader_extract(args: &serde_json::Value) -> Result<serde_json::Value, Str
     }
     let guard = state().lock().unwrap();
     let tab = guard.tabs.iter().find(|t| t.id == id).ok_or("Tab not found")?;
+    let safe_url_html = format!("<p>{}</p>", html_escape(&tab.url));
     Ok(serde_json::json!({
         "title": if tab.title.is_empty() { "Reader Article" } else { &tab.title },
         "byline": "Joren Reader",
-        "content": format!("<p>{}</p>", tab.url),
-        "content_html": format!("<p>{}</p>", tab.url),
+        "content": safe_url_html,
+        "content_html": safe_url_html,
         "text_content": tab.url.clone(),
         "length": tab.url.len()
     }))
@@ -2912,8 +3029,11 @@ pub fn execute_playwright_op(
         }
 
         "get_storage" => {
-            let kind = args.get("storage_type").and_then(|v| v.as_str()).unwrap_or("local");
-            let obj = if kind == "session" { "sessionStorage" } else { "localStorage" };
+            let (kind, obj) = match args.get("storage_type").and_then(|v| v.as_str()).unwrap_or("local") {
+                "local" => ("local", "localStorage"),
+                "session" => ("session", "sessionStorage"),
+                other => return Err(format!("Unsupported storage_type '{}'; expected 'local' or 'session'", other)),
+            };
             let script = format!(
                 "(function(){{ var s = window.{obj}; var out = {{}}; for (var i=0;i<s.length;i++){{ var k=s.key(i); out[k]=s.getItem(k); }} return {{ storage_type: '{kind}', entries: out }}; }})()",
                 obj = obj,
@@ -2923,12 +3043,15 @@ pub fn execute_playwright_op(
         }
 
         "set_storage" => {
-            let kind = args.get("storage_type").and_then(|v| v.as_str()).unwrap_or("local");
+            let obj = match args.get("storage_type").and_then(|v| v.as_str()).unwrap_or("local") {
+                "local" => "localStorage",
+                "session" => "sessionStorage",
+                other => return Err(format!("Unsupported storage_type '{}'; expected 'local' or 'session'", other)),
+            };
             let key = args.get("key").and_then(|v| v.as_str()).ok_or("Missing 'key'")?;
             let value = args.get("value").and_then(|v| v.as_str()).ok_or("Missing 'value'")?;
-            let obj = if kind == "session" { "sessionStorage" } else { "localStorage" };
-            let kj = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
-            let vj = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+            let kj = js_string_literal(key);
+            let vj = js_string_literal(value);
             let script = format!(
                 "(function(){{ window.{obj}.setItem({kj}, {vj}); return {{ success: true }}; }})()",
                 obj = obj,
@@ -2939,8 +3062,11 @@ pub fn execute_playwright_op(
         }
 
         "clear_storage" => {
-            let kind = args.get("storage_type").and_then(|v| v.as_str()).unwrap_or("local");
-            let obj = if kind == "session" { "sessionStorage" } else { "localStorage" };
+            let obj = match args.get("storage_type").and_then(|v| v.as_str()).unwrap_or("local") {
+                "local" => "localStorage",
+                "session" => "sessionStorage",
+                other => return Err(format!("Unsupported storage_type '{}'; expected 'local' or 'session'", other)),
+            };
             let script = format!("(function(){{ window.{}.clear(); return {{ success: true, cleared: true }}; }})()", obj);
             eval_script(&tid, &script)
         }

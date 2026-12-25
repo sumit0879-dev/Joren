@@ -59,22 +59,7 @@ pub fn scrub_url(raw_url: &str) -> String {
 
 /// Redacts API keys, passwords, and bearer tokens from free-form text strings.
 pub fn scrub_sensitive_text(text: &str) -> String {
-    let mut result = text.to_string();
-    // Common API key prefixes
-    let patterns = [
-        "gsk_", "AIzaSy", "sk-proj-", "sk-ant-", "Bearer ", "bearer ",
-    ];
-    for pattern in patterns {
-        if let Some(pos) = result.find(pattern) {
-            let end = result[pos..]
-                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '&')
-                .map(|p| pos + p)
-                .unwrap_or(result.len());
-            let redacted_segment = format!("{}[REDACTED]", pattern);
-            result.replace_range(pos..end, &redacted_segment);
-        }
-    }
-    result
+    crate::policy::audit::redact_sensitive_text(text)
 }
 
 /// Compact high-level summary of live runtime status.
