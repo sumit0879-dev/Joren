@@ -757,7 +757,7 @@ pub async fn realtime_voice_start(
         "gemini" => std::sync::Arc::new(
             voice::realtime::gemini_live::GeminiLiveAdapter::connect(
                 api_key,
-                resolved_model,
+                resolved_model.clone(),
                 system_prompt,
                 tools_list,
             )
@@ -767,7 +767,7 @@ pub async fn realtime_voice_start(
         "openai" => std::sync::Arc::new(
             voice::realtime::openai_realtime::OpenAIRealtimeAdapter::connect_openai(
                 api_key,
-                resolved_model,
+                resolved_model.clone(),
                 system_prompt,
                 tools_list,
             )
@@ -777,7 +777,7 @@ pub async fn realtime_voice_start(
         "openrouter" => std::sync::Arc::new(
             voice::realtime::openai_realtime::OpenAIRealtimeAdapter::connect_openrouter(
                 api_key,
-                resolved_model,
+                resolved_model.clone(),
                 system_prompt,
                 tools_list,
             )

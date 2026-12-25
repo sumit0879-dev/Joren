@@ -859,7 +859,7 @@ async fn execute_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value
             let tid_clone = task_id.clone();
             tokio::spawn(async move {
                 let router = match app_clone.try_state::<crate::tools::ToolRouter>() {
-                    Some(r) => r.inner().clone(),
+                    Some(r) => (*r).clone(),
                     None => return,
                 };
                 let req = crate::tools::ToolRequest::new(

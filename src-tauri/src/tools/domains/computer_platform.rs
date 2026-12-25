@@ -526,6 +526,66 @@ unsafe extern "system" fn enum_windows_callback(hwnd: isize, lparam: isize) -> i
 }
 
 #[cfg(target_os = "windows")]
+impl WindowsPlatformAdapter {
+    fn send_mouse_input(dx: i32, dy: i32, mouse_data: u32, dw_flags: u32) {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            u: INPUT_UNION {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouse_data,
+                    dw_flags,
+                    time: 0,
+                    dw_extra_info: crate::uia::hooks::EVENT_TAG,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn send_vk_input(vk: u16, key_up: bool) {
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            u: INPUT_UNION {
+                ki: KEYBDINPUT {
+                    w_vk: vk,
+                    w_scan: 0,
+                    dw_flags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dw_extra_info: crate::uia::hooks::EVENT_TAG,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn send_shift_enter() {
+        // Shift+Enter inserts a newline inside browsers/chats without submitting
+        Self::send_vk_input(0x10, false); // VK_SHIFT down
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        Self::send_vk_input(0x0D, false); // VK_RETURN down
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        Self::send_vk_input(0x0D, true); // VK_RETURN up
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        Self::send_vk_input(0x10, true); // VK_SHIFT up
+    }
+
+    fn get_cursor_home() -> Option<POINT> {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            Some(pt)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl ComputerPlatform for WindowsPlatformAdapter {
     fn observe_screen(&self) -> Result<PlatformScreenMetrics, String> {
         let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
@@ -702,63 +762,6 @@ impl ComputerPlatform for WindowsPlatformAdapter {
             Ok(true)
         } else {
             Ok(false)
-        }
-    }
-
-    fn send_mouse_input(dx: i32, dy: i32, mouse_data: u32, dw_flags: u32) {
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            u: INPUT_UNION {
-                mi: MOUSEINPUT {
-                    dx,
-                    dy,
-                    mouse_data,
-                    dw_flags,
-                    time: 0,
-                    dw_extra_info: crate::uia::hooks::EVENT_TAG,
-                },
-            },
-        };
-        unsafe {
-            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-        }
-    }
-
-    fn send_vk_input(vk: u16, key_up: bool) {
-        let input = INPUT {
-            r#type: INPUT_KEYBOARD,
-            u: INPUT_UNION {
-                ki: KEYBDINPUT {
-                    w_vk: vk,
-                    w_scan: 0,
-                    dw_flags: if key_up { KEYEVENTF_KEYUP } else { 0 },
-                    time: 0,
-                    dw_extra_info: crate::uia::hooks::EVENT_TAG,
-                },
-            },
-        };
-        unsafe {
-            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-        }
-    }
-
-    fn send_shift_enter() {
-        // Shift+Enter inserts a newline inside browsers/chats without submitting
-        Self::send_vk_input(0x10, false); // VK_SHIFT down
-        std::thread::sleep(std::time::Duration::from_millis(8));
-        Self::send_vk_input(0x0D, false); // VK_RETURN down
-        std::thread::sleep(std::time::Duration::from_millis(12));
-        Self::send_vk_input(0x0D, true); // VK_RETURN up
-        std::thread::sleep(std::time::Duration::from_millis(8));
-        Self::send_vk_input(0x10, true); // VK_SHIFT up
-    }
-
-    fn get_cursor_home() -> Option<POINT> {
-        let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt) } != 0 {
-            Some(pt)
-        } else {
-            None
         }
     }
 
