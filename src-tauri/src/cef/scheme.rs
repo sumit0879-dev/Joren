@@ -246,8 +246,8 @@ impl JorenSchemeHandlerFactory {
 
     unsafe extern "C" fn create(
         _self: *mut _cef_scheme_handler_factory_t,
-        _browser: *mut _cef_browser_t,
-        _frame: *mut _cef_frame_t,
+        browser: *mut _cef_browser_t,
+        frame: *mut _cef_frame_t,
         _scheme_name: *const _cef_string_utf16_t,
         request: *mut _cef_request_t,
     ) -> *mut _cef_resource_handler_t {
@@ -285,44 +285,69 @@ impl JorenSchemeHandlerFactory {
             return JorenResourceHandler::new(b"Forbidden".to_vec(), "text/plain".to_string(), 403);
         }
 
-        let origin_allowed = if let Some(get_header) = req.get_header_by_name {
-            let origin_name = cef_string_from_str("Origin");
-            let origin_ptr = get_header(request, &origin_name);
-            let origin = cef_string_userfree_to_string_and_free(origin_ptr);
-            let referer_name = cef_string_from_str("Referer");
-            let referer_ptr = get_header(request, &referer_name);
-            let referer = cef_string_userfree_to_string_and_free(referer_ptr);
-            let sfs_name = cef_string_from_str("Sec-Fetch-Site");
-            let sfs_ptr = get_header(request, &sfs_name);
-            let sfs = cef_string_userfree_to_string_and_free(sfs_ptr);
-
-            let referer_is_app = parse_joren_url(&referer)
-                .map(|p| p.host == "app")
-                .unwrap_or(false);
-
-            let allowed = if origin == "joren://app" {
-                true
-            } else if origin.eq_ignore_ascii_case("null") {
-                // Chromium sends Origin: null for some custom-scheme same-origin fetches.
-                // Only permit when Referer is joren://app or Sec-Fetch-Site is same-origin.
-                referer_is_app || sfs.eq_ignore_ascii_case("same-origin")
-            } else if origin.is_empty() {
-                referer.is_empty() || referer_is_app
+        // Unforgeable host-side IPC origin check:
+        // On custom schemes, Chromium may send Origin: null with empty Referer/Sec-Fetch-Site.
+        // Restrict /api/invoke and OPTIONS preflight strictly to the main UI browser's main frame
+        // loaded at joren://app, and still reject any explicit foreign Origin header.
+        let origin_allowed = {
+            let is_main_shell_browser =
+                !browser.is_null() && crate::cef::is_main_browser(browser);
+            let is_main_app_frame = if !frame.is_null() {
+                let f = frame.as_ref().unwrap();
+                let is_main_f = f.is_main.map(|cb| cb(frame) != 0).unwrap_or(false);
+                let f_url = if let Some(get_url) = f.get_url {
+                    let raw = get_url(frame);
+                    cef_string_userfree_to_string_and_free(raw)
+                } else {
+                    String::new()
+                };
+                let frame_is_app = parse_joren_url(&f_url)
+                    .map(|p| p.host == "app")
+                    .unwrap_or(false);
+                is_main_f && frame_is_app
             } else {
                 false
             };
-            if !allowed {
+
+            let header_ok = if let Some(get_header) = req.get_header_by_name {
+                let origin_name = cef_string_from_str("Origin");
+                let origin_ptr = get_header(request, &origin_name);
+                let origin = cef_string_userfree_to_string_and_free(origin_ptr);
+                let referer_name = cef_string_from_str("Referer");
+                let referer_ptr = get_header(request, &referer_name);
+                let referer = cef_string_userfree_to_string_and_free(referer_ptr);
+                let referer_ok = referer.is_empty()
+                    || parse_joren_url(&referer)
+                        .map(|p| p.host == "app")
+                        .unwrap_or(false);
+                let origin_ok = origin.is_empty()
+                    || origin == "joren://app"
+                    || origin.eq_ignore_ascii_case("null");
+                if !(origin_ok && referer_ok) {
+                    crate::cef::log_startup(
+                        "SECURITY",
+                        &format!(
+                            "Disallowed IPC header origin='{}' referer='{}'",
+                            origin, referer
+                        ),
+                    );
+                }
+                origin_ok && referer_ok
+            } else {
+                true
+            };
+
+            let allowed = is_main_shell_browser && is_main_app_frame && header_ok;
+            if !allowed && (parsed.path == "/api/invoke" || method.eq_ignore_ascii_case("OPTIONS")) {
                 crate::cef::log_startup(
                     "SECURITY",
                     &format!(
-                        "Disallowed IPC origin='{}' referer='{}' sec-fetch-site='{}'",
-                        origin, referer, sfs
+                        "Rejecting IPC: main_browser={} main_app_frame={} header_ok={}",
+                        is_main_shell_browser, is_main_app_frame, header_ok
                     ),
                 );
             }
             allowed
-        } else {
-            true
         };
 
         if method.eq_ignore_ascii_case("OPTIONS") {
