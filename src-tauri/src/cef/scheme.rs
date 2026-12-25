@@ -289,17 +289,38 @@ impl JorenSchemeHandlerFactory {
             let origin_name = cef_string_from_str("Origin");
             let origin_ptr = get_header(request, &origin_name);
             let origin = cef_string_userfree_to_string_and_free(origin_ptr);
-            if !origin.is_empty() {
-                origin == "joren://app"
+            let referer_name = cef_string_from_str("Referer");
+            let referer_ptr = get_header(request, &referer_name);
+            let referer = cef_string_userfree_to_string_and_free(referer_ptr);
+            let sfs_name = cef_string_from_str("Sec-Fetch-Site");
+            let sfs_ptr = get_header(request, &sfs_name);
+            let sfs = cef_string_userfree_to_string_and_free(sfs_ptr);
+
+            let referer_is_app = parse_joren_url(&referer)
+                .map(|p| p.host == "app")
+                .unwrap_or(false);
+
+            let allowed = if origin == "joren://app" {
+                true
+            } else if origin.eq_ignore_ascii_case("null") {
+                // Chromium sends Origin: null for some custom-scheme same-origin fetches.
+                // Only permit when Referer is joren://app or Sec-Fetch-Site is same-origin.
+                referer_is_app || sfs.eq_ignore_ascii_case("same-origin")
+            } else if origin.is_empty() {
+                referer.is_empty() || referer_is_app
             } else {
-                let referer_name = cef_string_from_str("Referer");
-                let referer_ptr = get_header(request, &referer_name);
-                let referer = cef_string_userfree_to_string_and_free(referer_ptr);
-                referer.is_empty()
-                    || parse_joren_url(&referer)
-                        .map(|p| p.host == "app")
-                        .unwrap_or(false)
+                false
+            };
+            if !allowed {
+                crate::cef::log_startup(
+                    "SECURITY",
+                    &format!(
+                        "Disallowed IPC origin='{}' referer='{}' sec-fetch-site='{}'",
+                        origin, referer, sfs
+                    ),
+                );
             }
+            allowed
         } else {
             true
         };

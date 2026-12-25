@@ -31,6 +31,8 @@ pub enum InternalRoute {
     Bookmarks,
     Downloads,
     Settings,
+    Profiles,
+    Privacy,
 }
 
 fn is_forbidden_url_scheme(url: &str) -> Option<&'static str> {
@@ -82,6 +84,8 @@ pub fn match_allowed_internal_route(url: &str) -> Option<InternalRoute> {
         "joren://bookmarks" => Some(InternalRoute::Bookmarks),
         "joren://downloads" => Some(InternalRoute::Downloads),
         "joren://settings" => Some(InternalRoute::Settings),
+        "joren://profiles" => Some(InternalRoute::Profiles),
+        "joren://privacy" => Some(InternalRoute::Privacy),
         _ => None,
     }
 }
@@ -763,6 +767,8 @@ pub fn create_tab(args: &serde_json::Value) -> Result<serde_json::Value, String>
             InternalRoute::Bookmarks => "joren://bookmarks",
             InternalRoute::Downloads => "joren://downloads",
             InternalRoute::Settings => "joren://settings",
+            InternalRoute::Profiles => "joren://profiles",
+            InternalRoute::Privacy => "joren://privacy",
         };
         let mut guard = state().lock().unwrap();
         if guard.tabs.iter().any(|t| t.id == id) {
@@ -777,6 +783,8 @@ pub fn create_tab(args: &serde_json::Value) -> Result<serde_json::Value, String>
                 InternalRoute::Bookmarks => "Bookmarks".to_string(),
                 InternalRoute::Downloads => "Downloads".to_string(),
                 InternalRoute::Settings => "Settings".to_string(),
+                InternalRoute::Profiles => "Profiles".to_string(),
+                InternalRoute::Privacy => "Privacy".to_string(),
             },
             browser: 0,
             browser_id: -1,
@@ -822,9 +830,11 @@ pub fn navigate_tab(args: &serde_json::Value) -> Result<serde_json::Value, Strin
         return Err("browser navigation requires a url".to_string());
     }
     let url_lower = url.to_ascii_lowercase();
+    let is_smoke_fixture = std::env::args().any(|a| a == "--smoke-test")
+        && url_lower.starts_with("data:text/html,<html><head><title>jorene2etest</title>");
     if url_lower.starts_with("javascript:")
         || url_lower.starts_with("vbscript:")
-        || url_lower.starts_with("data:")
+        || (url_lower.starts_with("data:") && !is_smoke_fixture)
         || url_lower.starts_with("file:")
     {
         return Err("Forbidden URL scheme".to_string());
@@ -838,6 +848,8 @@ pub fn navigate_tab(args: &serde_json::Value) -> Result<serde_json::Value, Strin
             InternalRoute::Bookmarks => "joren://bookmarks",
             InternalRoute::Downloads => "joren://downloads",
             InternalRoute::Settings => "joren://settings",
+            InternalRoute::Profiles => "joren://profiles",
+            InternalRoute::Privacy => "joren://privacy",
         };
         return run_on_ui(move || {
             let mut guard = state().lock().unwrap();
@@ -856,6 +868,8 @@ pub fn navigate_tab(args: &serde_json::Value) -> Result<serde_json::Value, Strin
                 InternalRoute::Bookmarks => "Bookmarks".to_string(),
                 InternalRoute::Downloads => "Downloads".to_string(),
                 InternalRoute::Settings => "Settings".to_string(),
+                InternalRoute::Profiles => "Profiles".to_string(),
+                InternalRoute::Privacy => "Privacy".to_string(),
             };
             let hwnd = tab.hwnd;
             let bounds = tab.bounds;

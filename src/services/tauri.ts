@@ -82,11 +82,12 @@ export async function invoke<T = any>(
 
       if (!res.ok) {
         let errDetail = '';
+        const rawText = await res.text();
         try {
-          const errJson = await res.json();
+          const errJson = JSON.parse(rawText);
           errDetail = errJson.error || JSON.stringify(errJson);
         } catch {
-          errDetail = await res.text();
+          errDetail = rawText;
         }
         throw new Error(`Command '${cmd}' failed (${res.status}): ${errDetail || res.statusText}`);
       }

@@ -283,6 +283,22 @@ impl PolicyEngine {
                 decision.policy_code,
                 decision.reason,
             )
+        } else if domain_lower == "application" {
+            if !constraints.allow_external_services {
+                (
+                    RiskLevel::High,
+                    PolicyOutcome::Blocked,
+                    "EXTERNAL_SERVICES_DISABLED".to_string(),
+                    "External services are disabled in policy configuration.".to_string(),
+                )
+            } else {
+                (
+                    RiskLevel::Low,
+                    PolicyOutcome::Allow,
+                    "POLICY_ALLOW".to_string(),
+                    "Application domain action allowed under active policy constraints.".to_string(),
+                )
+            }
         } else {
             // Unknown domain: fail-closed
             if !constraints.allow_external_services {
