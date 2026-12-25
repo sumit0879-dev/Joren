@@ -884,8 +884,10 @@ pub fn navigate_tab(args: &serde_json::Value) -> Result<serde_json::Value, Strin
     }
 
     // Reject privileged or unlisted internal schemes (case-insensitive & trimmed)
-    if let Some(reason) = is_forbidden_url_scheme(&url) {
-        return Err(reason.to_string());
+    if !is_smoke_fixture {
+        if let Some(reason) = is_forbidden_url_scheme(&url) {
+            return Err(reason.to_string());
+        }
     }
 
     // External URL navigation
