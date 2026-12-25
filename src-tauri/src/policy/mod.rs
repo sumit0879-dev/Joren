@@ -4,6 +4,7 @@ pub mod audit;
 pub mod context;
 pub mod decision;
 pub mod engine;
+pub mod risk_floor;
 pub mod types;
 
 #[cfg(test)]
@@ -15,4 +16,5 @@ pub use audit::{AuditRecord, SecurityAuditTrail};
 pub use context::{ActionSource, PolicyContext, SecurityMode};
 pub use decision::PolicyDecision;
 pub use engine::PolicyEngine;
+pub use risk_floor::{classify_local_risk, needs_hand, RiskFloorResult, RISK_PRECEDENCE};
 pub use types::{ActionRequest, ActionTarget, PolicyConstraints, PolicyOutcome, RiskLevel};

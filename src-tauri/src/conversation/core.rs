@@ -132,10 +132,10 @@ impl ConversationCore {
         let stream_id = StreamId::new();
 
         let model_selection = ModelSelection {
-            provider_id: req.provider_id.unwrap_or_else(|| "groq".to_string()),
+            provider_id: req.provider_id.unwrap_or_else(|| "gemini".to_string()),
             model_id: req
                 .model_id
-                .unwrap_or_else(|| "llama-3.3-70b-versatile".to_string()),
+                .unwrap_or_else(|| "gemini-2.5-flash".to_string()),
             temperature: req.temperature.unwrap_or(0.7),
         };
 

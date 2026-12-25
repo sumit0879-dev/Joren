@@ -1,19 +1,229 @@
 //! computer_vision.rs — Vision-Guided Autonomous Computer Use Loop
 //!
-//! Captures desktop screenshots, queries a multimodal Vision-Language Model
-//! for the next concrete UI action, executes it with Win32 input safety guards,
-//! and verifies progress step-by-step until completion, cancellation, or ESC abort.
+//! Upgraded architecture incorporating MIT-licensed patterns from OpenComputer,
+//! freefall, and opensky:
+//! - `ControlMode`: `Guide` (overlay annotations only), `Background` (UIA/PostMessageW),
+//!   `Execute` (full input + live overlay pointer).
+//! - Single-frame rolling context (latest screenshot ONLY + bounded 14-item `ActionLedger`
+//!   capped at 2600 chars + `clip_middle`).
+//! - `0..1000` normalized coordinates + `view_region` / `zoom` (0.92 JPEG crop) with automatic
+//!   full-frame reset after every mutating action.
+//! - 3-tier UIA context (scrubbed control hints) injected into every step.
+//! - Active window title/exe grounding + local `risk_floor` safety check.
+//! - `ask_user` escape hatch & partial-progress summary on `max_steps`.
+//! - Default provider chain: `gemini` / `openai` / `openrouter`.
 
 use crate::ai::credentials::{CredentialStore, SettingsCredentialStore};
 use crate::ai::provider::{ChatMessage, GenerateRequest};
 use crate::computer_control::{ComputerControlState, GLOBAL_COMPUTER_CONTROL_MGR};
+use crate::policy::risk_floor::classify_local_risk;
 use crate::tools::cancellation::ScopedCancellationToken;
 use crate::tools::domains::computer_platform::{is_abort_hotkey_pressed, ComputerPlatform};
 use crate::tools::types::ToolExecutionError;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use image::codecs::jpeg::JpegEncoder;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::VecDeque;
+use std::io::Cursor;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
+
+pub const ACTION_LEDGER_MAX_ITEMS: usize = 14;
+pub const ACTION_LEDGER_MAX_CHARS: usize = 2600;
+
+/// Desktop control mode governing how Joren interacts with the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlMode {
+    /// Draw overlay boxes/arrows/labels/steps only; NEVER click or type.
+    Guide,
+    /// Prefer Windows UIA / PostMessageW background actions without moving the user cursor.
+    Background,
+    /// Full autonomous desktop input with live overlay pointer feedback.
+    Execute,
+}
+
+static GLOBAL_CONTROL_MODE: AtomicU8 = AtomicU8::new(2); // Default: Execute
+
+/// Returns the active global desktop control mode.
+pub fn get_control_mode() -> ControlMode {
+    match GLOBAL_CONTROL_MODE.load(Ordering::Acquire) {
+        0 => ControlMode::Guide,
+        1 => ControlMode::Background,
+        _ => ControlMode::Execute,
+    }
+}
+
+/// Sets the active global desktop control mode.
+pub fn set_control_mode(mode: ControlMode) {
+    let val = match mode {
+        ControlMode::Guide => 0,
+        ControlMode::Background => 1,
+        ControlMode::Execute => 2,
+    };
+    GLOBAL_CONTROL_MODE.store(val, Ordering::Release);
+}
+
+/// Parses a mode string (`guide`, `background`, `execute`).
+pub fn parse_control_mode(raw: &str) -> Option<ControlMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "guide" | "annotate" | "coach" => Some(ControlMode::Guide),
+        "background" | "bg" | "uia" => Some(ControlMode::Background),
+        "execute" | "full" | "auto" => Some(ControlMode::Execute),
+        _ => None,
+    }
+}
+
+/// Clips the middle of a long string while preserving its head and tail.
+pub fn clip_middle(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars || max_chars < 10 {
+        return s.to_string();
+    }
+    let keep_head = (max_chars - 5) / 2;
+    let keep_tail = max_chars - 5 - keep_head;
+    let head: String = s.chars().take(keep_head).collect();
+    let tail: String = s.chars().skip(total - keep_tail).collect();
+    format!("{} ... {}", head, tail)
+}
+
+/// Bounded rolling action ledger (`<= 14` entries, `<= 2600` chars) for single-frame VLM loops.
+#[derive(Debug, Clone, Default)]
+pub struct ActionLedger {
+    entries: VecDeque<String>,
+    max_items: usize,
+    max_chars: usize,
+}
+
+impl ActionLedger {
+    pub fn new(max_items: usize, max_chars: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max_items: max_items.max(1),
+            max_chars: max_chars.max(64),
+        }
+    }
+
+    pub fn push(&mut self, entry: impl Into<String>) {
+        let clipped = clip_middle(&entry.into(), 280);
+        self.entries.push_back(clipped);
+        while self.entries.len() > self.max_items {
+            self.entries.pop_front();
+        }
+        while self.total_len() > self.max_chars && self.entries.len() > 1 {
+            self.entries.pop_front();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn total_len(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|e| e.chars().count() + 1)
+            .sum::<usize>()
+    }
+
+    pub fn render(&self) -> String {
+        if self.entries.is_empty() {
+            return "No previous actions yet.".to_string();
+        }
+        let joined = self.entries.iter().cloned().collect::<Vec<_>>().join("\n");
+        if joined.chars().count() > self.max_chars {
+            clip_middle(&joined, self.max_chars)
+        } else {
+            joined
+        }
+    }
+}
+
+/// Normalized rectangle in `[0..1000]` screenshot coordinates for `view_region` / `zoom`.
+#[derive(Debug, Clone, Copy)]
+struct ZoomRegion {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+impl ZoomRegion {
+    fn full() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 1000,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.x == 0 && self.y == 0 && self.w == 1000 && self.h == 1000
+    }
+
+    fn from_normalized(raw: [i32; 4]) -> Self {
+        let x = raw[0].clamp(0, 950);
+        let y = raw[1].clamp(0, 950);
+        let w = raw[2].clamp(50, 1000 - x);
+        let h = raw[3].clamp(50, 1000 - y);
+        Self { x, y, w, h }
+    }
+
+    /// Maps a coordinate in `[0..1000]` relative to this zoom view into full-screen physical pixels.
+    fn map_to_screen(&self, val_x: i32, val_y: i32, screen_w: i32, screen_h: i32) -> (i32, i32) {
+        let fx = (self.x as f64 + (val_x.clamp(0, 1000) as f64 / 1000.0) * self.w as f64) / 1000.0;
+        let fy = (self.y as f64 + (val_y.clamp(0, 1000) as f64 / 1000.0) * self.h as f64) / 1000.0;
+        let px = (fx * screen_w.max(1) as f64)
+            .round()
+            .clamp(0.0, (screen_w.max(1) - 1) as f64) as i32;
+        let py = (fy * screen_h.max(1) as f64)
+            .round()
+            .clamp(0.0, (screen_h.max(1) - 1) as f64) as i32;
+        (px, py)
+    }
+}
+
+/// Crops a base64 JPEG data URL to the specified normalized zoom region at JPEG quality 92.
+fn crop_data_url_region(data_url: &str, region: ZoomRegion) -> Result<String, String> {
+    if region.is_full() {
+        return Ok(data_url.to_string());
+    }
+    let b64 = data_url
+        .split_once(',')
+        .map(|(_, rest)| rest)
+        .unwrap_or(data_url);
+    let bytes = BASE64_STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("Failed to decode screenshot base64: {}", e))?;
+    let img = image::load_from_memory(&bytes)
+        .map_err(|e| format!("Failed to load screenshot for zoom crop: {}", e))?;
+    let iw = img.width().max(1);
+    let ih = img.height().max(1);
+    let cx = ((region.x as f64 / 1000.0) * iw as f64).round() as u32;
+    let cy = ((region.y as f64 / 1000.0) * ih as f64).round() as u32;
+    let cw = (((region.w as f64 / 1000.0) * iw as f64).round() as u32)
+        .clamp(16, iw.saturating_sub(cx).max(1));
+    let ch = (((region.h as f64 / 1000.0) * ih as f64).round() as u32)
+        .clamp(16, ih.saturating_sub(cy).max(1));
+
+    let cropped = img.crop_imm(cx.min(iw - 1), cy.min(ih - 1), cw, ch);
+    let mut out = Cursor::new(Vec::new());
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, 92);
+    encoder
+        .encode_image(&cropped.to_rgb8())
+        .map_err(|e| format!("JPEG 0.92 zoom encoding failed: {}", e))?;
+    Ok(format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(out.into_inner())
+    ))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisionActionPlan {
@@ -48,6 +258,18 @@ pub struct VisionActionPlan {
     pub summary: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub question: Option<String>,
+    #[serde(default)]
+    pub effect: Option<String>,
+    #[serde(default)]
+    pub ref_id: Option<String>,
+    #[serde(default)]
+    pub uia_action: Option<String>,
+    #[serde(default)]
+    pub region: Option<[i32; 4]>,
+    #[serde(default)]
+    pub overlay_commands: Option<Vec<String>>,
 }
 
 /// Extracts and parses a `VisionActionPlan` JSON payload from model output
@@ -139,12 +361,13 @@ fn resolve_vision_provider(
 
     let is_vision_capable = active_prov == "gemini"
         || active_prov == "openai"
+        || active_prov == "openrouter"
         || active_prov.starts_with("custom")
         || active_model.to_lowercase().contains("vision")
         || active_model.to_lowercase().contains("gemini")
         || active_model.to_lowercase().contains("4o")
-        || active_model.to_lowercase().contains("scout")
-        || active_model.to_lowercase().contains("maverick");
+        || active_model.to_lowercase().contains("claude")
+        || active_model.to_lowercase().contains("sonnet");
 
     let (chosen_provider, chosen_model) = if is_vision_capable {
         (active_prov, active_model)
@@ -155,8 +378,22 @@ fn resolve_vision_provider(
         .is_some()
     {
         ("gemini".to_string(), "gemini-2.5-flash".to_string())
+    } else if cred_store
+        .get_credential("openai")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        ("openai".to_string(), "gpt-4o-mini".to_string())
+    } else if cred_store
+        .get_credential("openrouter")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        ("openrouter".to_string(), "google/gemini-2.5-flash".to_string())
     } else {
-        (active_prov, "meta-llama/llama-4-scout-17b-16e-instruct".to_string())
+        ("gemini".to_string(), "gemini-2.5-flash".to_string())
     };
 
     let creds = cred_store
@@ -219,7 +456,7 @@ impl Drop for ControlReleaseGuard {
     }
 }
 
-/// Runs a bounded screenshot -> VLM reasoning -> desktop input execution loop.
+/// Runs a bounded screenshot -> VLM reasoning -> desktop execution/guide/UIA loop.
 pub async fn run_vision_task(
     app: Option<AppHandle>,
     platform: Arc<dyn ComputerPlatform>,
@@ -235,6 +472,7 @@ pub async fn run_vision_task(
         ));
     }
 
+    let mode = get_control_mode();
     let (provider_id, model_id, creds) =
         resolve_vision_provider(app.as_ref(), requested_provider, requested_model)?;
 
@@ -259,6 +497,9 @@ pub async fn run_vision_task(
         ))
     })?;
 
+    // Ensure low-level takeover & double-Esc safety hooks are active
+    let _ = crate::uia::hooks::ensure_hooks_installed();
+
     let task_id = format!("vision_{}", uuid::Uuid::new_v4());
     GLOBAL_COMPUTER_CONTROL_MGR
         .request_ai_control(Some(task_id.clone()), Some(format!("Vision task: {}", goal)))
@@ -267,14 +508,25 @@ pub async fn run_vision_task(
     let _release_guard = ControlReleaseGuard { app: app.clone() };
 
     let bounded_steps = max_steps.clamp(1, 25);
+    let mut ledger = ActionLedger::new(ACTION_LEDGER_MAX_ITEMS, ACTION_LEDGER_MAX_CHARS);
     let mut history_trace: Vec<serde_json::Value> = Vec::new();
     let mut final_summary = String::new();
     let mut completed = false;
+    let mut zoom = ZoomRegion::full();
 
     for step in 1..=bounded_steps {
         if cancel_token.is_cancelled() {
             return Err(ToolExecutionError::Cancelled(
                 "Vision task cancelled by operator.".to_string(),
+            ));
+        }
+        if crate::uia::hooks::is_hooks_lost() {
+            let _ = GLOBAL_COMPUTER_CONTROL_MGR.pause_ai_control(Some(
+                "Fail-closed: input safety hooks lost during vision loop.".to_string(),
+            ));
+            emit_control_update(app.as_ref());
+            return Err(ToolExecutionError::DomainError(
+                "Vision task paused (fail-closed): input safety hooks lost.".to_string(),
             ));
         }
         if GLOBAL_COMPUTER_CONTROL_MGR.get_control_state() == ComputerControlState::AiPaused {
@@ -294,69 +546,114 @@ pub async fn run_vision_task(
         let metrics = platform
             .observe_screen()
             .map_err(|e| ToolExecutionError::DomainError(format!("Observe failed: {}", e)))?;
-        let screenshot_url = platform
+        let full_screenshot_url = platform
             .screenshot("screen")
             .map_err(|e| ToolExecutionError::DomainError(format!("Screenshot failed: {}", e)))?;
 
+        // Single-frame rolling context: ONLY latest screenshot (optionally zoomed at JPEG 0.92)
+        let frame_url = if zoom.is_full() {
+            full_screenshot_url
+        } else {
+            crop_data_url_region(&full_screenshot_url, zoom).unwrap_or(full_screenshot_url)
+        };
+
+        let active_exe = metrics
+            .active_window
+            .as_ref()
+            .map(|w| w.process_name.as_str())
+            .unwrap_or("");
         let active_title = metrics
             .active_window
             .as_ref()
             .map(|w| format!("{} ({})", w.title, w.process_name))
             .unwrap_or_else(|| "None".to_string());
+        let active_hwnd = metrics.active_window.as_ref().map(|w| w.handle as isize);
+
+        // 3-tier UIA context (scrubbed control hints)
+        let uia_controls = crate::uia::uia_list_controls(active_hwnd, 48).unwrap_or_default();
+        let uia_hint_block = if uia_controls.is_empty() {
+            "UIA controls: unavailable for active window.".to_string()
+        } else {
+            format!(
+                "UIA controls (scrubbed, prefer ref_id in background mode):\n{}",
+                crate::uia::format_controls_for_prompt(&uia_controls, 32)
+            )
+        };
+
+        let mode_label = match mode {
+            ControlMode::Guide => "GUIDE (overlay annotations only — NEVER click or type!)",
+            ControlMode::Background => "BACKGROUND (prefer uia_act by ref_id without moving user cursor!)",
+            ControlMode::Execute => "EXECUTE (full desktop input + live overlay pointer)",
+        };
+        let zoom_note = if zoom.is_full() {
+            "View: full screen (0..1000).".to_string()
+        } else {
+            format!(
+                "View: ZOOMED region x={} y={} w={} h={} (resets to full frame after any mutating action).",
+                zoom.x, zoom.y, zoom.w, zoom.h
+            )
+        };
 
         let system_prompt = format!(
-            "You are Joren's autonomous Windows Desktop Vision Agent.\n\
+            "You are Joren's Windows Desktop Vision Agent.\n\
+             Mode: {mode_label}\n\
              Goal: {goal}\n\
-             Screen resolution (physical target coordinates): {w}x{h} (cursor currently at {cx},{cy}).\n\
+             Screen resolution: {w}x{h} (cursor at {cx},{cy}). {zoom_note}\n\
              Active window: {active_title}\n\
-             Reply ONLY with a single raw JSON object (no markdown commentary outside JSON):\n\
+             {uia_hint_block}\n\
+             Reply ONLY with a single raw JSON object:\n\
              {{\n\
                \"thought\": \"brief observation and reason\",\n\
-               \"action\": \"click\" | \"double_click\" | \"right_click\" | \"move\" | \"scroll\" | \"drag\" | \"type\" | \"press_key\" | \"hotkey\" | \"focus_window\" | \"wait\" | \"done\" | \"fail\",\n\
+               \"action\": \"click\" | \"double_click\" | \"right_click\" | \"move\" | \"scroll\" | \"drag\" | \"type\" | \"press_key\" | \"hotkey\" | \"focus_window\" | \"uia_act\" | \"view_region\" | \"annotate\" | \"wait\" | \"ask_user\" | \"done\" | \"fail\",\n\
                \"normalized\": true,\n\
                \"x\": 0..1000, \"y\": 0..1000,\n\
                \"end_x\": 0..1000, \"end_y\": 0..1000,\n\
-               \"text\": \"string for type\",\n\
-               \"key\": \"enter|tab|escape|backspace|space|up|down|left|right|...\",\n\
+               \"region\": [x, y, w, h],\n\
+               \"ref_id\": \"c1-2\",\n\
+               \"uia_action\": \"invoke|toggle|select|expand|set_value|focus\",\n\
+               \"overlay_commands\": [\"arrow 100 100 400 200 @a\", \"step 1 400 200 \\\"Click here\\\"\"],\n\
+               \"text\": \"string for type/set_value\",\n\
+               \"key\": \"enter|tab|escape|backspace|space|...\",\n\
                \"keys\": [\"ctrl\", \"l\"],\n\
                \"direction\": \"up|down|left|right\", \"amount\": 3,\n\
                \"title\": \"window title for focus_window\",\n\
+               \"question\": \"clarifying question for ask_user\",\n\
+               \"effect\": \"optional risk tag: pay|delete|run|send|record|move|agree\",\n\
                \"ms\": 600,\n\
-               \"summary\": \"final completion summary when action is done\",\n\
+               \"summary\": \"final summary when action is done\",\n\
                \"reason\": \"failure explanation when action is fail\"\n\
              }}\n\
              Rules:\n\
-             - Use \"normalized\": true with 0..1000 coordinates relative to the screenshot image.\n\
-             - Never trigger Ctrl+Alt+Del, Win+R, Win+L, or UAC prompts.\n\
-             - Choose \"done\" immediately once the goal is visibly achieved.",
+             - Coordinates are normalized 0..1000 relative to the CURRENT image.\n\
+             - In GUIDE mode, emit \"annotate\" with overlay_commands instead of clicking.\n\
+             - Use \"ask_user\" if stuck, ambiguous, or before irreversible pay/delete/run actions.\n\
+             - Never trigger Ctrl+Alt+Del, Win+R, Win+L, or UAC prompts.",
+            mode_label = mode_label,
             goal = goal,
             w = metrics.primary_width,
             h = metrics.primary_height,
             cx = metrics.cursor_x,
             cy = metrics.cursor_y,
-            active_title = active_title
+            zoom_note = zoom_note,
+            active_title = active_title,
+            uia_hint_block = uia_hint_block,
         );
 
-        let prior = if history_trace.is_empty() {
-            "No previous actions yet.".to_string()
-        } else {
-            let tail: Vec<_> = history_trace.iter().rev().take(6).rev().cloned().collect();
-            serde_json::to_string(&tail).unwrap_or_default()
-        };
-
         let user_prompt = format!(
-            "Step {}/{}. Prior actions: {}. Inspect the screenshot and emit ONLY the next JSON action.",
-            step, bounded_steps, prior
+            "Step {}/{}.\nAction ledger (recent):\n{}\nInspect the current screenshot and emit ONLY the next JSON action.",
+            step,
+            bounded_steps,
+            ledger.render()
         );
 
         let req = GenerateRequest {
             model: model_id.clone(),
             messages: vec![
                 ChatMessage::system(system_prompt),
-                ChatMessage::user_with_images(user_prompt, vec![screenshot_url]),
+                ChatMessage::user_with_images(user_prompt, vec![frame_url]),
             ],
             temperature: 0.15,
-            max_tokens: Some(450),
+            max_tokens: Some(480),
             stream: false,
             tools: None,
             tool_choice: None,
@@ -367,8 +664,7 @@ pub async fn run_vision_task(
             .await
             .map_err(|e| ToolExecutionError::DomainError(format!("Vision VLM call failed: {}", e)))?;
 
-        let plan = parse_vision_action_plan(&resp.text)
-            .map_err(ToolExecutionError::DomainError)?;
+        let plan = parse_vision_action_plan(&resp.text).map_err(ToolExecutionError::DomainError)?;
 
         if let Some(ref handle) = app {
             let _ = handle.emit(
@@ -377,6 +673,7 @@ pub async fn run_vision_task(
                     "taskId": task_id,
                     "step": step,
                     "maxSteps": bounded_steps,
+                    "mode": mode,
                     "thought": plan.thought,
                     "action": plan.action,
                     "goal": goal
@@ -385,22 +682,142 @@ pub async fn run_vision_task(
         }
 
         let norm = plan.normalized.unwrap_or(true);
-        let mapped_x = plan
-            .x
-            .map(|v| scale_coord(v, metrics.primary_width, norm));
-        let mapped_y = plan
-            .y
-            .map(|v| scale_coord(v, metrics.primary_height, norm));
+        let (mapped_x, mapped_y) = match (plan.x, plan.y) {
+            (Some(vx), Some(vy)) if norm => {
+                let (px, py) =
+                    zoom.map_to_screen(vx, vy, metrics.primary_width, metrics.primary_height);
+                (Some(px), Some(py))
+            }
+            (px, py) => (
+                px.map(|v| scale_coord(v, metrics.primary_width, norm)),
+                py.map(|v| scale_coord(v, metrics.primary_height, norm)),
+            ),
+        };
 
         let action_name = plan.action.trim().to_lowercase();
+        let mut mutated = false;
+
+        // Safety check via deterministic local multilingual risk floor before mutating actions
+        let is_mutating_input = matches!(
+            action_name.as_str(),
+            "click" | "double_click" | "right_click" | "drag" | "hotkey" | "uia_act"
+        );
+        if is_mutating_input && mode != ControlMode::Guide {
+            let matched_label = plan
+                .ref_id
+                .as_deref()
+                .and_then(|rid| uia_controls.iter().find(|c| c.ref_id == rid))
+                .map(|c| c.name.as_str())
+                .or_else(|| {
+                    if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
+                        uia_controls
+                            .iter()
+                            .find(|c| cx >= c.x && cx <= c.x + c.width && cy >= c.y && cy <= c.y + c.height)
+                            .map(|c| c.name.as_str())
+                    } else {
+                        None
+                    }
+                });
+            let chord = plan.keys.as_ref().map(|ks| ks.join("+"));
+            let risk = classify_local_risk(
+                &action_name,
+                matched_label,
+                if active_exe.is_empty() {
+                    None
+                } else {
+                    Some(active_exe)
+                },
+                chord.as_deref(),
+                plan.effect.as_deref(),
+            );
+            if matches!(
+                risk.kind.as_deref(),
+                Some("pay") | Some("delete") | Some("run")
+            ) && risk.requires_hand_approval
+            {
+                let question = format!(
+                    "Safety pause ({}) before '{}' on '{}': {}. Please confirm manually to proceed.",
+                    risk.kind.as_deref().unwrap_or("risk"),
+                    action_name,
+                    matched_label.unwrap_or("(unlabeled element)"),
+                    risk.reason
+                );
+                return Ok(json!({
+                    "success": false,
+                    "needs_user_input": true,
+                    "risk": risk,
+                    "question": question,
+                    "goal": goal,
+                    "mode": mode,
+                    "provider_used": provider_id,
+                    "model_used": model_id,
+                    "steps_executed": history_trace.len(),
+                    "summary": question,
+                    "ledger": ledger.render(),
+                    "trace": history_trace
+                }));
+            }
+        }
+
+        // Enforce Guide Mode strictly: never synthesize clicks/keys/typing
+        if mode == ControlMode::Guide
+            && matches!(
+                action_name.as_str(),
+                "click" | "double_click" | "right_click" | "drag" | "type" | "press_key" | "hotkey" | "uia_act"
+            )
+        {
+            if let Some(cmds) = plan.overlay_commands.clone() {
+                let _ = crate::overlay::draw(cmds);
+            } else if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
+                let label = plan.thought.chars().take(48).collect::<String>();
+                let _ = crate::overlay::draw(vec![format!(
+                    "circle {} {} 22 @guide",
+                    cx, cy
+                ), format!(
+                    "step {} {} {} \"{}\"",
+                    step, cx, cy, label.replace('"', "'")
+                )]);
+            }
+            ledger.push(format!("#{step} guide-annotated (blocked {action_name})"));
+            history_trace.push(json!({
+                "step": step,
+                "action": "guide_annotate",
+                "blocked_input": action_name,
+                "x": mapped_x,
+                "y": mapped_y,
+                "thought": plan.thought
+            }));
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            continue;
+        }
+
         match action_name.as_str() {
             "done" => {
                 final_summary = plan
                     .summary
                     .unwrap_or_else(|| format!("Completed visual goal in {} steps.", step));
                 completed = true;
+                ledger.push(format!("#{step} done: {}", clip_middle(&final_summary, 100)));
                 history_trace.push(json!({ "step": step, "action": "done", "thought": plan.thought }));
                 break;
+            }
+            "ask_user" => {
+                let q = plan
+                    .question
+                    .unwrap_or_else(|| plan.thought.clone());
+                return Ok(json!({
+                    "success": false,
+                    "needs_user_input": true,
+                    "question": q,
+                    "goal": goal,
+                    "mode": mode,
+                    "provider_used": provider_id,
+                    "model_used": model_id,
+                    "steps_executed": history_trace.len(),
+                    "summary": format!("Paused to ask user after {} steps: {}", step - 1, q),
+                    "ledger": ledger.render(),
+                    "trace": history_trace
+                }));
             }
             "fail" => {
                 let reason = plan
@@ -408,23 +825,97 @@ pub async fn run_vision_task(
                     .unwrap_or_else(|| "Vision agent reported task cannot proceed.".to_string());
                 return Err(ToolExecutionError::DomainError(reason));
             }
+            "annotate" | "guide" => {
+                if let Some(cmds) = plan.overlay_commands.clone() {
+                    let count = crate::overlay::draw(cmds).unwrap_or(0);
+                    ledger.push(format!("#{step} annotate ({count} shapes)"));
+                } else if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
+                    let lbl = plan.text.as_deref().unwrap_or(&plan.thought);
+                    let clean = lbl.chars().take(48).collect::<String>().replace('"', "'");
+                    let _ = crate::overlay::draw(vec![format!(
+                        "step {} {} {} \"{}\"",
+                        step, cx, cy, clean
+                    )]);
+                    ledger.push(format!("#{step} annotate step at ({cx},{cy})"));
+                }
+            }
+            "view_region" | "zoom" => {
+                if let Some(reg) = plan.region {
+                    zoom = ZoomRegion::from_normalized(reg);
+                    ledger.push(format!(
+                        "#{step} zoom [{},{},{},{}]",
+                        zoom.x, zoom.y, zoom.w, zoom.h
+                    ));
+                } else {
+                    zoom = ZoomRegion::full();
+                    ledger.push(format!("#{step} zoom reset full"));
+                }
+            }
+            "uia_act" => {
+                let target_ref = plan.ref_id.clone().or_else(|| {
+                    plan.text
+                        .as_deref()
+                        .and_then(|q| crate::uia::resolve_control_fuzzy(&uia_controls, q))
+                        .map(|c| c.ref_id.clone())
+                });
+                if let Some(rid) = target_ref {
+                    let uact = plan.uia_action.as_deref().unwrap_or("invoke");
+                    let msg = crate::uia::uia_act_control(&rid, uact, plan.text.as_deref())
+                        .map_err(ToolExecutionError::DomainError)?;
+                    ledger.push(format!("#{step} uia_act {uact} {rid}: {msg}"));
+                    mutated = true;
+                } else {
+                    ledger.push(format!("#{step} uia_act skipped (no ref_id matched)"));
+                }
+            }
             "click" => {
-                platform
-                    .click("left", mapped_x, mapped_y)
-                    .map_err(ToolExecutionError::DomainError)?;
+                if mode == ControlMode::Background {
+                    if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
+                        if let Some(ctrl) = uia_controls
+                            .iter()
+                            .find(|c| cx >= c.x && cx <= c.x + c.width && cy >= c.y && cy <= c.y + c.height)
+                        {
+                            let _ = crate::uia::uia_act_control(&ctrl.ref_id, "invoke", None);
+                            ledger.push(format!("#{step} bg-invoke {} ({},{})", ctrl.ref_id, cx, cy));
+                            mutated = true;
+                        } else {
+                            platform
+                                .click("left", mapped_x, mapped_y)
+                                .map_err(ToolExecutionError::DomainError)?;
+                            mutated = true;
+                        }
+                    }
+                } else {
+                    if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
+                        let _ = crate::overlay::move_pointer(cx, cy, true);
+                    }
+                    platform
+                        .click("left", mapped_x, mapped_y)
+                        .map_err(ToolExecutionError::DomainError)?;
+                    mutated = true;
+                }
             }
             "double_click" => {
+                if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
+                    let _ = crate::overlay::move_pointer(cx, cy, true);
+                }
                 platform
                     .double_click(mapped_x, mapped_y)
                     .map_err(ToolExecutionError::DomainError)?;
+                mutated = true;
             }
             "right_click" => {
+                if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
+                    let _ = crate::overlay::move_pointer(cx, cy, true);
+                }
                 platform
                     .right_click(mapped_x, mapped_y)
                     .map_err(ToolExecutionError::DomainError)?;
+                mutated = true;
             }
             "move" => {
                 if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
+                    let _ = crate::overlay::move_pointer(cx, cy, false);
                     platform
                         .move_cursor(cx, cy)
                         .map_err(ToolExecutionError::DomainError)?;
@@ -436,17 +927,25 @@ pub async fn run_vision_task(
                 platform
                     .scroll(dir, amt, mapped_x, mapped_y)
                     .map_err(ToolExecutionError::DomainError)?;
+                mutated = true;
             }
             "drag" => {
-                if let (Some(sx), Some(sy), Some(ex), Some(ey)) = (
-                    mapped_x,
-                    mapped_y,
-                    plan.end_x.map(|v| scale_coord(v, metrics.primary_width, norm)),
-                    plan.end_y.map(|v| scale_coord(v, metrics.primary_height, norm)),
-                ) {
+                let (ex, ey) = match (plan.end_x, plan.end_y) {
+                    (Some(vx), Some(vy)) if norm => {
+                        let (px, py) =
+                            zoom.map_to_screen(vx, vy, metrics.primary_width, metrics.primary_height);
+                        (Some(px), Some(py))
+                    }
+                    (px, py) => (
+                        px.map(|v| scale_coord(v, metrics.primary_width, norm)),
+                        py.map(|v| scale_coord(v, metrics.primary_height, norm)),
+                    ),
+                };
+                if let (Some(sx), Some(sy), Some(ex), Some(ey)) = (mapped_x, mapped_y, ex, ey) {
                     platform
                         .drag(sx, sy, ex, ey)
                         .map_err(ToolExecutionError::DomainError)?;
+                    mutated = true;
                 }
             }
             "type" => {
@@ -454,6 +953,7 @@ pub async fn run_vision_task(
                     platform
                         .type_text(t)
                         .map_err(ToolExecutionError::DomainError)?;
+                    mutated = true;
                 }
             }
             "press_key" => {
@@ -461,6 +961,7 @@ pub async fn run_vision_task(
                     platform
                         .press_key(k)
                         .map_err(ToolExecutionError::DomainError)?;
+                    mutated = true;
                 }
             }
             "hotkey" => {
@@ -474,11 +975,13 @@ pub async fn run_vision_task(
                     platform
                         .hotkey(keys)
                         .map_err(ToolExecutionError::DomainError)?;
+                    mutated = true;
                 }
             }
             "focus_window" => {
                 if let Some(ref title) = plan.title {
                     let _ = platform.focus_window(title, None);
+                    mutated = true;
                 }
             }
             "wait" => {
@@ -486,12 +989,22 @@ pub async fn run_vision_task(
                 tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             }
             other => {
-                history_trace.push(json!({
-                    "step": step,
-                    "action": other,
-                    "warning": "Unrecognized vision action skipped"
-                }));
+                ledger.push(format!("#{step} skipped unrecognized '{other}'"));
             }
+        }
+
+        // Automatically reset zoom to full frame after every mutating action
+        if mutated && !zoom.is_full() {
+            zoom = ZoomRegion::full();
+        }
+
+        if action_name != "annotate" && action_name != "guide" && action_name != "view_region" && action_name != "zoom" && action_name != "uia_act" {
+            ledger.push(format!(
+                "#{step} {action_name} ({:?},{:?}): {}",
+                mapped_x,
+                mapped_y,
+                clip_middle(&plan.thought, 90)
+            ));
         }
 
         history_trace.push(json!({
@@ -505,13 +1018,26 @@ pub async fn run_vision_task(
         tokio::time::sleep(std::time::Duration::from_millis(420)).await;
     }
 
+    let summary = if completed {
+        final_summary
+    } else {
+        format!(
+            "Partial progress after max {} steps (goal not confirmed done). Recent actions:\n{}",
+            bounded_steps,
+            ledger.render()
+        )
+    };
+
     Ok(json!({
         "success": completed,
+        "partial": !completed,
         "goal": goal,
+        "mode": mode,
         "provider_used": provider_id,
         "model_used": model_id,
         "steps_executed": history_trace.len(),
-        "summary": if completed { final_summary } else { format!("Reached max {} visual steps without terminal 'done' signal.", bounded_steps) },
+        "summary": summary,
+        "ledger": ledger.render(),
         "trace": history_trace
     }))
 }
@@ -528,5 +1054,48 @@ mod tests {
         assert_eq!(plan.x, Some(500));
         assert_eq!(plan.y, Some(250));
         assert_eq!(plan.normalized, Some(true));
+    }
+
+    #[test]
+    fn test_action_ledger_bounds_items_and_chars() {
+        let mut ledger = ActionLedger::new(14, 2600);
+        for i in 1..=20 {
+            ledger.push(format!("step {i}: clicked button at ({i}, {i})"));
+        }
+        assert_eq!(ledger.len(), 14);
+        assert!(ledger.render().chars().count() <= 2600);
+        assert!(!ledger.render().contains("step 1:"));
+        assert!(ledger.render().contains("step 20:"));
+    }
+
+    #[test]
+    fn test_clip_middle_preserves_head_and_tail() {
+        let long = format!("HEAD-{}-TAIL", "x".repeat(200));
+        let clipped = clip_middle(&long, 40);
+        assert!(clipped.starts_with("HEAD-"));
+        assert!(clipped.ends_with("-TAIL"));
+        assert!(clipped.contains(" ... "));
+        assert!(clipped.chars().count() <= 40);
+    }
+
+    #[test]
+    fn test_zoom_region_maps_to_screen() {
+        let z = ZoomRegion::from_normalized([500, 500, 500, 500]);
+        let (px, py) = z.map_to_screen(500, 500, 2000, 1000);
+        // Center of bottom-right quadrant = (1500, 750)
+        assert_eq!(px, 1500);
+        assert_eq!(py, 750);
+    }
+
+    #[test]
+    fn test_control_mode_roundtrip() {
+        let prev = get_control_mode();
+        set_control_mode(ControlMode::Guide);
+        assert_eq!(get_control_mode(), ControlMode::Guide);
+        set_control_mode(ControlMode::Background);
+        assert_eq!(get_control_mode(), ControlMode::Background);
+        set_control_mode(ControlMode::Execute);
+        assert_eq!(get_control_mode(), ControlMode::Execute);
+        set_control_mode(prev);
     }
 }

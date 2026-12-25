@@ -1,5 +1,17 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { ShieldAlert, CheckCircle, XCircle, Clock, ChevronRight, Terminal } from 'lucide-react';
+import {
+  ShieldAlert,
+  CheckCircle,
+  XCircle,
+  Clock,
+  ChevronRight,
+  Terminal,
+  CreditCard,
+  Trash2,
+  Send,
+  FileCheck2,
+  PlayCircle,
+} from 'lucide-react';
 import {
   listPendingApprovals,
   resolveApproval,
@@ -8,6 +20,60 @@ import {
 } from '../services/policyService';
 import { eventRouter } from '../events';
 import { useApp } from '../context/AppContext';
+
+type RiskCategory = 'pay' | 'delete' | 'run' | 'send' | 'agree';
+
+const RISK_CATEGORY_META: Record<
+  RiskCategory,
+  { label: string; icon: React.ComponentType<{ className?: string }>; style: string }
+> = {
+  pay: {
+    label: 'Payment',
+    icon: CreditCard,
+    style: 'bg-[#F25F5C]/12 text-[#F25F5C] border-[#F25F5C]/30',
+  },
+  delete: {
+    label: 'Delete',
+    icon: Trash2,
+    style: 'bg-[#F25F5C]/12 text-[#F25F5C] border-[#F25F5C]/30',
+  },
+  run: {
+    label: 'Run command',
+    icon: PlayCircle,
+    style: 'bg-[#F5A524]/12 text-[#F5A524] border-[#F5A524]/30',
+  },
+  send: {
+    label: 'Send externally',
+    icon: Send,
+    style: 'bg-[#F5A524]/12 text-[#F5A524] border-[#F5A524]/30',
+  },
+  agree: {
+    label: 'Agree / accept',
+    icon: FileCheck2,
+    style: 'bg-[#F5A524]/12 text-[#F5A524] border-[#F5A524]/30',
+  },
+};
+
+function detectRiskCategories(reason?: string, domain?: string, operation?: string): RiskCategory[] {
+  const haystack = `${reason || ''} ${domain || ''} ${operation || ''}`.toLowerCase();
+  const categories: RiskCategory[] = [];
+  if (/\b(pay|payment|purchase|charge|checkout|billing|buy|transfer|invoice|refund)\b/.test(haystack)) {
+    categories.push('pay');
+  }
+  if (/\b(delete|remove|drop|wipe|erase|truncate|uninstall|destroy|format|rm\b)\b/.test(haystack)) {
+    categories.push('delete');
+  }
+  if (/\b(run|exec|execute|shell|command|terminal|script|process|spawn|powershell|bash|cmd)\b/.test(haystack)) {
+    categories.push('run');
+  }
+  if (/\b(send|email|mail|post|publish|submit|message|whatsapp|tweet|share|upload)\b/.test(haystack)) {
+    categories.push('send');
+  }
+  if (/\b(agree|accept|consent|terms|policy|sign|authorize|confirm)\b/.test(haystack)) {
+    categories.push('agree');
+  }
+  return categories;
+}
 
 export const ApprovalModal: React.FC = () => {
   const { showToast } = useApp();
@@ -96,104 +162,156 @@ export const ApprovalModal: React.FC = () => {
   const getRiskBadge = (level: RiskLevel) => {
     switch (level) {
       case 'CRITICAL':
-        return <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-500/20 text-rose-400 border border-rose-500/40">CRITICAL RISK</span>;
+        return (
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#F25F5C]/15 text-[#F25F5C] border border-[#F25F5C]/30">
+            Critical risk
+          </span>
+        );
       case 'HIGH':
-        return <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-400 border border-amber-500/40">HIGH RISK</span>;
+        return (
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#F25F5C]/12 text-[#F25F5C] border border-[#F25F5C]/25">
+            High risk
+          </span>
+        );
       case 'MEDIUM':
-        return <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-yellow-500/20 text-yellow-400 border border-yellow-500/40">MEDIUM RISK</span>;
+        return (
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#F5A524]/15 text-[#F5A524] border border-[#F5A524]/30">
+            Medium risk
+          </span>
+        );
       case 'LOW':
       case 'SAFE':
       default:
-        return <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/20 text-cyan-400 border border-cyan-500/40">LOW RISK</span>;
+        return (
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#6E7BFF]/15 text-[#6E7BFF] border border-[#6E7BFF]/30">
+            Low risk
+          </span>
+        );
     }
   };
 
+  const isSevere = activeApproval.risk_level === 'CRITICAL' || activeApproval.risk_level === 'HIGH';
+  const riskCategories = detectRiskCategories(
+    activeApproval.reason,
+    activeApproval.action_request.domain,
+    activeApproval.action_request.operation
+  );
   const formattedArgs = JSON.stringify(activeApproval.action_request.arguments, null, 2);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md animate-fade-in">
-      <div className="relative w-full max-w-xl bg-slate-900 border border-cyan-500/40 rounded-2xl shadow-2xl shadow-cyan-950/50 p-6 flex flex-col gap-5 text-slate-100 font-sans">
-        <div className="flex items-start justify-between gap-4 border-b border-slate-800 pb-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400 shrink-0">
-              <ShieldAlert className="w-6 h-6 animate-pulse" />
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0D0E11]/80 backdrop-blur-md animate-fade-in">
+      <div className="relative w-full max-w-lg bg-[#14161B] border border-white/[0.1] rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.65)] p-6 flex flex-col gap-5 text-[#F3F4F6] font-sans">
+        {/* Header */}
+        <div className="flex items-start justify-between gap-4 border-b border-white/[0.07] pb-4">
+          <div className="flex items-start gap-3">
+            <div
+              className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                isSevere
+                  ? 'bg-[#F25F5C]/12 border-[#F25F5C]/30 text-[#F25F5C]'
+                  : 'bg-[#F5A524]/12 border-[#F5A524]/30 text-[#F5A524]'
+              }`}
+            >
+              <ShieldAlert className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-base font-bold text-slate-100 tracking-wide">
-                  OPERATOR CONFIRMATION REQUIRED
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-[#F3F4F6]">
+                  Approval required
                 </h3>
                 {getRiskBadge(activeApproval.risk_level)}
               </div>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Host Policy Engine paused execution pending authoritative human approval
+              <p className="text-xs text-[#9CA3AF] mt-1 leading-relaxed">
+                Joren paused this action until you review and decide.
               </p>
             </div>
           </div>
+
           {pendingApprovals.length > 1 && (
-            <div className="flex items-center gap-1.5 text-xs text-slate-400 bg-slate-800 px-2 py-1 rounded-md shrink-0">
-              <span>{currentIndex + 1} of {pendingApprovals.length}</span>
+            <div className="flex items-center gap-1 text-xs text-[#9CA3AF] bg-[#1C1F26] border border-white/[0.07] px-2 py-1 rounded-lg shrink-0">
+              <span>{currentIndex + 1} / {pendingApprovals.length}</span>
               <button
                 onClick={() => setCurrentIndex((prev) => (prev + 1) % pendingApprovals.length)}
-                className="hover:text-cyan-400 transition"
+                className="hover:text-[#F3F4F6] transition"
                 title="Next approval request"
               >
-                <ChevronRight className="w-4 h-4" />
+                <ChevronRight className="w-3.5 h-3.5" />
               </button>
             </div>
           )}
         </div>
 
-        <div className="flex flex-col gap-3 text-sm">
-          <div className="flex items-center justify-between bg-slate-950/80 p-3 rounded-lg border border-slate-800">
-            <div className="flex items-center gap-2">
-              <Terminal className="w-4 h-4 text-cyan-400 shrink-0" />
-              <span className="text-xs uppercase tracking-wider text-slate-400">Target Action:</span>
-              <span className="font-mono font-semibold text-cyan-300">
+        {/* Details */}
+        <div className="flex flex-col gap-3 text-xs">
+          <div className="flex items-center justify-between gap-3 bg-[#0D0E11] px-3.5 py-2.5 rounded-xl border border-white/[0.07]">
+            <div className="flex items-center gap-2 min-w-0">
+              <Terminal className="w-3.5 h-3.5 text-[#6E7BFF] shrink-0" />
+              <span className="text-[#9CA3AF] shrink-0">Action</span>
+              <span className="font-mono font-medium text-[#F3F4F6] truncate">
                 {activeApproval.action_request.domain}.{activeApproval.action_request.operation}
               </span>
             </div>
             {timeLeftSec !== null && (
-              <div className="flex items-center gap-1 text-xs text-slate-400">
-                <Clock className="w-3.5 h-3.5 text-amber-400" />
-                <span>{timeLeftSec}s remaining</span>
+              <div className="flex items-center gap-1 text-[11px] text-[#9CA3AF] shrink-0">
+                <Clock className="w-3.5 h-3.5 text-[#F5A524]" />
+                <span>{timeLeftSec}s left</span>
               </div>
             )}
           </div>
 
-          <div className="bg-slate-950/50 p-3 rounded-lg border border-slate-800/80 text-xs flex flex-col gap-1">
-            <span className="text-slate-400 font-medium uppercase tracking-wider">Policy Evaluation Reason:</span>
-            <p className="text-slate-300 leading-relaxed font-mono">
-              {activeApproval.reason || 'Operation requires elevated confirmation per system security policy.'}
+          {/* Risk Category & Reason */}
+          <div className="bg-[#1C1F26] p-3.5 rounded-xl border border-white/[0.07] flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-[#9CA3AF] font-medium">Reason</span>
+              {riskCategories.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {riskCategories.map((cat) => {
+                    const meta = RISK_CATEGORY_META[cat];
+                    const Icon = meta.icon;
+                    return (
+                      <span
+                        key={cat}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${meta.style}`}
+                      >
+                        <Icon className="w-3 h-3" />
+                        <span>{meta.label}</span>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+            <p className="text-[#F3F4F6] leading-relaxed text-xs">
+              {activeApproval.reason || 'This action requires confirmation before running.'}
             </p>
           </div>
 
           {formattedArgs && formattedArgs !== '{}' && (
-            <div className="flex flex-col gap-1">
-              <span className="text-xs text-slate-400 font-medium uppercase tracking-wider">Action Arguments:</span>
-              <pre className="max-h-40 overflow-y-auto p-3 rounded-lg bg-black/80 border border-slate-800 text-xs font-mono text-cyan-400/90 whitespace-pre-wrap break-all">
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[11px] text-[#9CA3AF] font-medium">Arguments</span>
+              <pre className="max-h-40 overflow-y-auto custom-scrollbar p-3 rounded-xl bg-[#0D0E11] border border-white/[0.07] text-xs font-mono text-[#D1D5DB] whitespace-pre-wrap break-all">
                 {formattedArgs}
               </pre>
             </div>
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-800">
+        {/* Actions */}
+        <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-white/[0.07]">
           <button
             onClick={() => handleResolve('deny')}
             disabled={resolving}
-            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-xs font-semibold uppercase tracking-wider transition disabled:opacity-50"
+            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-[#1C1F26] hover:bg-[#F25F5C]/15 text-[#F3F4F6] hover:text-[#F25F5C] border border-white/[0.08] hover:border-[#F25F5C]/30 text-xs font-medium transition disabled:opacity-50"
           >
             <XCircle className="w-4 h-4" />
-            Deny Action
+            <span>Deny</span>
           </button>
           <button
             onClick={() => handleResolve('approve')}
             disabled={resolving}
-            className="flex items-center gap-2 px-5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold uppercase tracking-wider shadow-lg shadow-cyan-500/20 transition disabled:opacity-50"
+            className="flex items-center gap-2 px-5 py-2 rounded-xl bg-[#6E7BFF] hover:bg-[#818CFF] text-white text-xs font-medium transition disabled:opacity-50"
           >
             <CheckCircle className="w-4 h-4" />
-            Approve & Resume
+            <span>Approve</span>
           </button>
         </div>
       </div>

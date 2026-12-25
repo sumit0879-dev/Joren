@@ -1328,9 +1328,144 @@ impl JorenCore {
             }
 
             "realtime_voice_start" => {
-                let conversation_id = args.get("conversationId").and_then(|v| v.as_str()).unwrap_or("default").to_string();
-                let provider_id = args.get("providerId").and_then(|v| v.as_str()).map(|s| s.to_string());
-                let res = tokio_rt.block_on(crate::realtime_voice_start(conversation_id, provider_id, app.state()))?;
+                let conversation_id = args
+                    .get("conversationId")
+                    .or_else(|| args.get("conversation_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("default")
+                    .to_string();
+                let provider_id = args
+                    .get("providerId")
+                    .or_else(|| args.get("provider_id"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let model_id = args
+                    .get("modelId")
+                    .or_else(|| args.get("model_id"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let screen_share = args
+                    .get("screenShare")
+                    .or_else(|| args.get("screen_share"))
+                    .and_then(|v| v.as_bool());
+                let res = tokio_rt.block_on(crate::realtime_voice_start(
+                    conversation_id,
+                    provider_id,
+                    model_id,
+                    screen_share,
+                    app.state(),
+                    app.state(),
+                    app.state(),
+                ))?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "realtime_voice_set_screen_share" => {
+                let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let res = tokio_rt.block_on(crate::realtime_voice_set_screen_share(
+                    enabled,
+                    app.state(),
+                ))?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "realtime_voice_send_text" => {
+                let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let res = tokio_rt.block_on(crate::realtime_voice_send_text(
+                    text,
+                    app.state(),
+                ))?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "realtime_voice_status" => {
+                let res = tokio_rt.block_on(crate::realtime_voice_status(app.state()))?;
+                Ok(res)
+            }
+
+            "overlay_draw" => {
+                let commands = args.get("commands").cloned().unwrap_or_else(|| serde_json::json!([]));
+                crate::overlay_draw(commands)
+            }
+
+            "overlay_clear" => crate::overlay_clear(),
+
+            "overlay_show_numbers" => {
+                let max_controls = args
+                    .get("maxControls")
+                    .or_else(|| args.get("max_controls"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                crate::overlay_show_numbers(max_controls)
+            }
+
+            "overlay_status" => crate::overlay_status(),
+
+            "uia_list_controls" => {
+                let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|n| n as isize);
+                let max_controls = args
+                    .get("maxControls")
+                    .or_else(|| args.get("max_controls"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                crate::uia_list_controls(hwnd, max_controls)
+            }
+
+            "uia_act_control" => {
+                let ref_id = args
+                    .get("refId")
+                    .or_else(|| args.get("ref_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("invoke").to_string();
+                let value = args.get("value").and_then(|v| v.as_str()).map(|s| s.to_string());
+                crate::uia_act_control(ref_id, action, value)
+            }
+
+            "computer_set_mode" => {
+                let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("guide").to_string();
+                let res = crate::computer_set_mode(mode)?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "computer_get_mode" => {
+                let res = crate::computer_get_mode()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "wake_word_enroll_sample" => {
+                let duration_ms = args
+                    .get("durationMs")
+                    .or_else(|| args.get("duration_ms"))
+                    .and_then(|v| v.as_u64());
+                let res = crate::wake_word_enroll_sample(duration_ms, app.clone())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "wake_word_clear_enrollment" => {
+                let res = crate::wake_word_clear_enrollment(app.clone())?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "wake_word_get_enrollment_status" => {
+                let res = crate::wake_word_get_enrollment_status()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "mcp_start" => {
+                let port = args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16);
+                let res = tokio_rt.block_on(crate::mcp_start(port, app.clone()))?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "mcp_stop" => {
+                let res = crate::mcp_stop()?;
+                Ok(serde_json::to_value(res).unwrap())
+            }
+
+            "mcp_status" => {
+                let res = crate::mcp_status()?;
                 Ok(serde_json::to_value(res).unwrap())
             }
 
@@ -1466,6 +1601,23 @@ mod tests {
             "realtime_voice_get_status",
             "realtime_voice_stop",
             "realtime_voice_start",
+            "realtime_voice_set_screen_share",
+            "realtime_voice_send_text",
+            "realtime_voice_status",
+            "overlay_draw",
+            "overlay_clear",
+            "overlay_show_numbers",
+            "overlay_status",
+            "uia_list_controls",
+            "uia_act_control",
+            "computer_set_mode",
+            "computer_get_mode",
+            "wake_word_enroll_sample",
+            "wake_word_clear_enrollment",
+            "wake_word_get_enrollment_status",
+            "mcp_start",
+            "mcp_stop",
+            "mcp_status",
             "policy_evaluate_action",
             "policy_list_pending_approvals",
             "policy_resolve_approval",

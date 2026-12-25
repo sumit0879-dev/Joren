@@ -200,15 +200,15 @@ impl EdithRuntimeState {
                 let provider = settings
                     .get("selectedProvider")
                     .cloned()
-                    .unwrap_or_else(|| "groq".to_string());
+                    .unwrap_or_else(|| "gemini".to_string());
                 let model = settings
                     .get("selectedModel")
                     .cloned()
-                    .unwrap_or_else(|| "llama-3.3-70b-versatile".to_string());
+                    .unwrap_or_else(|| "gemini-2.5-flash".to_string());
                 return (provider, model);
             }
         }
-        ("groq".to_string(), "llama-3.3-70b-versatile".to_string())
+        ("gemini".to_string(), "gemini-2.5-flash".to_string())
     }
 
     /// Projects live runtime status into a bounded summary DTO.

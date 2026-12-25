@@ -43,6 +43,13 @@ import type {
   ReaderDocument,
   BrowserTabGroup,
   RecoveryReport,
+  ControlMode,
+  LiveSessionStatus,
+  WakeEnrollmentStatus,
+  McpServerStatus,
+  UiaControlInfo,
+  OverlayDrawShape,
+  OverlayStatus,
 } from '../types';
 import type { EdithEventEnvelope } from '../events/types';
 export * from '../events';
@@ -121,47 +128,25 @@ export function listen<T = any>(
   });
 }
 
-// Canonical dynamic AI providers (Zero hardcoded model catalogs; models discovered dynamically via provider endpoints)
+// Canonical AI providers (Obsidian Studio: Gemini, OpenAI, OpenRouter — all support live realtime voice)
 export const DEFAULT_PROVIDERS: ProviderDef[] = [
   {
-    id: 'groq',
-    name: 'Groq Cloud (Ultra-Fast)',
-    models: [],
-  },
-  {
     id: 'gemini',
-    name: 'Google Gemini API',
+    name: 'Google Gemini',
     models: [],
-  },
-  {
-    id: 'huggingface',
-    name: 'Hugging Face Inference',
-    models: [],
-  },
-  {
-    id: 'openrouter',
-    name: 'OpenRouter AI',
-    models: [],
+    supportsRealtime: true,
   },
   {
     id: 'openai',
-    name: 'OpenAI API',
+    name: 'OpenAI',
     models: [],
+    supportsRealtime: true,
   },
   {
-    id: 'deepseek',
-    name: 'DeepSeek AI',
+    id: 'openrouter',
+    name: 'OpenRouter',
     models: [],
-  },
-  {
-    id: 'together',
-    name: 'Together AI',
-    models: [],
-  },
-  {
-    id: 'ollama',
-    name: 'Ollama Local',
-    models: [],
+    supportsRealtime: true,
   },
 ];
 
@@ -423,7 +408,7 @@ export async function chatCommand(
       };
     }
     return {
-      response: 'Hello! I am **Joren**. Tactical AI core active.\n\n```json\n{\n  "status": "connected",\n  "provider": "' + (appSettings.selectedProvider || 'groq') + '",\n  "model": "' + (appSettings.selectedModel || 'llama-3.3-70b-versatile') + '"\n}\n```\nHow may I assist you?',
+      response: 'Hello! I am **Joren**. Voice-first desktop studio ready.\n\n```json\n{\n  "status": "connected",\n  "provider": "' + (appSettings.selectedProvider || 'gemini') + '",\n  "model": "' + (appSettings.selectedModel || 'gemini-2.5-flash') + '"\n}\n```\nHow may I assist you?',
       type: 'ai',
       turn_id: turnId,
     };
@@ -2722,7 +2707,9 @@ export async function voiceGetStatus(): Promise<VoiceStatusSummary | null> {
 
 export async function realtimeVoiceStart(
   conversationId: string,
-  providerId?: string
+  providerId?: string,
+  model?: string,
+  screenShare?: boolean
 ): Promise<string> {
   if (!isTauri()) {
     return 'browser-realtime-session-' + Date.now();
@@ -2730,6 +2717,8 @@ export async function realtimeVoiceStart(
   return await invoke<string>('realtime_voice_start', {
     conversationId,
     providerId,
+    modelId: model,
+    screenShare,
   });
 }
 
@@ -2739,6 +2728,62 @@ export async function realtimeVoiceStop(): Promise<void> {
     await invoke('realtime_voice_stop');
   } catch (e) {
     console.warn('Failed to stop realtime voice:', e);
+  }
+}
+
+export async function realtimeVoiceSetScreenShare(enabled: boolean): Promise<boolean> {
+  if (!isTauri()) return enabled;
+  try {
+    const res = await invoke<boolean>('realtime_voice_set_screen_share', { enabled });
+    return typeof res === 'boolean' ? res : enabled;
+  } catch (e) {
+    console.warn('realtime_voice_set_screen_share failed:', e);
+    throw e;
+  }
+}
+
+export async function realtimeVoiceSendText(text: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke('realtime_voice_send_text', { text });
+}
+
+export async function realtimeVoiceStatus(): Promise<LiveSessionStatus> {
+  if (!isTauri()) {
+    return {
+      active: false,
+      state: 'idle',
+      provider: 'gemini',
+      model: null,
+      screenShare: false,
+      sessionId: null,
+      latencyMs: null,
+      lastError: null,
+    };
+  }
+  try {
+    const raw = await invoke<any>('realtime_voice_status');
+    return {
+      active: Boolean(raw?.active ?? raw?.is_active),
+      state: raw?.state || (raw?.is_active ? 'listening' : 'idle'),
+      provider: raw?.provider || raw?.realtime_provider || 'gemini',
+      model: raw?.model || null,
+      screenShare: Boolean(raw?.screenShare ?? raw?.screen_share ?? false),
+      sessionId: raw?.sessionId ?? raw?.session_id ?? null,
+      latencyMs: raw?.latencyMs ?? raw?.latency_ms ?? null,
+      lastError: raw?.lastError ?? raw?.last_error ?? null,
+    };
+  } catch {
+    const fallback = await realtimeVoiceGetStatus();
+    return {
+      active: Boolean(fallback?.is_active),
+      state: fallback?.is_active ? 'listening' : 'idle',
+      provider: fallback?.realtime_provider || 'gemini',
+      model: null,
+      screenShare: false,
+      sessionId: fallback?.session_id ?? null,
+      latencyMs: null,
+      lastError: fallback?.last_error ?? null,
+    };
   }
 }
 
@@ -2758,6 +2803,361 @@ export async function realtimeVoiceGetStatus(): Promise<VoiceStatusSummary | nul
   } catch (e) {
     console.warn('Failed to get realtime voice status:', e);
     return null;
+  }
+}
+
+// --- Skydive Overlay Commands ---
+export async function overlayDraw(shapes: OverlayDrawShape[]): Promise<OverlayStatus> {
+  if (!isTauri()) {
+    return {
+      visible: shapes.length > 0,
+      activeShapes: shapes.length,
+      numbersShown: false,
+      excludedFromCapture: true,
+    };
+  }
+  const res = await invoke<any>('overlay_draw', { commands: shapes });
+  return {
+    visible: Boolean(res?.visible ?? shapes.length > 0),
+    activeShapes: Number(res?.activeShapes ?? res?.active_shapes ?? res?.drawn ?? shapes.length),
+    numbersShown: Boolean(res?.numbersShown ?? res?.numbers_shown ?? false),
+    excludedFromCapture: Boolean(res?.excludedFromCapture ?? res?.exclude_from_capture ?? res?.excluded_from_capture ?? true),
+    error: res?.error ?? null,
+  };
+}
+
+export async function overlayClear(): Promise<OverlayStatus> {
+  if (!isTauri()) {
+    return {
+      visible: false,
+      activeShapes: 0,
+      numbersShown: false,
+      excludedFromCapture: true,
+    };
+  }
+  try {
+    const res = await invoke<any>('overlay_clear');
+    return {
+      visible: Boolean(res?.visible ?? false),
+      activeShapes: Number(res?.activeShapes ?? res?.active_shapes ?? 0),
+      numbersShown: Boolean(res?.numbersShown ?? res?.numbers_shown ?? false),
+      excludedFromCapture: Boolean(res?.excludedFromCapture ?? res?.excluded_from_capture ?? true),
+      error: res?.error ?? null,
+    };
+  } catch {
+    return {
+      visible: false,
+      activeShapes: 0,
+      numbersShown: false,
+      excludedFromCapture: true,
+    };
+  }
+}
+
+export async function overlayShowNumbers(enabled: boolean, maxCount = 48): Promise<OverlayStatus> {
+  if (!isTauri()) {
+    return {
+      visible: enabled,
+      activeShapes: enabled ? maxCount : 0,
+      numbersShown: enabled,
+      excludedFromCapture: true,
+    };
+  }
+  if (!enabled) {
+    return overlayClear();
+  }
+  const res = await invoke<any>('overlay_show_numbers', { maxControls: maxCount });
+  return {
+    visible: Boolean(res?.visible ?? enabled),
+    activeShapes: Number(res?.activeShapes ?? res?.active_shapes ?? res?.count ?? (enabled ? maxCount : 0)),
+    numbersShown: Boolean(res?.numbersShown ?? res?.numbers_shown ?? enabled),
+    excludedFromCapture: Boolean(res?.excludedFromCapture ?? res?.exclude_from_capture ?? res?.excluded_from_capture ?? true),
+    error: res?.error ?? null,
+  };
+}
+
+export async function overlayStatus(): Promise<OverlayStatus> {
+  if (!isTauri()) {
+    return {
+      visible: false,
+      activeShapes: 0,
+      numbersShown: false,
+      excludedFromCapture: true,
+    };
+  }
+  try {
+    const res = await invoke<any>('overlay_status');
+    return {
+      visible: Boolean(res?.visible ?? false),
+      activeShapes: Number(res?.activeShapes ?? res?.active_shapes ?? 0),
+      numbersShown: Boolean(res?.numbersShown ?? res?.numbers_shown ?? false),
+      excludedFromCapture: Boolean(res?.excludedFromCapture ?? res?.excluded_from_capture ?? true),
+      error: res?.error ?? null,
+    };
+  } catch {
+    return {
+      visible: false,
+      activeShapes: 0,
+      numbersShown: false,
+      excludedFromCapture: true,
+    };
+  }
+}
+
+// --- Windows UI Automation (Background Mode) ---
+export async function uiaListControls(windowTitle?: string): Promise<UiaControlInfo[]> {
+  if (!isTauri()) return [];
+  try {
+    const res = await invoke<UiaControlInfo[]>('uia_list_controls', {
+      windowTitle: windowTitle || null,
+    });
+    return Array.isArray(res) ? res : [];
+  } catch (e) {
+    console.warn('uia_list_controls failed:', e);
+    return [];
+  }
+}
+
+export async function uiaActControl(
+  controlId: string,
+  action: 'invoke' | 'focus' | 'set_value' | 'toggle',
+  value?: string
+): Promise<{ success: boolean; message?: string }> {
+  if (!isTauri()) {
+    return { success: true, message: `Simulated ${action} on ${controlId}` };
+  }
+  return await invoke<{ success: boolean; message?: string }>('uia_act_control', {
+    refId: controlId,
+    action,
+    value: value ?? null,
+  });
+}
+
+// --- Computer Control Mode (Guide / Background / Execute) ---
+export async function computerSetMode(mode: ControlMode): Promise<ControlMode> {
+  if (!isTauri()) {
+    setStoredJson('joren_control_mode', mode);
+    return mode;
+  }
+  try {
+    const res = await invoke<any>('computer_set_mode', { mode });
+    const resolved: ControlMode =
+      res === 'guide' || res === 'background' || res === 'execute'
+        ? res
+        : res?.mode === 'guide' || res?.mode === 'background' || res?.mode === 'execute'
+        ? res.mode
+        : mode;
+    setStoredJson('joren_control_mode', resolved);
+    return resolved;
+  } catch (e) {
+    console.warn('computer_set_mode fallback to local storage:', e);
+    setStoredJson('joren_control_mode', mode);
+    return mode;
+  }
+}
+
+export async function computerGetMode(): Promise<ControlMode> {
+  const cached = getStoredJson<ControlMode>('joren_control_mode', 'guide');
+  if (!isTauri()) return cached;
+  try {
+    const res = await invoke<any>('computer_get_mode');
+    if (res === 'guide' || res === 'background' || res === 'execute') return res;
+    if (res?.mode === 'guide' || res?.mode === 'background' || res?.mode === 'execute') {
+      return res.mode;
+    }
+    return cached;
+  } catch {
+    return cached;
+  }
+}
+
+// --- Offline "Joren" Wake Word Enrollment ---
+export async function wakeWordEnrollSample(
+  sampleIndex: number,
+  samples?: number[],
+  sampleRate?: number
+): Promise<WakeEnrollmentStatus> {
+  if (!isTauri()) {
+    const nextCount = Math.min(3, Math.max(1, sampleIndex));
+    const status: WakeEnrollmentStatus = {
+      enrolled: nextCount >= 3,
+      samplesCount: nextCount,
+      requiredSamples: 3,
+      keyword: 'Joren',
+      offlineOnly: true,
+      enabled: true,
+    };
+    setStoredJson('joren_wake_enrollment', status);
+    return status;
+  }
+  const res = await invoke<any>('wake_word_enroll_sample', {
+    durationMs: 2500,
+    sampleIndex,
+    samples: samples ?? null,
+    sampleRate: sampleRate ?? null,
+  });
+  const count = Number(
+    res?.samplesCount ?? res?.samples_count ?? res?.enrollment_count ?? sampleIndex
+  );
+  const req = Number(
+    res?.requiredSamples ?? res?.required_samples ?? res?.enrollment_required ?? 3
+  );
+  return {
+    enrolled: Boolean(res?.enrolled ?? count >= req),
+    samplesCount: count,
+    requiredSamples: req,
+    keyword: res?.keyword || 'Joren',
+    offlineOnly: Boolean(res?.offlineOnly ?? res?.offline_only ?? res?.mode === 'offline_mfcc_dtw' ?? true),
+    enabled: Boolean(res?.enabled ?? true),
+    lastTriggeredMs: res?.lastTriggeredMs ?? res?.last_triggered_ms ?? null,
+    error: res?.error ?? null,
+  };
+}
+
+export async function wakeWordClearEnrollment(): Promise<WakeEnrollmentStatus> {
+  if (!isTauri()) {
+    const cleared: WakeEnrollmentStatus = {
+      enrolled: false,
+      samplesCount: 0,
+      requiredSamples: 3,
+      keyword: 'Joren',
+      offlineOnly: true,
+      enabled: false,
+    };
+    setStoredJson('joren_wake_enrollment', cleared);
+    return cleared;
+  }
+  const res = await invoke<any>('wake_word_clear_enrollment');
+  return {
+    enrolled: Boolean(res?.enrolled ?? false),
+    samplesCount: Number(res?.samplesCount ?? res?.samples_count ?? 0),
+    requiredSamples: Number(res?.requiredSamples ?? res?.required_samples ?? 3),
+    keyword: res?.keyword || 'Joren',
+    offlineOnly: true,
+    enabled: Boolean(res?.enabled ?? false),
+    error: res?.error ?? null,
+  };
+}
+
+export async function wakeWordGetEnrollmentStatus(): Promise<WakeEnrollmentStatus> {
+  if (!isTauri()) {
+    return getStoredJson<WakeEnrollmentStatus>('joren_wake_enrollment', {
+      enrolled: false,
+      samplesCount: 0,
+      requiredSamples: 3,
+      keyword: 'Joren',
+      offlineOnly: true,
+      enabled: false,
+    });
+  }
+  try {
+    const res = await invoke<any>('wake_word_get_enrollment_status');
+    const count = Number(
+      res?.samplesCount ?? res?.samples_count ?? res?.enrollment_count ?? 0
+    );
+    const req = Number(
+      res?.requiredSamples ?? res?.required_samples ?? res?.enrollment_required ?? 3
+    );
+    return {
+      enrolled: Boolean(res?.enrolled ?? count >= req),
+      samplesCount: count,
+      requiredSamples: req,
+      keyword: res?.keyword || 'Joren',
+      offlineOnly: Boolean(res?.offlineOnly ?? res?.offline_only ?? res?.mode === 'offline_mfcc_dtw' ?? true),
+      enabled: Boolean(res?.enabled ?? false),
+      lastTriggeredMs: res?.lastTriggeredMs ?? res?.last_triggered_ms ?? null,
+      error: res?.error ?? null,
+    };
+  } catch {
+    return {
+      enrolled: false,
+      samplesCount: 0,
+      requiredSamples: 3,
+      keyword: 'Joren',
+      offlineOnly: true,
+      enabled: false,
+    };
+  }
+}
+
+// --- Local MCP Server (127.0.0.1:8766) ---
+export async function mcpStart(port = 8766): Promise<McpServerStatus> {
+  if (!isTauri()) {
+    return {
+      running: true,
+      host: '127.0.0.1',
+      port,
+      endpointUrl: `http://127.0.0.1:${port}/mcp`,
+      bearerToken: 'jrn_preview_local_token_0000',
+      connectedClients: 0,
+    };
+  }
+  const res = await invoke<any>('mcp_start', { port });
+  return {
+    running: Boolean(res?.running ?? true),
+    host: res?.host || '127.0.0.1',
+    port: Number(res?.port ?? port),
+    endpointUrl: res?.endpointUrl || res?.endpoint_url || `http://127.0.0.1:${port}/mcp`,
+    bearerToken: res?.bearerToken ?? res?.bearer_token ?? res?.token ?? res?.token_preview ?? null,
+    connectedClients: Number(res?.connectedClients ?? res?.connected_clients ?? 0),
+    error: res?.error ?? null,
+  };
+}
+
+export async function mcpStop(): Promise<McpServerStatus> {
+  if (!isTauri()) {
+    return {
+      running: false,
+      host: '127.0.0.1',
+      port: 8766,
+      endpointUrl: 'http://127.0.0.1:8766/mcp',
+      bearerToken: null,
+      connectedClients: 0,
+    };
+  }
+  const res = await invoke<any>('mcp_stop');
+  return {
+    running: Boolean(res?.running ?? false),
+    host: res?.host || '127.0.0.1',
+    port: Number(res?.port ?? 8766),
+    endpointUrl: res?.endpointUrl || res?.endpoint_url || 'http://127.0.0.1:8766/mcp',
+    bearerToken: res?.bearerToken ?? res?.bearer_token ?? null,
+    connectedClients: 0,
+    error: res?.error ?? null,
+  };
+}
+
+export async function mcpStatus(): Promise<McpServerStatus> {
+  if (!isTauri()) {
+    return {
+      running: false,
+      host: '127.0.0.1',
+      port: 8766,
+      endpointUrl: 'http://127.0.0.1:8766/mcp',
+      bearerToken: null,
+      connectedClients: 0,
+    };
+  }
+  try {
+    const res = await invoke<any>('mcp_status');
+    return {
+      running: Boolean(res?.running ?? false),
+      host: res?.host || '127.0.0.1',
+      port: Number(res?.port ?? 8766),
+      endpointUrl: res?.endpointUrl || res?.endpoint_url || 'http://127.0.0.1:8766/mcp',
+      bearerToken: res?.bearerToken ?? res?.bearer_token ?? res?.token ?? res?.token_preview ?? null,
+      connectedClients: Number(res?.connectedClients ?? res?.connected_clients ?? 0),
+      error: res?.error ?? null,
+    };
+  } catch {
+    return {
+      running: false,
+      host: '127.0.0.1',
+      port: 8766,
+      endpointUrl: 'http://127.0.0.1:8766/mcp',
+      bearerToken: null,
+      connectedClients: 0,
+    };
   }
 }
 

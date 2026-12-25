@@ -3,7 +3,8 @@ use super::approval::{ApprovalRequest, ApprovalStore, OperatorDecision};
 use super::audit::{AuditRecord, SecurityAuditTrail};
 use super::context::{PolicyContext, SecurityMode};
 use super::decision::PolicyDecision;
-use super::types::{ActionRequest, PolicyConstraints, PolicyOutcome, RiskLevel};
+use super::risk_floor::classify_local_risk;
+use super::types::{ActionRequest, ActionTarget, PolicyConstraints, PolicyOutcome, RiskLevel};
 use crate::events::emitter::EventEmitter;
 use crate::events::envelope::EventCorrelation;
 use crate::events::payload::{EdithPayload, SecurityPolicyPayload};
@@ -254,7 +255,7 @@ impl PolicyEngine {
         };
 
         let domain_lower = req.domain.trim().to_lowercase();
-        let (risk_level, outcome, policy_code, reason) = if domain_lower == "system"
+        let (mut risk_level, mut outcome, mut policy_code, mut reason) = if domain_lower == "system"
             || domain_lower == "command"
             || domain_lower == "terminal"
         {
@@ -320,6 +321,107 @@ impl PolicyEngine {
                 )
             }
         };
+
+        // 2b. Local Multilingual Risk-Floor Elevation (browser & computer domains).
+        // The model can never downgrade local risk classification; hand-approval actions
+        // are escalated to ConfirmationRequired rather than allowed silently.
+        if (domain_lower == "browser" || domain_lower == "computer")
+            && outcome != PolicyOutcome::Blocked
+        {
+            let op_lower = req.operation.trim().to_ascii_lowercase();
+            let label = if op_lower == "type" || op_lower == "browser_type" {
+                // Never inspect typed secret payload as button label; only element metadata.
+                req.arguments
+                    .get("label")
+                    .or_else(|| req.arguments.get("element_text"))
+                    .or_else(|| req.arguments.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            } else {
+                match &req.target {
+                    ActionTarget::BrowserElement {
+                        text,
+                        selector,
+                        element_id,
+                    } => text
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| selector.clone().filter(|s| !s.trim().is_empty()))
+                        .or_else(|| element_id.clone().filter(|s| !s.trim().is_empty())),
+                    ActionTarget::SystemTarget(t) => Some(t.clone()),
+                    _ => None,
+                }
+                .or_else(|| {
+                    req.arguments
+                        .get("label")
+                        .or_else(|| req.arguments.get("element_text"))
+                        .or_else(|| req.arguments.get("text"))
+                        .or_else(|| req.arguments.get("name"))
+                        .or_else(|| req.arguments.get("title"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+            };
+
+            let app_exe = req
+                .arguments
+                .get("app_exe")
+                .or_else(|| req.arguments.get("process_name"))
+                .or_else(|| req.arguments.get("app_name"))
+                .or_else(|| req.arguments.get("app"))
+                .and_then(|v| v.as_str());
+
+            let key_chord_owned = req
+                .arguments
+                .get("key_chord")
+                .or_else(|| req.arguments.get("key"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    req.arguments
+                        .get("keys")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|k| k.as_str())
+                                .collect::<Vec<_>>()
+                                .join("+")
+                        })
+                });
+
+            let model_effect = req
+                .arguments
+                .get("model_effect")
+                .or_else(|| req.arguments.get("effect"))
+                .and_then(|v| v.as_str());
+
+            let rf = classify_local_risk(
+                &req.operation,
+                label.as_deref(),
+                app_exe,
+                key_chord_owned.as_deref(),
+                model_effect,
+            );
+
+            if let Some(ref kind) = rf.kind {
+                let min_risk = match kind.as_str() {
+                    "pay" | "delete" | "run" => RiskLevel::High,
+                    "unknown" if rf.requires_hand_approval => RiskLevel::High,
+                    _ => RiskLevel::Medium,
+                };
+                if risk_level < min_risk {
+                    risk_level = min_risk;
+                }
+                if rf.requires_hand_approval && outcome == PolicyOutcome::Allow {
+                    outcome = PolicyOutcome::ConfirmationRequired;
+                    policy_code = "CONFIRMATION_REQUIRED".to_string();
+                }
+                reason = format!(
+                    "{} [risk_category={}, requires_hand_approval={}]",
+                    reason, kind, rf.requires_hand_approval
+                );
+            }
+        }
 
         // 3. Construct Final Decision & Process Approval Requirement
         let (final_decision, approval_id) = match outcome {

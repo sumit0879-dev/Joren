@@ -386,8 +386,8 @@ impl DomainExecutor for JorenDomainExecutor {
                                 "arch": std::env::consts::ARCH,
                                 "browser_runtime": "Chromium / CEF 156 Embedded Host",
                                 "storage": "Local SQLite database + LanceDB semantic vectors (100% offline)",
-                                "cloud_network_dependent": ["Groq", "Gemini", "Hugging Face", "OpenRouter", "OpenAI", "DeepSeek", "Together", "Web Navigation"],
-                                "local_offline_capabilities": ["Local SQLite", "LanceDB vector memory", "Local GGUF llama-server inference", "Browser offline files", "Desktop terminal"]
+                                "cloud_network_dependent": ["Google Gemini Live", "OpenAI Realtime", "OpenRouter Realtime", "Web Navigation"],
+                                "local_offline_capabilities": ["Local SQLite", "LanceDB vector memory", "Offline MFCC+DTW Joren wake word", "Windows UIA background control", "Win32 click-through overlay", "Loopback MCP server", "Browser offline files"]
                             }),
                         );
                     }

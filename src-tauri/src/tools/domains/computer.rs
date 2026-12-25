@@ -413,6 +413,21 @@ impl DomainExecutor for ComputerDomainExecutor {
                         .to_string(),
                 ));
             }
+            if crate::uia::hooks::is_hooks_lost() {
+                let _ = GLOBAL_COMPUTER_CONTROL_MGR.pause_ai_control(Some(
+                    "Fail-closed: input safety hook thread lost.".to_string(),
+                ));
+                if let Some(ref handle) = self.app {
+                    let _ = handle.emit(
+                        "computer-control-updated",
+                        GLOBAL_COMPUTER_CONTROL_MGR.get_control_info(),
+                    );
+                }
+                return Err(ToolExecutionError::DomainError(
+                    "Computer execution paused (fail-closed): input safety hooks lost."
+                        .to_string(),
+                ));
+            }
             if crate::tools::domains::computer_platform::is_abort_hotkey_pressed() {
                 let _ = GLOBAL_COMPUTER_CONTROL_MGR
                     .pause_ai_control(Some("Operator pressed ESC fail-safe hotkey.".to_string()));
@@ -648,6 +663,12 @@ impl DomainExecutor for ComputerDomainExecutor {
                     let x = parse_optional_coord(args.get("x"), "x")?;
                     let y = parse_optional_coord(args.get("y"), "y")?;
 
+                    if !cfg!(test) {
+                        if let (Some(cx), Some(cy)) = (x, y) {
+                            let _ = crate::overlay::move_pointer(cx, cy, true);
+                        }
+                    }
+
                     self.platform.click(button, x, y).map_err(|e| {
                         ToolExecutionError::DomainError(format!("Mouse click failed: {}", e))
                     })?;
@@ -810,6 +831,11 @@ impl DomainExecutor for ComputerDomainExecutor {
                         .unwrap_or(10) as usize;
                     let provider_id = args.get("provider_id").and_then(|v| v.as_str());
                     let model_id = args.get("model_id").and_then(|v| v.as_str());
+                    if let Some(mode_str) = args.get("mode").and_then(|v| v.as_str()) {
+                        if let Some(mode) = crate::tools::domains::computer_vision::parse_control_mode(mode_str) {
+                            crate::tools::domains::computer_vision::set_control_mode(mode);
+                        }
+                    }
 
                     crate::tools::domains::computer_vision::run_vision_task(
                         self.app.clone(),

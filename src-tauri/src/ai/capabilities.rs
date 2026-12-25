@@ -150,8 +150,13 @@ mod tests {
 
     #[test]
     fn test_serialization_roundtrip() {
-        let set = CapabilitySet::from_slice(&[Capability::TextGeneration, Capability::Streaming]);
+        let set = CapabilitySet::from_slice(&[
+            Capability::TextGeneration,
+            Capability::Streaming,
+            Capability::RealtimeAudio,
+        ]);
         let json = serde_json::to_string(&set).unwrap();
+        assert!(json.contains("\"realtime_audio\""));
         let deserialized: CapabilitySet = serde_json::from_str(&json).unwrap();
         assert_eq!(set, deserialized);
     }

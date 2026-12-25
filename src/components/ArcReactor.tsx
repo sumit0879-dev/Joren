@@ -1,49 +1,94 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Mic, Sparkles, Activity, Radio, Zap } from 'lucide-react';
+import { Mic, Volume2, AlertCircle, Sparkles, Square } from 'lucide-react';
 import { eventRouter } from '../events';
 import { useApp } from '../context/AppContext';
 
+export type VoiceOrbStatus =
+  | 'idle'
+  | 'standby'
+  | 'listening'
+  | 'processing'
+  | 'acting'
+  | 'speaking'
+  | 'online'
+  | 'error';
+
 interface ArcReactorProps {
-  status?: 'standby' | 'listening' | 'processing' | 'speaking' | 'online';
+  status?: VoiceOrbStatus;
   isListening?: boolean;
   onTriggerMic?: () => void;
   size?: number;
   compact?: boolean;
+  variant?: 'lg' | 'sm';
   className?: string;
 }
 
+const SEGMENT_COUNT = 24;
+
+const mapBandsTo24 = (bands: number[]): number[] => {
+  const out: number[] = [];
+  for (let i = 0; i < SEGMENT_COUNT; i++) {
+    // Mirror 8 bands smoothly around the full circle
+    const t = i / SEGMENT_COUNT;
+    const mirror = t <= 0.5 ? t * 2 : (1 - t) * 2;
+    const bandPos = mirror * (bands.length - 1);
+    const lo = Math.floor(bandPos);
+    const hi = Math.min(bands.length - 1, lo + 1);
+    const frac = bandPos - lo;
+    const interpolated = (bands[lo] ?? 0) * (1 - frac) + (bands[hi] ?? 0) * frac;
+    const pct = Math.max(0.08, Math.min(1, interpolated / 10000));
+    out.push(pct);
+  }
+  return out;
+};
+
 export const ArcReactor: React.FC<ArcReactorProps> = ({
-  status = 'standby',
+  status = 'idle',
   isListening = false,
   onTriggerMic,
-  size = 280,
+  size = 240,
   compact = false,
+  variant,
   className = '',
 }) => {
   const { isSpeaking = false } = useApp();
-  // 12 radial wave visualizer bars (15% to 100% height)
-  const [waveLevels, setWaveLevels] = useState<number[]>([
-    20, 25, 20, 30, 25, 35, 25, 30, 20, 25, 20, 20,
-  ]);
+  const isCompact = compact || variant === 'sm';
+
+  const [segments, setSegments] = useState<number[]>(() => Array(SEGMENT_COUNT).fill(0.12));
   const [activeRms, setActiveRms] = useState<number>(0);
   const [voiceDirection, setVoiceDirection] = useState<'input' | 'output' | 'idle'>('idle');
   const [isSpeechActive, setIsSpeechActive] = useState<boolean>(false);
-  const [isCoreHovered, setIsCoreHovered] = useState<boolean>(false);
+  const [isHovered, setIsHovered] = useState<boolean>(false);
+  const [reducedMotion, setReducedMotion] = useState<boolean>(false);
   const lastPacketTimeRef = useRef<number>(Date.now());
 
-  // Animate waves during active speech synthesis if raw DSP bands are absent
   useEffect(() => {
-    if (isSpeaking && activeRms === 0) {
-      const timer = setInterval(() => {
-        setWaveLevels((prev) =>
-          prev.map((_, i) => 25 + Math.round(Math.sin(Date.now() / 150 + i) * 25 + 25))
-        );
-      }, 80);
-      return () => clearInterval(timer);
-    }
-  }, [isSpeaking, activeRms]);
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setReducedMotion(mq.matches);
+    const handler = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+    mq.addEventListener?.('change', handler);
+    return () => mq.removeEventListener?.('change', handler);
+  }, []);
 
-  // Subscribe to real signal-driven VisualizerEnergy events from backend DSP pipeline
+  // Gentle breathing wave fallback when speaking without DSP packets
+  useEffect(() => {
+    if (reducedMotion || (!isSpeaking && status !== 'speaking')) return;
+    if (activeRms > 50) return;
+
+    const timer = setInterval(() => {
+      const t = Date.now() / 220;
+      setSegments(
+        Array.from({ length: SEGMENT_COUNT }, (_, i) => {
+          const wave = Math.sin(t + (i * Math.PI * 2) / 6) * 0.25 + 0.42;
+          return Math.max(0.12, Math.min(0.85, wave));
+        })
+      );
+    }, 65);
+    return () => clearInterval(timer);
+  }, [isSpeaking, status, activeRms, reducedMotion]);
+
+  // Subscribe to real signal-driven VisualizerEnergy events
   useEffect(() => {
     const unsubscribe = eventRouter.onCategory('voice', (envelope) => {
       const data = envelope.payload?.data;
@@ -57,16 +102,14 @@ export const ArcReactor: React.FC<ArcReactorProps> = ({
         setVoiceDirection(direction === 'output' ? 'output' : 'input');
 
         if (Array.isArray(bands) && bands.length >= 8) {
-          // Map 8 frequency bands (0..10000 basis points) symmetrically to 12 radial visualizer spikes
-          const mapped = [
-            bands[0], bands[1], bands[2], bands[3],
-            bands[4], bands[5], bands[6], bands[7],
-            bands[6], bands[4], bands[2], bands[0],
-          ].map((bp) => {
-            const pct = Math.round((bp / 10000) * 85) + 15;
-            return Math.max(15, Math.min(100, pct));
-          });
-          setWaveLevels(mapped);
+          setSegments(mapBandsTo24(bands));
+        } else {
+          const level = Math.max(0.12, Math.min(1, rms / 10000));
+          setSegments(
+            Array.from({ length: SEGMENT_COUNT }, (_, i) =>
+              Math.max(0.1, Math.min(1, level * (0.75 + 0.25 * Math.sin(i * 0.9))))
+            )
+          );
         }
       } else if (data.voice_event === 'duplex_state_changed') {
         const duplex = data.data;
@@ -83,15 +126,12 @@ export const ArcReactor: React.FC<ArcReactorProps> = ({
       }
     });
 
-    // Smooth signal decay when no new audio frames are arriving or during silence
     const decayInterval = setInterval(() => {
       const elapsed = Date.now() - lastPacketTimeRef.current;
-      if (elapsed > 120) {
+      if (elapsed > 110) {
         setActiveRms((prev) => Math.max(0, Math.round(prev * 0.82)));
-        setWaveLevels((prev) =>
-          prev.map((lvl) => Math.max(15, Math.round(lvl * 0.88)))
-        );
-        if (elapsed > 350) {
+        setSegments((prev) => prev.map((v) => Math.max(0.1, v * 0.88)));
+        if (elapsed > 360) {
           setIsSpeechActive(false);
           setVoiceDirection('idle');
         }
@@ -104,295 +144,235 @@ export const ArcReactor: React.FC<ArcReactorProps> = ({
     };
   }, []);
 
-  const effectiveStatus = isListening
-    ? 'listening'
-    : isSpeaking
-    ? 'speaking'
-    : isSpeechActive && voiceDirection === 'output'
-    ? 'speaking'
-    : isSpeechActive && voiceDirection === 'input'
-    ? 'listening'
-    : status;
+  const normalizedStatus: 'idle' | 'listening' | 'speaking' | 'acting' | 'error' = (() => {
+    if (status === 'error') return 'error';
+    if (isListening) return 'listening';
+    if (isSpeaking) return 'speaking';
+    if (isSpeechActive && voiceDirection === 'output') return 'speaking';
+    if (isSpeechActive && voiceDirection === 'input') return 'listening';
+    if (status === 'speaking') return 'speaking';
+    if (status === 'listening') return 'listening';
+    if (status === 'acting' || status === 'processing') return 'acting';
+    return 'idle';
+  })();
 
-  // Determine glow color, core gradient, and animation based on real duplex status
-  const getCoreColors = () => {
-    switch (effectiveStatus) {
-      case 'listening':
-        return {
-          glow: 'rgba(6, 182, 212, 0.9)',
-          core: 'from-cyan-400 via-teal-300 to-cyan-500',
-          border: 'border-cyan-400',
-          shadow: '0 0 35px rgba(6, 182, 212, 0.75), inset 0 0 20px rgba(6, 182, 212, 0.5)',
-          pulseSpeed: 'animate-pulse',
-        };
-      case 'processing':
-        return {
-          glow: 'rgba(245, 158, 11, 0.85)',
-          core: 'from-amber-400 via-orange-300 to-cyan-400',
-          border: 'border-amber-400',
-          shadow: '0 0 30px rgba(245, 158, 11, 0.65), inset 0 0 15px rgba(245, 158, 11, 0.4)',
-          pulseSpeed: 'animate-ping',
-        };
-      case 'speaking':
-        return {
-          glow: 'rgba(56, 189, 248, 0.9)',
-          core: 'from-sky-400 via-cyan-300 to-indigo-400',
-          border: 'border-sky-400',
-          shadow: '0 0 30px rgba(56, 189, 248, 0.7), inset 0 0 20px rgba(56, 189, 248, 0.4)',
-          pulseSpeed: 'animate-pulse',
-        };
-      default:
-        return {
-          glow: 'rgba(6, 182, 212, 0.5)',
-          core: 'from-cyan-500 via-teal-400 to-blue-600',
-          border: 'border-cyan-500/60',
-          shadow: '0 0 25px rgba(6, 182, 212, 0.5), inset 0 0 15px rgba(6, 182, 212, 0.25)',
-          pulseSpeed: 'animate-pulse-glow',
-        };
-    }
-  };
+  const palette = {
+    idle: {
+      aura: 'rgba(110, 123, 255, 0.16)',
+      auraOuter: 'rgba(110, 123, 255, 0.06)',
+      sphere: 'radial-gradient(circle at 35% 30%, #8E98FF 0%, #525ED9 48%, #262A54 100%)',
+      ringStroke: 'rgba(110, 123, 255, 0.34)',
+      border: 'rgba(255, 255, 255, 0.14)',
+      label: 'Tap to start live voice',
+      iconColor: '#F3F4F6',
+    },
+    listening: {
+      aura: 'rgba(110, 123, 255, 0.32)',
+      auraOuter: 'rgba(110, 123, 255, 0.11)',
+      sphere: 'radial-gradient(circle at 35% 30%, #A6AEFF 0%, #6E7BFF 46%, #2F3882 100%)',
+      ringStroke: 'rgba(110, 123, 255, 0.78)',
+      border: 'rgba(180, 188, 255, 0.38)',
+      label: 'Joren is listening. Tap to stop',
+      iconColor: '#FFFFFF',
+    },
+    speaking: {
+      aura: 'rgba(245, 165, 36, 0.28)',
+      auraOuter: 'rgba(245, 165, 36, 0.09)',
+      sphere: 'radial-gradient(circle at 35% 30%, #FCD385 0%, #F5A524 48%, #6B4110 100%)',
+      ringStroke: 'rgba(245, 165, 36, 0.80)',
+      border: 'rgba(253, 211, 133, 0.4)',
+      label: 'Joren is speaking. Tap to interrupt',
+      iconColor: '#111318',
+    },
+    acting: {
+      aura: 'rgba(148, 120, 255, 0.28)',
+      auraOuter: 'rgba(245, 165, 36, 0.10)',
+      sphere: 'radial-gradient(circle at 35% 30%, #C4B5FD 0%, #7C6EFF 46%, #6B4110 100%)',
+      ringStroke: 'rgba(167, 139, 250, 0.78)',
+      border: 'rgba(221, 214, 254, 0.35)',
+      label: 'Joren is acting on screen. Tap to stop',
+      iconColor: '#FFFFFF',
+    },
+    error: {
+      aura: 'rgba(242, 95, 92, 0.26)',
+      auraOuter: 'rgba(242, 95, 92, 0.08)',
+      sphere: 'radial-gradient(circle at 35% 30%, #F99896 0%, #F25F5C 50%, #5F2020 100%)',
+      ringStroke: 'rgba(242, 95, 92, 0.72)',
+      border: 'rgba(249, 152, 150, 0.38)',
+      label: 'Voice session error. Tap to retry',
+      iconColor: '#FFFFFF',
+    },
+  }[normalizedStatus];
 
-  const colors = getCoreColors();
-  const rmsScale = 1.0 + Math.min(0.25, (activeRms / 10000) * 0.4);
+  const energyBoost = reducedMotion ? 0 : Math.min(0.14, (activeRms / 10000) * 0.24);
+  const orbScale = 1 + energyBoost + (isHovered ? 0.03 : 0);
 
-  if (compact) {
+  if (isCompact) {
+    const compactSize = size && size < 80 ? size : 40;
     return (
-      <div
+      <button
+        type="button"
         onClick={onTriggerMic}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onTriggerMic?.();
-          }
-        }}
-        role="button"
-        tabIndex={0}
-        aria-label={
-          effectiveStatus === 'listening'
-            ? 'Joren is Listening'
-            : effectiveStatus === 'speaking'
-            ? 'Joren is Speaking'
-            : 'Activate voice assistant Joren'
-        }
-        className={`relative flex items-center justify-center cursor-pointer group rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${className}`}
-        style={{ width: 44, height: 44 }}
-        title={
-          effectiveStatus === 'listening'
-            ? 'Joren is Listening...'
-            : effectiveStatus === 'speaking'
-            ? 'Joren is Speaking...'
-            : 'Click to activate voice'
-        }
+        aria-label={palette.label}
+        title={palette.label}
+        className={`relative flex items-center justify-center rounded-full cursor-pointer transition-transform duration-150 focus-visible:ring-2 focus-visible:ring-[#6E7BFF] ${className}`}
+        style={{ width: compactSize, height: compactSize }}
       >
-        {/* Compact Orbit Ring */}
-        <div className="absolute inset-0 rounded-full border border-dashed border-cyan-500/40 animate-spin-slow" />
-        <div className="absolute inset-1 rounded-full border border-cyan-400/20 animate-spin-reverse-slow" />
-
-        {/* Real-time Signal-modulated Core */}
-        <div
-          className={`w-7 h-7 rounded-full bg-gradient-to-tr ${colors.core} flex items-center justify-center shadow-lg transition-all duration-100 group-hover:scale-110`}
+        <span
+          className={`absolute inset-0 rounded-full ${
+            !reducedMotion && normalizedStatus !== 'idle' ? 'animate-breathe' : ''
+          }`}
           style={{
-            boxShadow: colors.shadow,
-            transform: `scale(${rmsScale})`,
+            background: `radial-gradient(circle, ${palette.aura} 0%, transparent 72%)`,
+            transform: `scale(${1.18 + energyBoost})`,
+          }}
+        />
+        <span
+          className="relative flex items-center justify-center rounded-full transition-transform duration-100"
+          style={{
+            width: compactSize - 8,
+            height: compactSize - 8,
+            background: palette.sphere,
+            border: `1px solid ${palette.border}`,
+            transform: `scale(${1 + energyBoost * 0.6})`,
+            boxShadow: `0 6px 20px ${palette.aura}`,
           }}
         >
-          {effectiveStatus === 'listening' ? (
-            <Radio className="w-3.5 h-3.5 text-slate-950 animate-pulse" />
-          ) : effectiveStatus === 'processing' ? (
-            <Activity className="w-3.5 h-3.5 text-slate-950 animate-spin" />
-          ) : effectiveStatus === 'speaking' ? (
-            <Zap className="w-3.5 h-3.5 text-slate-950 animate-pulse" />
+          {normalizedStatus === 'error' ? (
+            <AlertCircle className="w-3.5 h-3.5" style={{ color: palette.iconColor }} />
+          ) : normalizedStatus === 'speaking' ? (
+            <Volume2 className="w-3.5 h-3.5" style={{ color: palette.iconColor }} />
+          ) : normalizedStatus === 'listening' ? (
+            <Square className="w-3 h-3 fill-current" style={{ color: palette.iconColor }} />
           ) : (
-            <Sparkles className="w-3.5 h-3.5 text-slate-950" />
+            <Mic className="w-3.5 h-3.5" style={{ color: palette.iconColor }} />
           )}
-        </div>
-      </div>
+        </span>
+      </button>
     );
   }
+
+  const orbCoreSize = Math.round(size * 0.48);
+  const svgRadius = size * 0.34;
+  const center = size / 2;
 
   return (
     <div
       className={`relative flex items-center justify-center select-none ${className}`}
       style={{ width: size, height: size }}
     >
-      {/* Dynamic Real-Signal Audio Waveform Spikes (Radiating 360) */}
-      {(effectiveStatus === 'listening' || effectiveStatus === 'speaking') && (
-        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-          {waveLevels.map((lvl, idx) => {
-            const angle = (idx * 360) / waveLevels.length;
-            const barColor =
-              effectiveStatus === 'speaking' ? 'bg-sky-400/90' : 'bg-cyan-400/90';
-            const barGlow =
-              effectiveStatus === 'speaking'
-                ? '0 0 10px rgba(56, 189, 248, 0.9)'
-                : '0 0 10px rgba(6, 182, 212, 0.9)';
-
-            return (
-              <div
-                key={idx}
-                className={`absolute w-1 rounded-full ${barColor} transition-all duration-75`}
-                style={{
-                  height: `${lvl}%`,
-                  transform: `rotate(${angle}deg) translateY(-${size * 0.46}px)`,
-                  boxShadow: barGlow,
-                }}
-              />
-            );
-          })}
-        </div>
-      )}
-
-      {/* Layer 1: Outermost Tech Coordinate Ring */}
-      <svg
-        className="absolute inset-0 w-full h-full animate-spin-slow pointer-events-none opacity-60"
-        viewBox="0 0 300 300"
-      >
-        <circle
-          cx="150"
-          cy="150"
-          r="140"
-          fill="none"
-          stroke="rgba(6, 182, 212, 0.2)"
-          strokeWidth="1"
-          strokeDasharray="4 8 12 8"
-        />
-        <circle
-          cx="150"
-          cy="150"
-          r="132"
-          fill="none"
-          stroke="rgba(6, 182, 212, 0.4)"
-          strokeWidth="1.5"
-          strokeDasharray="80 15 30 15 120 20"
-        />
-        {/* Cardinal Markers */}
-        <text x="145" y="18" fill="#22d3ee" fontSize="8" fontFamily="JetBrains Mono" opacity="0.8">
-          000°
-        </text>
-        <text x="274" y="153" fill="#22d3ee" fontSize="8" fontFamily="JetBrains Mono" opacity="0.8">
-          090°
-        </text>
-        <text x="145" y="292" fill="#22d3ee" fontSize="8" fontFamily="JetBrains Mono" opacity="0.8">
-          180°
-        </text>
-        <text x="8" y="153" fill="#22d3ee" fontSize="8" fontFamily="JetBrains Mono" opacity="0.8">
-          270°
-        </text>
-      </svg>
-
-      {/* Layer 2: Counter-rotating Geometrical Ring */}
-      <svg
-        className="absolute inset-4 w-[calc(100%-2rem)] h-[calc(100%-2rem)] animate-spin-reverse-slow pointer-events-none opacity-75"
-        viewBox="0 0 260 260"
-      >
-        <circle
-          cx="130"
-          cy="130"
-          r="115"
-          fill="none"
-          stroke="rgba(6, 182, 212, 0.35)"
-          strokeWidth="2"
-          strokeDasharray="20 40 60 40"
-        />
-        {/* Chevron Arcs */}
-        {[0, 60, 120, 180, 240, 300].map((deg) => (
-          <path
-            key={deg}
-            d="M 130 20 L 135 28 L 125 28 Z"
-            fill="#06b6d4"
-            transform={`rotate(${deg} 130 130)`}
-            opacity="0.85"
-          />
-        ))}
-      </svg>
-
-      {/* Layer 3: Inner High-Frequency Ring */}
-      <svg
-        className="absolute inset-10 w-[calc(100%-5rem)] h-[calc(100%-5rem)] animate-spin-slow pointer-events-none opacity-85"
-        viewBox="0 0 200 200"
-      >
-        <circle
-          cx="100"
-          cy="100"
-          r="82"
-          fill="none"
-          stroke="rgba(34, 211, 238, 0.5)"
-          strokeWidth="1.5"
-          strokeDasharray="6 6"
-        />
-        <circle
-          cx="100"
-          cy="100"
-          r="74"
-          fill="none"
-          stroke="rgba(6, 182, 212, 0.25)"
-          strokeWidth="4"
-          strokeDasharray="30 20 50 15"
-        />
-      </svg>
-
-      {/* Center Core: Interactive Arc Reactor Button with Real-time Energy Modulation */}
+      {/* Ambient layered aura */}
       <div
-        onClick={onTriggerMic}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onTriggerMic?.();
-          }
-        }}
-        onMouseEnter={() => setIsCoreHovered(true)}
-        onMouseLeave={() => setIsCoreHovered(false)}
-        role="button"
-        tabIndex={0}
-        aria-label="Activate Voice Assistant Joren"
-        className={`relative z-10 w-28 h-28 rounded-full bg-gradient-to-tr ${colors.core} flex flex-col items-center justify-center cursor-pointer transition-all duration-100 active:scale-95 group focus:outline-none focus:ring-2 focus:ring-cyan-400 focus:ring-offset-4 focus:ring-offset-[#030712]`}
+        className={`absolute inset-0 rounded-full pointer-events-none transition-all duration-500 ${
+          !reducedMotion ? 'animate-breathe' : ''
+        }`}
         style={{
-          boxShadow: colors.shadow,
-          transform: `scale(${isCoreHovered ? rmsScale * 1.05 : rmsScale})`,
+          background: `radial-gradient(circle, ${palette.aura} 0%, ${palette.auraOuter} 45%, transparent 72%)`,
+          transform: `scale(${1.02 + energyBoost * 0.9})`,
+        }}
+      />
+
+      {/* Soft concentric studio ring */}
+      <div
+        className="absolute rounded-full pointer-events-none transition-colors duration-500"
+        style={{
+          width: size * 0.78,
+          height: size * 0.78,
+          border: '1px solid rgba(255, 255, 255, 0.06)',
+        }}
+      />
+
+      {/* 24-segment circular real-time acoustic wave */}
+      <svg
+        className="absolute inset-0 w-full h-full pointer-events-none"
+        viewBox={`0 0 ${size} ${size}`}
+        aria-hidden="true"
+      >
+        {segments.map((amp, idx) => {
+          const angle = (idx / SEGMENT_COUNT) * Math.PI * 2 - Math.PI / 2;
+          const baseLen = normalizedStatus === 'idle' ? size * 0.025 : size * 0.032;
+          const activeLen =
+            normalizedStatus === 'idle'
+              ? size * 0.018 * amp
+              : size * 0.095 * amp;
+          const r1 = svgRadius;
+          const r2 = svgRadius + baseLen + activeLen;
+          const x1 = center + Math.cos(angle) * r1;
+          const y1 = center + Math.sin(angle) * r1;
+          const x2 = center + Math.cos(angle) * r2;
+          const y2 = center + Math.sin(angle) * r2;
+
+          return (
+            <line
+              key={idx}
+              x1={x1}
+              y1={y1}
+              x2={x2}
+              y2={y2}
+              stroke={palette.ringStroke}
+              strokeWidth={Math.max(2.5, size * 0.014)}
+              strokeLinecap="round"
+              style={{
+                transition: reducedMotion ? 'none' : 'all 75ms ease-out',
+                opacity: normalizedStatus === 'idle' ? 0.35 + amp * 0.25 : 0.45 + amp * 0.55,
+              }}
+            />
+          );
+        })}
+      </svg>
+
+      {/* Satin-glass interactive central voice orb */}
+      <button
+        type="button"
+        onClick={onTriggerMic}
+        onMouseEnter={() => setIsHovered(true)}
+        onMouseLeave={() => setIsHovered(false)}
+        aria-label={palette.label}
+        title={palette.label}
+        className="relative z-10 rounded-full flex items-center justify-center cursor-pointer transition-transform duration-150 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#6E7BFF] focus-visible:ring-offset-4 focus-visible:ring-offset-[#0D0E11]"
+        style={{
+          width: orbCoreSize,
+          height: orbCoreSize,
+          background: palette.sphere,
+          border: `1px solid ${palette.border}`,
+          boxShadow: `0 18px 44px rgba(0, 0, 0, 0.48), 0 0 40px ${palette.aura}, inset 0 2px 14px rgba(255, 255, 255, 0.24)`,
+          transform: `scale(${orbScale})`,
         }}
       >
-        {/* Core Tech Segment Overlay */}
-        <div className="absolute inset-1.5 rounded-full border-2 border-dashed border-slate-950/40 animate-spin-slow" />
-        <div className="absolute inset-3 rounded-full border border-white/40 opacity-80" />
-
-        {/* Center Indicator Icon & Status */}
-        <div className="relative z-10 flex flex-col items-center justify-center text-slate-950">
-          {effectiveStatus === 'listening' ? (
-            <>
-              <Radio className="w-8 h-8 animate-bounce mb-0.5" />
-              <span className="text-[10px] font-black tracking-widest font-mono uppercase">
-                LISTENING
-              </span>
-            </>
-          ) : effectiveStatus === 'processing' ? (
-            <>
-              <Activity className="w-8 h-8 animate-spin mb-0.5" />
-              <span className="text-[10px] font-black tracking-widest font-mono uppercase">
-                PROCESSING
-              </span>
-            </>
-          ) : effectiveStatus === 'speaking' ? (
-            <>
-              <Zap className="w-8 h-8 animate-pulse mb-0.5" />
-              <span className="text-[10px] font-black tracking-widest font-mono uppercase">
-                SPEAKING
-              </span>
-            </>
-          ) : (
-            <>
-              <Mic className="w-8 h-8 group-hover:scale-110 transition-transform mb-0.5" />
-              <span className="text-[10px] font-black tracking-widest font-mono uppercase opacity-90">
-                JOREN
-              </span>
-            </>
-          )}
-        </div>
-
-        {/* Outer Glow Pulse Effect */}
-        <div
-          className={`absolute -inset-2 rounded-full border border-cyan-400/50 opacity-40 ${colors.pulseSpeed} pointer-events-none`}
+        {/* Subtle top satin glass highlight */}
+        <span
+          className="absolute inset-x-4 top-2 h-1/3 rounded-full pointer-events-none"
+          style={{
+            background:
+              'linear-gradient(180deg, rgba(255, 255, 255, 0.28) 0%, rgba(255, 255, 255, 0) 100%)',
+          }}
         />
-      </div>
+
+        <span className="relative z-10 flex items-center justify-center">
+          {normalizedStatus === 'error' ? (
+            <AlertCircle
+              style={{ width: orbCoreSize * 0.28, height: orbCoreSize * 0.28, color: palette.iconColor }}
+            />
+          ) : normalizedStatus === 'speaking' ? (
+            <Volume2
+              style={{ width: orbCoreSize * 0.28, height: orbCoreSize * 0.28, color: palette.iconColor }}
+            />
+          ) : normalizedStatus === 'acting' ? (
+            <Sparkles
+              style={{ width: orbCoreSize * 0.26, height: orbCoreSize * 0.26, color: palette.iconColor }}
+            />
+          ) : normalizedStatus === 'listening' ? (
+            <Mic
+              style={{ width: orbCoreSize * 0.28, height: orbCoreSize * 0.28, color: palette.iconColor }}
+            />
+          ) : (
+            <Mic
+              className="opacity-95"
+              style={{ width: orbCoreSize * 0.27, height: orbCoreSize * 0.27, color: palette.iconColor }}
+            />
+          )}
+        </span>
+      </button>
     </div>
   );
 };

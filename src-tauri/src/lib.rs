@@ -24,7 +24,9 @@ pub mod db;
 pub mod embedding;
 pub mod events;
 pub mod llm;
+pub mod mcp;
 pub mod memory;
+pub mod overlay;
 pub mod plugins;
 pub mod policy;
 pub mod providers;
@@ -35,6 +37,7 @@ pub mod skills;
 pub mod task;
 pub mod tools;
 pub mod tts;
+pub mod uia;
 pub mod voice;
 pub mod weather;
 pub mod windows;
@@ -70,19 +73,14 @@ pub async fn transcribe_audio(
         options.language = lang;
     }
 
-    if let Ok(Some(groq_key)) = cred_store.get_credential("groq") {
-        let adapter = voice::CloudSTTAdapter::new("groq", "https://api.groq.com/openai/v1/audio/transcriptions");
-        adapter.set_api_key(Some(groq_key));
-        let transcript = adapter.transcribe(&audio_buf, &options, &cancel).await.map_err(|e| e.to_string())?;
-        return Ok(transcript.text);
-    } else if let Ok(Some(openai_key)) = cred_store.get_credential("openai") {
+    if let Ok(Some(openai_key)) = cred_store.get_credential("openai") {
         let adapter = voice::CloudSTTAdapter::new("openai", "https://api.openai.com/v1/audio/transcriptions");
         adapter.set_api_key(Some(openai_key));
         let transcript = adapter.transcribe(&audio_buf, &options, &cancel).await.map_err(|e| e.to_string())?;
         return Ok(transcript.text);
     }
 
-    Err("No Groq or OpenAI API key configured. Please set an API key in Settings -> Models & Providers for speech recognition.".to_string())
+    Err("No OpenAI API key configured. Please add an OpenAI API key in Settings -> Models & Providers for speech recognition.".to_string())
 }
 
 #[tauri::command]
@@ -310,7 +308,7 @@ pub async fn conversation_execute_turn(
         let status = core.get_turn_status(&tid).await;
         let prov_id = status
             .map(|s| s.model_selection.provider_id)
-            .unwrap_or_else(|| "groq".to_string());
+            .unwrap_or_else(|| "gemini".to_string());
         cred_store.get_credential(&prov_id).ok().flatten()
     } else {
         None
@@ -642,7 +640,7 @@ pub async fn voice_session_submit_transcript(
     let sid = events::VoiceSessionId::from_string(session_id);
     let creds = if let Some(ref settings) = app_settings {
         let cred_store = ai::SettingsCredentialStore::from_json_value(settings);
-        let prov = provider_id.clone().unwrap_or_else(|| "groq".to_string());
+        let prov = provider_id.clone().unwrap_or_else(|| "gemini".to_string());
         cred_store.get_credential(&prov).ok().flatten()
     } else {
         None
@@ -695,16 +693,119 @@ pub fn browser_set_clipping_region(
     cef::tabs::set_clipping_region(&serde_json::json!({ "cutouts": cutouts }))
 }
 
+const LIVE_VOICE_SYSTEM_PROMPT: &str = "\
+You are Joren, a calm, sharp, multilingual desktop voice assistant running locally on the user's PC. \
+Respond naturally in concise spoken sentences matching the user's language (English, Hindi, Hinglish, etc.). \
+Avoid markdown formatting, bullet lists, or reading out raw URLs/JSON. \
+You can observe the screen, draw helpful overlay guides, interact with Windows UI Automation controls, and run browser or computer tools through Joren's safety policy engine. \
+If an action requires physical hand approval (payments, deletions, terminal commands, or blind clicks), ask the user to confirm on screen and never claim it succeeded before confirmation.";
+
 #[tauri::command]
 pub async fn realtime_voice_start(
-    _conversation_id: String,
-    _provider_id: Option<String>,
-    _engine: State<'_, std::sync::Arc<voice::RealtimeVoiceEngine>>,
+    conversation_id: String,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    screen_share: Option<bool>,
+    db: State<'_, DbState>,
+    registry: State<'_, tools::ToolRegistry>,
+    engine: State<'_, std::sync::Arc<voice::RealtimeVoiceEngine>>,
 ) -> Result<String, String> {
-    Err(
-        "Realtime S2S voice transport is not implemented yet; use standard push-to-talk voice mode."
-            .to_string(),
-    )
+    let prov = provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gemini")
+        .to_ascii_lowercase();
+
+    let display_name = match prov.as_str() {
+        "gemini" => "Gemini",
+        "openai" => "OpenAI",
+        "openrouter" => "OpenRouter",
+        other => {
+            return Err(format!(
+                "Unsupported Live voice provider '{}'. Choose gemini, openai, or openrouter.",
+                other
+            ));
+        }
+    };
+
+    let settings = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        db::get_all_settings(&conn).unwrap_or_default()
+    };
+    let cred_store = ai::SettingsCredentialStore::new(settings);
+    let api_key = cred_store
+        .get_credential(&prov)
+        .map_err(|e| e.to_string())?
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Please add your {} API key in Settings before starting Live voice.",
+                display_name
+            )
+        })?;
+
+    let resolved_model = model_id
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| ai::registry::default_realtime_model(&prov).to_string());
+
+    let tools_list = registry.list();
+    let system_prompt = LIVE_VOICE_SYSTEM_PROMPT.to_string();
+
+    let adapter: std::sync::Arc<dyn voice::realtime::RealtimeSessionAdapter> = match prov.as_str() {
+        "gemini" => std::sync::Arc::new(
+            voice::realtime::gemini_live::GeminiLiveAdapter::connect(
+                api_key,
+                resolved_model,
+                system_prompt,
+                tools_list,
+            )
+            .await
+            .map_err(|e| e.to_string())?,
+        ),
+        "openai" => std::sync::Arc::new(
+            voice::realtime::openai_realtime::OpenAIRealtimeAdapter::connect_openai(
+                api_key,
+                resolved_model,
+                system_prompt,
+                tools_list,
+            )
+            .await
+            .map_err(|e| e.to_string())?,
+        ),
+        "openrouter" => std::sync::Arc::new(
+            voice::realtime::openai_realtime::OpenAIRealtimeAdapter::connect_openrouter(
+                api_key,
+                resolved_model,
+                system_prompt,
+                tools_list,
+            )
+            .await
+            .map_err(|e| e.to_string())?,
+        ),
+        _ => unreachable!(),
+    };
+
+    let cid = events::ConversationId::from_string(conversation_id);
+    let mode_str = if screen_share.unwrap_or(false) {
+        "vision"
+    } else {
+        "voice"
+    };
+    let session_id = engine
+        .start_live_session_with_screen(
+            cid,
+            prov,
+            Some(resolved_model),
+            mode_str,
+            screen_share.unwrap_or(false),
+            adapter,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(session_id.to_string())
 }
 
 #[tauri::command]
@@ -715,10 +816,142 @@ pub async fn realtime_voice_stop(
 }
 
 #[tauri::command]
+pub async fn realtime_voice_set_screen_share(
+    enabled: bool,
+    engine: State<'_, std::sync::Arc<voice::RealtimeVoiceEngine>>,
+) -> Result<bool, String> {
+    engine.set_screen_share(enabled).await;
+    Ok(enabled)
+}
+
+#[tauri::command]
+pub async fn realtime_voice_send_text(
+    text: String,
+    engine: State<'_, std::sync::Arc<voice::RealtimeVoiceEngine>>,
+) -> Result<(), String> {
+    engine.send_text(text).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn realtime_voice_status(
+    engine: State<'_, std::sync::Arc<voice::RealtimeVoiceEngine>>,
+) -> Result<serde_json::Value, String> {
+    let status = engine.status().await;
+    serde_json::to_value(status).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn realtime_voice_get_status(
     controller: State<'_, std::sync::Arc<voice::VoiceController>>,
 ) -> Result<voice::VoiceStatusSummary, String> {
     Ok(controller.status_summary().await)
+}
+
+#[tauri::command]
+pub fn overlay_draw(commands: serde_json::Value) -> Result<serde_json::Value, String> {
+    mcp::apply_overlay_commands(&commands)
+}
+
+#[tauri::command]
+pub fn overlay_clear() -> Result<serde_json::Value, String> {
+    overlay::clear()?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command]
+pub fn overlay_show_numbers(max_controls: Option<usize>) -> Result<serde_json::Value, String> {
+    let controls = uia::uia_list_controls(None, max_controls.unwrap_or(overlay::MAX_VOICE_PICK_NUMBER as usize))?;
+    let count = overlay::show_numbers(&controls)?;
+    Ok(serde_json::json!({ "ok": true, "count": count, "controls": controls }))
+}
+
+#[tauri::command]
+pub fn overlay_status() -> Result<serde_json::Value, String> {
+    serde_json::to_value(overlay::status()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn uia_list_controls(
+    hwnd: Option<isize>,
+    max_controls: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    let controls = uia::uia_list_controls(hwnd, max_controls.unwrap_or(uia::DEFAULT_MAX_CONTROLS))?;
+    serde_json::to_value(controls).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn uia_act_control(
+    ref_id: String,
+    action: String,
+    value: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let msg = uia::uia_act_control(&ref_id, &action, value.as_deref())?;
+    Ok(serde_json::json!({ "ok": true, "message": msg }))
+}
+
+#[tauri::command]
+pub fn computer_set_mode(mode: String) -> Result<String, String> {
+    let parsed = match mode.trim().to_ascii_lowercase().as_str() {
+        "guide" => tools::domains::computer_vision::ControlMode::Guide,
+        "background" => tools::domains::computer_vision::ControlMode::Background,
+        "execute" => tools::domains::computer_vision::ControlMode::Execute,
+        other => {
+            return Err(format!(
+                "Invalid mode '{}'. Expected 'guide', 'background', or 'execute'.",
+                other
+            ));
+        }
+    };
+    tools::domains::computer_vision::set_control_mode(parsed);
+    Ok(mode.trim().to_ascii_lowercase())
+}
+
+#[tauri::command]
+pub fn computer_get_mode() -> Result<String, String> {
+    let mode = match tools::domains::computer_vision::get_control_mode() {
+        tools::domains::computer_vision::ControlMode::Guide => "guide",
+        tools::domains::computer_vision::ControlMode::Background => "background",
+        tools::domains::computer_vision::ControlMode::Execute => "execute",
+    };
+    Ok(mode.to_string())
+}
+
+#[tauri::command]
+pub fn wake_word_enroll_sample(
+    duration_ms: Option<u64>,
+    app: tauri::AppHandle,
+) -> Result<voice::wake_word::WakeWordStatus, String> {
+    voice::wake_word::GLOBAL_WAKE_WORD_SVC.enroll_sample(duration_ms.unwrap_or(2000), Some(&app))
+}
+
+#[tauri::command]
+pub fn wake_word_clear_enrollment(
+    app: tauri::AppHandle,
+) -> Result<voice::wake_word::WakeWordStatus, String> {
+    Ok(voice::wake_word::GLOBAL_WAKE_WORD_SVC.clear_enrollment(Some(&app)))
+}
+
+#[tauri::command]
+pub fn wake_word_get_enrollment_status() -> Result<voice::wake_word::WakeWordStatus, String> {
+    Ok(voice::wake_word::GLOBAL_WAKE_WORD_SVC.get_status())
+}
+
+#[tauri::command]
+pub async fn mcp_start(
+    port: Option<u16>,
+    app: tauri::AppHandle,
+) -> Result<mcp::McpStatus, String> {
+    mcp::start(app, port.unwrap_or(mcp::DEFAULT_MCP_PORT)).await
+}
+
+#[tauri::command]
+pub fn mcp_stop() -> Result<mcp::McpStatus, String> {
+    Ok(mcp::stop())
+}
+
+#[tauri::command]
+pub fn mcp_status() -> Result<mcp::McpStatus, String> {
+    Ok(mcp::status())
 }
 
 #[tauri::command]
@@ -767,6 +1000,10 @@ pub fn run() {
             }));
             crate::voice::wake_word::start_wake_word_watcher(app.handle().clone(), core_arc.tokio_rt.handle().clone());
             crate::awareness::start_proactive_watcher(app.handle().clone(), core_arc.tokio_rt.handle().clone());
+            #[cfg(target_os = "windows")]
+            if let Err(e) = crate::uia::hooks::ensure_hooks_installed() {
+                eprintln!("[UIA] Failed to install safety hooks: {}", e);
+            }
             Ok(())
         })
         .on_window_event(|_window, event| match event {
@@ -989,7 +1226,24 @@ pub fn run() {
             voice_get_status,
             realtime_voice_start,
             realtime_voice_stop,
+            realtime_voice_set_screen_share,
+            realtime_voice_send_text,
+            realtime_voice_status,
             realtime_voice_get_status,
+            overlay_draw,
+            overlay_clear,
+            overlay_show_numbers,
+            overlay_status,
+            uia_list_controls,
+            uia_act_control,
+            computer_set_mode,
+            computer_get_mode,
+            wake_word_enroll_sample,
+            wake_word_clear_enrollment,
+            wake_word_get_enrollment_status,
+            mcp_start,
+            mcp_stop,
+            mcp_status,
             voice_list_devices,
             voice_set_input_device,
             voice_set_output_device,
@@ -1005,6 +1259,8 @@ pub fn run() {
     app.run(|_app_handle, event| {
         #[cfg(target_os = "windows")]
         if let tauri::RunEvent::WindowEvent { event: tauri::WindowEvent::CloseRequested { .. }, .. } = event {
+            let _ = crate::mcp::stop();
+            let _ = crate::overlay::clear();
             crate::llm::stop_local_llm_sync();
         }
     });

@@ -450,18 +450,16 @@ pub async fn run_autonomous_browser_loop(
         .get("aiMode")
         .cloned()
         .unwrap_or_else(|| "api".to_string());
-    let provider_id = if ai_mode == "local" {
-        "local".to_string()
-    } else {
-        settings
-            .get("selectedProvider")
-            .cloned()
-            .unwrap_or_else(|| "groq".to_string())
-    };
+    let provider_id = settings
+        .get("selectedProvider")
+        .cloned()
+        .filter(|s| matches!(s.as_str(), "gemini" | "openai" | "openrouter"))
+        .unwrap_or_else(|| "gemini".to_string());
     let model = settings
         .get("selectedModel")
         .cloned()
-        .unwrap_or_else(|| "llama-3.3-70b-versatile".to_string());
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "gemini-2.5-flash".to_string());
 
     let mut registry = crate::ai::ProviderRegistry::standard_builtins();
     if let Some(custom_providers_raw) = settings.get("customProviders") {

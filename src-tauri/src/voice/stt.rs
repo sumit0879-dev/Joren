@@ -79,7 +79,7 @@ impl WebSpeechSTTBridge {
 /// Mode B: Trait for engines that transcribe raw audio frames.
 /// Follows Phase 1 dyn-compatible boxed future design pattern.
 pub trait STTAdapter: Send + Sync {
-    /// Identifying name of this STT adapter (e.g. "groq-whisper", "mock-stt").
+    /// Identifying name of this STT adapter (e.g. "openai-whisper", "mock-stt").
     fn name(&self) -> &str;
 
     /// Transcribes an `AudioBuffer` into a normalized `Transcript`.
@@ -171,7 +171,7 @@ impl STTAdapter for MockSTTAdapter {
     }
 }
 
-/// Cloud STT adapter for Whisper-compatible endpoints (Groq, OpenAI).
+/// Cloud STT adapter for Whisper-compatible endpoints (OpenAI default, Groq compatible).
 pub struct CloudSTTAdapter {
     provider_id: String,
     #[allow(dead_code)]
@@ -270,17 +270,17 @@ impl STTAdapter for CloudSTTAdapter {
 
             let endpoint = if !self.endpoint_url.trim().is_empty() {
                 self.endpoint_url.trim().to_string()
-            } else if self.provider_id == "openai" {
-                "https://api.openai.com/v1/audio/transcriptions".to_string()
-            } else {
+            } else if self.provider_id == "groq" {
                 "https://api.groq.com/openai/v1/audio/transcriptions".to_string()
+            } else {
+                "https://api.openai.com/v1/audio/transcriptions".to_string()
             };
 
             let raw_model_name = options.model.clone().unwrap_or_else(|| {
-                if self.provider_id == "openai" {
-                    "whisper-1".to_string()
-                } else {
+                if self.provider_id == "groq" {
                     "whisper-large-v3".to_string()
+                } else {
+                    "whisper-1".to_string()
                 }
             });
             let model_name = strip_crlf(&raw_model_name);

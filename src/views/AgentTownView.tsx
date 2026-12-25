@@ -38,7 +38,7 @@ const INITIAL_FALLBACK_STATE: AgentTownState = {
   mission_id: null,
   goal: null,
   status: 'idle',
-  phase: 'Standby · Command Deck Ready',
+  phase: 'Ready · Waiting for mission',
   progress_pct: 0,
   agents: [
     {
@@ -46,7 +46,7 @@ const INITIAL_FALLBACK_STATE: AgentTownState = {
       name: 'Nova',
       role: 'Lead Architect',
       specialty: 'Decomposition, planning & synthesis',
-      accent: '#22d3ee',
+      accent: '#6E7BFF',
       status: 'idle',
       x: 150,
       y: 135,
@@ -54,15 +54,15 @@ const INITIAL_FALLBACK_STATE: AgentTownState = {
       target_y: 135,
       desk_x: 150,
       desk_y: 135,
-      bubble_text: 'Standby in command bay',
+      bubble_text: 'Ready to plan',
       tasks_completed: 0,
     },
     {
       id: 'browser_scout',
       name: 'Vega',
       role: 'Browser Scout',
-      specialty: 'Live web search & CEF inspection',
-      accent: '#38bdf8',
+      specialty: 'Live web search & page inspection',
+      accent: '#818CFF',
       status: 'idle',
       x: 380,
       y: 120,
@@ -70,7 +70,7 @@ const INITIAL_FALLBACK_STATE: AgentTownState = {
       target_y: 120,
       desk_x: 380,
       desk_y: 120,
-      bubble_text: 'CEF scouts armed',
+      bubble_text: 'Browser ready',
       tasks_completed: 0,
     },
     {
@@ -78,7 +78,7 @@ const INITIAL_FALLBACK_STATE: AgentTownState = {
       name: 'Kael',
       role: 'Systems Engineer',
       specialty: 'Desktop automation, OS & code ops',
-      accent: '#a855f7',
+      accent: '#A78BFA',
       status: 'idle',
       x: 610,
       y: 135,
@@ -86,7 +86,7 @@ const INITIAL_FALLBACK_STATE: AgentTownState = {
       target_y: 135,
       desk_x: 610,
       desk_y: 135,
-      bubble_text: 'System telemetry nominal',
+      bubble_text: 'Systems nominal',
       tasks_completed: 0,
     },
     {
@@ -94,7 +94,7 @@ const INITIAL_FALLBACK_STATE: AgentTownState = {
       name: 'Lyra',
       role: 'QA Reviewer',
       specialty: 'Verification, edge-case & risk audit',
-      accent: '#34d399',
+      accent: '#34D399',
       status: 'idle',
       x: 230,
       y: 350,
@@ -102,7 +102,7 @@ const INITIAL_FALLBACK_STATE: AgentTownState = {
       target_y: 350,
       desk_x: 230,
       desk_y: 350,
-      bubble_text: 'Verification suite ready',
+      bubble_text: 'Checks ready',
       tasks_completed: 0,
     },
     {
@@ -110,7 +110,7 @@ const INITIAL_FALLBACK_STATE: AgentTownState = {
       name: 'Orion',
       role: 'Visual Designer',
       specialty: 'Visual Hub dashboards & briefs',
-      accent: '#f59e0b',
+      accent: '#F5A524',
       status: 'idle',
       x: 530,
       y: 350,
@@ -118,7 +118,7 @@ const INITIAL_FALLBACK_STATE: AgentTownState = {
       target_y: 350,
       desk_x: 530,
       desk_y: 350,
-      bubble_text: 'Canvas renderer hot',
+      bubble_text: 'Canvas ready',
       tasks_completed: 0,
     },
   ],
@@ -182,12 +182,12 @@ export const AgentTownView: React.FC = () => {
           const h = canvas.height;
           const st = stateRef.current;
 
-          // Clear dark command deck background
-          ctx.fillStyle = '#060a13';
+          // Clear matte studio background
+          ctx.fillStyle = '#0D0E11';
           ctx.fillRect(0, 0, w, h);
 
-          // Blueprint perspective grid
-          ctx.strokeStyle = 'rgba(34, 211, 238, 0.06)';
+          // Subtle studio dot/hairline grid
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.035)';
           ctx.lineWidth = 1;
           for (let gx = 0; gx <= w; gx += 38) {
             ctx.beginPath();
@@ -202,59 +202,59 @@ export const AgentTownView: React.FC = () => {
             ctx.stroke();
           }
 
-          // Room zone glow under center briefing table
+          // Calm indigo ambient glow under center table
           const pulse = 0.5 + 0.5 * Math.sin(ts / 650);
           const tableGrad = ctx.createRadialGradient(380, 235, 10, 380, 235, 130);
-          tableGrad.addColorStop(0, `rgba(34, 211, 238, ${0.12 + pulse * 0.06})`);
-          tableGrad.addColorStop(1, 'rgba(34, 211, 238, 0)');
+          tableGrad.addColorStop(0, `rgba(110, 123, 255, ${0.10 + pulse * 0.04})`);
+          tableGrad.addColorStop(1, 'rgba(110, 123, 255, 0)');
           ctx.fillStyle = tableGrad;
           ctx.fillRect(240, 110, 280, 250);
 
-          // Central Holographic Briefing Table
+          // Central Studio Table
           ctx.save();
-          ctx.fillStyle = '#0d172a';
-          ctx.strokeStyle = 'rgba(34, 211, 238, 0.45)';
-          ctx.lineWidth = 2;
+          ctx.fillStyle = '#14161B';
+          ctx.strokeStyle = 'rgba(110, 123, 255, 0.35)';
+          ctx.lineWidth = 1.5;
           ctx.beginPath();
-          ctx.roundRect(305, 195, 150, 76, 18);
+          ctx.roundRect(305, 195, 150, 76, 16);
           ctx.fill();
           ctx.stroke();
 
-          ctx.fillStyle = 'rgba(34, 211, 238, 0.7)';
-          ctx.font = 'bold 10px monospace';
+          ctx.fillStyle = '#F3F4F6';
+          ctx.font = '600 10px sans-serif';
           ctx.textAlign = 'center';
-          ctx.fillText('JOREN BRIEFING DECK', 380, 228);
-          ctx.fillStyle = 'rgba(148, 163, 184, 0.85)';
+          ctx.fillText('Joren Studio Table', 380, 228);
+          ctx.fillStyle = '#9CA3AF';
           ctx.font = '9px monospace';
-          ctx.fillText(st.status.toUpperCase(), 380, 245);
+          ctx.fillText(st.status, 380, 245);
           ctx.restore();
 
-          // Draw Agent Workstations (Desks + Glowing Monitors)
+          // Draw Agent Workstations (Desks + Monitors)
           for (const agent of st.agents) {
             ctx.save();
             // Desk slab
-            ctx.fillStyle = '#0b1322';
-            ctx.strokeStyle = 'rgba(255,255,255,0.10)';
-            ctx.lineWidth = 1.5;
+            ctx.fillStyle = '#14161B';
+            ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+            ctx.lineWidth = 1.25;
             ctx.beginPath();
             ctx.roundRect(agent.desk_x - 42, agent.desk_y - 34, 84, 26, 6);
             ctx.fill();
             ctx.stroke();
 
-            // Glowing Monitor
+            // Monitor
             const isWorking = agent.status === 'working' || agent.status === 'thinking';
-            ctx.fillStyle = isWorking ? agent.accent : '#1e293b';
+            ctx.fillStyle = isWorking ? agent.accent : '#1C1F26';
             ctx.fillRect(agent.desk_x - 20, agent.desk_y - 29, 40, 12);
             if (isWorking) {
               ctx.shadowColor = agent.accent;
-              ctx.shadowBlur = 12;
+              ctx.shadowBlur = 10;
               ctx.fillRect(agent.desk_x - 18, agent.desk_y - 27, 36, 8);
               ctx.shadowBlur = 0;
             }
             ctx.restore();
           }
 
-          // Collaboration laser arcs between recent message sender & target
+          // Collaboration arcs between recent message sender & target
           const recentMsgs = st.messages.slice(-3);
           for (const m of recentMsgs) {
             if (Date.now() - m.timestamp_ms < 8000 && m.to_agent) {
@@ -264,7 +264,7 @@ export const AgentTownView: React.FC = () => {
                 const fp = renderPosRef.current[fromA.id] || { x: fromA.x, y: fromA.y };
                 const tp = renderPosRef.current[toA.id] || { x: toA.x, y: toA.y };
                 ctx.save();
-                ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+                ctx.strokeStyle = 'rgba(110, 123, 255, 0.45)';
                 ctx.setLineDash([5, 5]);
                 ctx.lineDashOffset = -(ts / 30);
                 ctx.lineWidth = 1.5;
@@ -293,8 +293,8 @@ export const AgentTownView: React.FC = () => {
             ctx.save();
             // Selection / Active Halo
             if (isSelected || isWorking) {
-              ctx.strokeStyle = isSelected ? '#ffffff' : agent.accent;
-              ctx.lineWidth = isSelected ? 2.5 : 1.5;
+              ctx.strokeStyle = isSelected ? '#F3F4F6' : agent.accent;
+              ctx.lineWidth = isSelected ? 2 : 1.5;
               ctx.beginPath();
               ctx.arc(ax, ay + 6, 22 + (isWorking ? pulse * 3 : 0), 0, Math.PI * 2);
               ctx.stroke();
@@ -303,23 +303,23 @@ export const AgentTownView: React.FC = () => {
             // Agent Avatar Body + Head
             ctx.fillStyle = agent.accent;
             ctx.shadowColor = agent.accent;
-            ctx.shadowBlur = isWorking ? 14 : 6;
+            ctx.shadowBlur = isWorking ? 12 : 4;
             ctx.beginPath();
             ctx.arc(ax, ay + 6, 15, 0, Math.PI * 2);
             ctx.fill();
             ctx.shadowBlur = 0;
 
-            ctx.fillStyle = '#050811';
+            ctx.fillStyle = '#0D0E11';
             ctx.font = 'bold 12px sans-serif';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
             ctx.fillText(agent.name.slice(0, 1), ax, ay + 6);
 
             // Name & Status Pill below sprite
-            ctx.fillStyle = '#e2e8f0';
-            ctx.font = 'bold 11px sans-serif';
+            ctx.fillStyle = '#F3F4F6';
+            ctx.font = '600 11px sans-serif';
             ctx.fillText(agent.name, ax, ay + 30);
-            ctx.fillStyle = 'rgba(148, 163, 184, 0.9)';
+            ctx.fillStyle = '#9CA3AF';
             ctx.font = '9px monospace';
             ctx.fillText(`${agent.role}`, ax, ay + 42);
 
@@ -333,14 +333,14 @@ export const AgentTownView: React.FC = () => {
               const tw = ctx.measureText(txt).width + 16;
               const bx = Math.max(8, Math.min(w - tw - 8, ax - tw / 2));
               const by = ay - 36;
-              ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
-              ctx.strokeStyle = agent.accent;
+              ctx.fillStyle = 'rgba(20, 22, 27, 0.94)';
+              ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
               ctx.lineWidth = 1;
               ctx.beginPath();
               ctx.roundRect(bx, by, tw, 20, 8);
               ctx.fill();
               ctx.stroke();
-              ctx.fillStyle = '#f8fafc';
+              ctx.fillStyle = '#F3F4F6';
               ctx.textAlign = 'center';
               ctx.textBaseline = 'middle';
               ctx.fillText(txt, bx + tw / 2, by + 10);
@@ -450,35 +450,35 @@ export const AgentTownView: React.FC = () => {
       .replace(/"/g, '&quot;');
 
   const openArtifactInVisualHub = (title: string, content: string) => {
-    const safeHtml = `<!DOCTYPE html><html><body style="font-family:system-ui,-apple-system,sans-serif;background:#090e1a;color:#e2e8f0;padding:20px;line-height:1.6;"><h2 style="color:#22d3ee;margin-top:0;">${escapeHtml(title)}</h2><pre style="white-space:pre-wrap;font-family:inherit;background:#0f172a;padding:16px;border-radius:12px;border:1px solid rgba(34,211,238,0.25);">${escapeHtml(content)}</pre></body></html>`;
+    const safeHtml = `<!DOCTYPE html><html><body style="font-family:system-ui,-apple-system,sans-serif;background:#0D0E11;color:#F3F4F6;padding:20px;line-height:1.6;"><h2 style="color:#6E7BFF;margin-top:0;">${escapeHtml(title)}</h2><pre style="white-space:pre-wrap;font-family:inherit;background:#14161B;padding:16px;border-radius:12px;border:1px solid rgba(255,255,255,0.08);">${escapeHtml(content)}</pre></body></html>`;
     window.dispatchEvent(
       new CustomEvent('joren-visual-local', {
         detail: {
           title,
           kind: 'html',
           html: safeHtml,
-          summary: 'Published from Joren Agent Town',
+          summary: 'Published from Agent Town',
         },
       })
     );
   };
 
   return (
-    <div className="h-full flex flex-col bg-[#040710] text-slate-100 overflow-hidden">
+    <div className="h-full flex flex-col bg-[#0D0E11] text-[#F3F4F6] overflow-hidden">
       {/* Header & Mission Launcher */}
-      <div className="px-5 py-3 border-b border-white/10 bg-[#070b15]/90 flex flex-wrap items-center justify-between gap-3">
+      <div className="px-5 py-3 border-b border-white/[0.07] bg-[#14161B] flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/35 flex items-center justify-center text-cyan-400">
+          <div className="w-9 h-9 rounded-xl bg-[#6E7BFF]/12 border border-[#6E7BFF]/25 flex items-center justify-center text-[#6E7BFF]">
             <Users className="w-5 h-5" />
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-bold tracking-wide text-white">Joren&apos;s Agent Town</h2>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                5 LIVE AGENTS
+              <h2 className="text-sm font-semibold text-[#F3F4F6]">Agent Town</h2>
+              <span className="px-2 py-0.5 rounded-full text-[11px] bg-[#1C1F26] text-[#9CA3AF] border border-white/[0.07]">
+                5 agents
               </span>
             </div>
-            <p className="text-[11px] font-mono text-slate-400">{townState.phase}</p>
+            <p className="text-[11px] text-[#9CA3AF]">{townState.phase}</p>
           </div>
         </div>
 
@@ -490,14 +490,14 @@ export const AgentTownView: React.FC = () => {
             onKeyDown={(e) => {
               if (e.key === 'Enter') handleStartMission();
             }}
-            placeholder="Assign a multi-agent mission (e.g., Audit repo & prepare visual briefing)..."
-            className="flex-1 px-3.5 py-2 rounded-xl bg-slate-900/90 border border-white/10 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-cyan-500/60"
+            placeholder="Assign a multi-agent goal (e.g. Audit repo & draft a brief)..."
+            className="flex-1 px-3.5 py-2 rounded-xl bg-[#1C1F26] border border-white/[0.08] text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#6E7BFF]/60 transition"
           />
           {isMissionRunning ? (
             <button
               type="button"
               onClick={handleStopMission}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#F25F5C] hover:opacity-90 text-white text-xs font-medium transition cursor-pointer"
             >
               <Square className="w-3.5 h-3.5 fill-current" />
               <span>Stop</span>
@@ -506,38 +506,38 @@ export const AgentTownView: React.FC = () => {
             <button
               type="button"
               onClick={() => handleStartMission()}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold transition cursor-pointer"
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6E7BFF] hover:bg-[#818CFF] text-white text-xs font-medium transition cursor-pointer"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
-              <span>Launch Squad</span>
+              <span>Start mission</span>
             </button>
           )}
         </div>
       </div>
 
       {/* Quick Preset Missions + Progress Bar */}
-      <div className="px-5 py-2 border-b border-white/5 bg-[#050811] flex flex-wrap items-center justify-between gap-2">
+      <div className="px-5 py-2 border-b border-white/[0.07] bg-[#0D0E11] flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[10px] font-mono uppercase text-slate-500 mr-1">Quick Missions:</span>
+          <span className="text-[11px] text-[#6B7280] mr-1">Presets:</span>
           {PRESET_MISSIONS.map((preset) => (
             <button
               key={preset}
               type="button"
               onClick={() => handleStartMission(preset)}
-              className="px-2.5 py-1 rounded-lg bg-white/[0.03] hover:bg-cyan-500/15 border border-white/10 hover:border-cyan-500/40 text-[11px] text-slate-300 hover:text-cyan-200 transition cursor-pointer"
+              className="px-2.5 py-1 rounded-lg bg-[#14161B] hover:bg-[#1C1F26] border border-white/[0.07] hover:border-[#6E7BFF]/35 text-[11px] text-[#9CA3AF] hover:text-[#F3F4F6] transition cursor-pointer"
             >
               {preset.slice(0, 44)}…
             </button>
           ))}
         </div>
         <div className="flex items-center gap-2 min-w-[160px]">
-          <div className="flex-1 h-1.5 rounded-full bg-slate-800 overflow-hidden">
+          <div className="flex-1 h-1.5 rounded-full bg-[#1C1F26] overflow-hidden">
             <div
-              className="h-full bg-gradient-to-r from-cyan-400 to-sky-500 transition-all duration-300"
+              className="h-full bg-[#6E7BFF] transition-all duration-300"
               style={{ width: `${townState.progress_pct}%` }}
             />
           </div>
-          <span className="text-[10px] font-mono text-cyan-300">{townState.progress_pct}%</span>
+          <span className="text-[11px] font-mono text-[#9CA3AF]">{townState.progress_pct}%</span>
         </div>
       </div>
 
@@ -545,22 +545,22 @@ export const AgentTownView: React.FC = () => {
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left/Center: 2D Spatial Office + Bottom Feed Tabs */}
         <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-          <div className="relative bg-[#060a13] border-b border-white/10 flex items-center justify-center p-3">
+          <div className="relative bg-[#0D0E11] border-b border-white/[0.07] flex items-center justify-center p-3">
             <canvas
               ref={canvasRef}
               width={760}
               height={430}
               onClick={handleCanvasClick}
-              className="w-full max-w-[820px] max-h-[340px] object-contain rounded-2xl border border-cyan-500/20 shadow-2xl cursor-pointer"
+              className="w-full max-w-[820px] max-h-[340px] object-contain rounded-2xl border border-white/[0.07] cursor-pointer"
               title="Click any agent sprite to inspect or message directly"
             />
           </div>
 
           {/* Bottom Tab Strip: Comms | Task Board | Shared Deliverables */}
-          <div className="px-4 py-2 border-b border-white/10 bg-[#070b15] flex items-center gap-2">
+          <div className="px-4 py-2 border-b border-white/[0.07] bg-[#14161B] flex items-center gap-2">
             {[
-              { id: 'comms', label: `Live Comms (${townState.messages.length})`, icon: MessageSquare },
-              { id: 'tasks', label: `Task Board (${townState.tasks.length})`, icon: Cpu },
+              { id: 'comms', label: `Activity (${townState.messages.length})`, icon: MessageSquare },
+              { id: 'tasks', label: `Tasks (${townState.tasks.length})`, icon: Cpu },
               { id: 'artifacts', label: `Deliverables (${townState.artifacts.length})`, icon: FileCode2 },
             ].map((tab) => {
               const Icon = tab.icon;
@@ -570,10 +570,10 @@ export const AgentTownView: React.FC = () => {
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveBottomTab(tab.id as any)}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer border ${
                     active
-                      ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/40'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-white/5 border border-transparent'
+                      ? 'bg-[#6E7BFF]/15 text-[#F3F4F6] border-[#6E7BFF]/35'
+                      : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-[#1C1F26] border-transparent'
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5" />
@@ -583,27 +583,27 @@ export const AgentTownView: React.FC = () => {
             })}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+          <div className="flex-1 overflow-y-auto p-4 space-y-2.5 custom-scrollbar">
             {activeBottomTab === 'comms' && (
               <>
                 {townState.messages.length === 0 ? (
-                  <div className="text-xs text-slate-500 font-mono text-center py-6">
-                    Launch a mission above or click an agent on the floor to begin live squad collaboration.
+                  <div className="text-xs text-[#6B7280] text-center py-6">
+                    Start a mission above or click an agent on the canvas to collaborate.
                   </div>
                 ) : (
                   [...townState.messages].reverse().map((m) => (
                     <div
                       key={m.id}
-                      className="p-3 rounded-xl bg-slate-900/60 border border-white/10 text-xs flex flex-col gap-1"
+                      className="p-3 rounded-xl bg-[#14161B] border border-white/[0.07] text-xs flex flex-col gap-1"
                     >
-                      <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
+                      <div className="flex items-center justify-between text-[11px] font-mono text-[#9CA3AF]">
                         <span>
-                          <strong className="text-cyan-300 uppercase">{m.from_agent}</strong>
-                          {m.to_agent ? ` → ${m.to_agent.toUpperCase()}` : ''}
+                          <strong className="text-[#6E7BFF]">{m.from_agent}</strong>
+                          {m.to_agent ? ` → ${m.to_agent}` : ''}
                         </span>
-                        <span className="uppercase px-1.5 py-0.5 rounded bg-white/5">{m.kind}</span>
+                        <span className="px-1.5 py-0.5 rounded-md bg-[#1C1F26] text-[10px]">{m.kind}</span>
                       </div>
-                      <div className="text-slate-200 leading-relaxed whitespace-pre-wrap">{m.content}</div>
+                      <div className="text-[#F3F4F6] leading-relaxed whitespace-pre-wrap">{m.content}</div>
                     </div>
                   ))
                 )}
@@ -613,26 +613,26 @@ export const AgentTownView: React.FC = () => {
             {activeBottomTab === 'tasks' && (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 {townState.tasks.length === 0 ? (
-                  <div className="col-span-3 text-xs text-slate-500 font-mono text-center py-6">
-                    No active tasks dispatched yet.
+                  <div className="col-span-3 text-xs text-[#6B7280] text-center py-6">
+                    No active tasks yet.
                   </div>
                 ) : (
                   townState.tasks.map((t) => {
                     const statusStyle =
                       t.status === 'completed'
-                        ? 'text-emerald-400'
+                        ? 'text-[#34D399]'
                         : t.status === 'failed'
-                        ? 'text-rose-400'
+                        ? 'text-[#F25F5C]'
                         : t.status === 'cancelled'
-                        ? 'text-slate-400'
+                        ? 'text-[#9CA3AF]'
                         : t.status === 'running'
-                        ? 'text-cyan-400'
-                        : 'text-amber-400';
+                        ? 'text-[#6E7BFF]'
+                        : 'text-[#F5A524]';
                     return (
-                    <div key={t.id} className="p-3 rounded-xl bg-slate-900/70 border border-white/10 space-y-2">
+                    <div key={t.id} className="p-3.5 rounded-xl bg-[#14161B] border border-white/[0.07] space-y-2">
                       <div className="flex items-center justify-between">
-                        <span className="text-[10px] font-mono uppercase text-cyan-300">{t.assigned_to}</span>
-                        <span className={`flex items-center gap-1 text-[10px] font-mono ${statusStyle}`}>
+                        <span className="text-[11px] font-mono text-[#6E7BFF]">{t.assigned_to}</span>
+                        <span className={`flex items-center gap-1 text-[11px] font-mono ${statusStyle}`}>
                           {t.status === 'completed' ? (
                             <CheckCircle2 className="w-3 h-3" />
                           ) : t.status === 'failed' || t.status === 'cancelled' ? (
@@ -645,9 +645,9 @@ export const AgentTownView: React.FC = () => {
                           {t.status}
                         </span>
                       </div>
-                      <div className="text-xs font-semibold text-white">{t.title}</div>
+                      <div className="text-xs font-medium text-[#F3F4F6]">{t.title}</div>
                       {t.output && (
-                        <div className="text-[11px] text-slate-300 max-h-36 overflow-y-auto prose prose-invert prose-xs">
+                        <div className="text-[11px] text-[#9CA3AF] max-h-36 overflow-y-auto prose prose-invert prose-xs">
                           <ReactMarkdown remarkPlugins={[remarkGfm]}>{t.output}</ReactMarkdown>
                         </div>
                       )}
@@ -661,27 +661,27 @@ export const AgentTownView: React.FC = () => {
             {activeBottomTab === 'artifacts' && (
               <div className="space-y-3">
                 {townState.artifacts.length === 0 ? (
-                  <div className="text-xs text-slate-500 font-mono text-center py-6">
-                    Completed Agent Town briefings and deliverables will appear here.
+                  <div className="text-xs text-[#6B7280] text-center py-6">
+                    Completed briefings and deliverables will appear here.
                   </div>
                 ) : (
                   townState.artifacts.map((art) => (
-                    <div key={art.id} className="p-4 rounded-xl bg-slate-900/80 border border-cyan-500/25 space-y-3">
+                    <div key={art.id} className="p-4 rounded-xl bg-[#14161B] border border-white/[0.08] space-y-3">
                       <div className="flex items-center justify-between gap-2">
                         <div>
-                          <div className="text-sm font-bold text-white">{art.title}</div>
-                          <div className="text-[10px] font-mono text-cyan-300">By {art.author_agent}</div>
+                          <div className="text-sm font-semibold text-[#F3F4F6]">{art.title}</div>
+                          <div className="text-[11px] font-mono text-[#9CA3AF]">By {art.author_agent}</div>
                         </div>
                         <button
                           type="button"
                           onClick={() => openArtifactInVisualHub(art.title, art.content)}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 text-xs font-semibold transition cursor-pointer"
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#6E7BFF]/15 hover:bg-[#6E7BFF]/25 border border-[#6E7BFF]/35 text-[#F3F4F6] text-xs font-medium transition cursor-pointer"
                         >
-                          <Eye className="w-3.5 h-3.5" />
+                          <Eye className="w-3.5 h-3.5 text-[#6E7BFF]" />
                           <span>Open in Visual Hub</span>
                         </button>
                       </div>
-                      <div className="text-xs text-slate-200 prose prose-invert prose-sm max-w-none">
+                      <div className="text-xs text-[#D1D5DB] prose prose-invert prose-sm max-w-none">
                         <ReactMarkdown remarkPlugins={[remarkGfm]}>{art.content}</ReactMarkdown>
                       </div>
                     </div>
@@ -693,10 +693,10 @@ export const AgentTownView: React.FC = () => {
         </div>
 
         {/* Right Sidebar: Roster + Direct Agent Inspector */}
-        <aside className="w-80 border-l border-white/10 bg-[#070b15] flex flex-col overflow-hidden shrink-0">
-          <div className="p-3 border-b border-white/10">
-            <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-2">
-              Squad Roster
+        <aside className="w-80 border-l border-white/[0.07] bg-[#14161B] flex flex-col overflow-hidden shrink-0">
+          <div className="p-3 border-b border-white/[0.07]">
+            <div className="text-xs font-medium text-[#9CA3AF] mb-2">
+              Team
             </div>
             <div className="space-y-1.5">
               {townState.agents.map((a) => (
@@ -706,8 +706,8 @@ export const AgentTownView: React.FC = () => {
                   onClick={() => setSelectedAgentId(a.id)}
                   className={`w-full px-3 py-2 rounded-xl text-left transition flex items-center justify-between border cursor-pointer ${
                     selectedAgentId === a.id
-                      ? 'bg-cyan-500/15 border-cyan-500/45 text-white'
-                      : 'bg-white/[0.02] border-white/5 text-slate-300 hover:bg-white/[0.05]'
+                      ? 'bg-[#6E7BFF]/12 border-[#6E7BFF]/35 text-[#F3F4F6]'
+                      : 'bg-[#1C1F26]/50 border-white/[0.06] text-[#9CA3AF] hover:bg-[#1C1F26] hover:text-[#F3F4F6]'
                   }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
@@ -716,11 +716,11 @@ export const AgentTownView: React.FC = () => {
                       style={{ backgroundColor: a.accent }}
                     />
                     <div className="truncate">
-                      <div className="text-xs font-bold truncate">{a.name} · {a.role}</div>
-                      <div className="text-[10px] text-slate-400 truncate">{a.bubble_text || a.status}</div>
+                      <div className="text-xs font-medium truncate text-[#F3F4F6]">{a.name} · {a.role}</div>
+                      <div className="text-[11px] text-[#6B7280] truncate">{a.bubble_text || a.status}</div>
                     </div>
                   </div>
-                  <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-black/40 text-slate-300">
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[#0D0E11] text-[#9CA3AF]">
                     {a.status}
                   </span>
                 </button>
@@ -728,49 +728,49 @@ export const AgentTownView: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex-1 p-4 overflow-y-auto space-y-3">
+          <div className="flex-1 p-4 overflow-y-auto space-y-3 custom-scrollbar">
             {selectedAgent ? (
               <>
                 <div className="flex items-center justify-between">
                   <div>
-                    <div className="text-sm font-bold text-white flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                    <div className="text-sm font-semibold text-[#F3F4F6] flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-[#6E7BFF]" />
                       <span>{selectedAgent.name}</span>
                     </div>
-                    <div className="text-[11px] font-mono text-cyan-300">{selectedAgent.role}</div>
+                    <div className="text-[11px] text-[#9CA3AF]">{selectedAgent.role}</div>
                   </div>
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-slate-300">
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-[#1C1F26] border border-white/[0.07] text-[#9CA3AF]">
                     Done: {selectedAgent.tasks_completed}
                   </span>
                 </div>
 
-                <div className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-1.5">
-                  <div className="text-[10px] font-mono uppercase text-slate-400 flex items-center gap-1">
-                    <Terminal className="w-3 h-3 text-cyan-400" />
+                <div className="p-3 rounded-xl bg-[#0D0E11] border border-white/[0.07] space-y-1.5">
+                  <div className="text-[11px] font-medium text-[#9CA3AF] flex items-center gap-1.5">
+                    <Terminal className="w-3 h-3 text-[#6E7BFF]" />
                     <span>Specialty</span>
                   </div>
-                  <div className="text-xs text-slate-200">{selectedAgent.specialty}</div>
+                  <div className="text-xs text-[#F3F4F6]">{selectedAgent.specialty}</div>
                 </div>
 
                 {selectedAgent.last_thought && (
-                  <div className="p-3 rounded-xl bg-slate-900/70 border border-white/10 space-y-1.5">
-                    <div className="text-[10px] font-mono uppercase text-cyan-400">Latest Output / Thought</div>
-                    <div className="text-xs text-slate-300 whitespace-pre-wrap max-h-48 overflow-y-auto leading-relaxed">
+                  <div className="p-3 rounded-xl bg-[#1C1F26] border border-white/[0.07] space-y-1.5">
+                    <div className="text-[11px] font-medium text-[#9CA3AF]">Latest output</div>
+                    <div className="text-xs text-[#D1D5DB] whitespace-pre-wrap max-h-48 overflow-y-auto leading-relaxed">
                       {selectedAgent.last_thought}
                     </div>
                   </div>
                 )}
               </>
             ) : (
-              <div className="text-xs text-slate-500 font-mono text-center py-6">
+              <div className="text-xs text-[#6B7280] text-center py-6">
                 No agents available.
               </div>
             )}
           </div>
 
-          <form onSubmit={handleDirectMessage} className="p-3 border-t border-white/10 bg-[#050811]">
-            <div className="text-[10px] font-mono text-slate-400 mb-1.5">
-              {selectedAgent ? `Direct Directive to @${selectedAgent.name}` : 'Select an agent'}
+          <form onSubmit={handleDirectMessage} className="p-3 border-t border-white/[0.07] bg-[#0D0E11]">
+            <div className="text-[11px] text-[#9CA3AF] mb-1.5">
+              {selectedAgent ? `Message @${selectedAgent.name}` : 'Select an agent'}
             </div>
             <div className="flex items-center gap-1.5">
               <input
@@ -779,13 +779,13 @@ export const AgentTownView: React.FC = () => {
                 onChange={(e) => setDirectMsgInput(e.target.value)}
                 disabled={!selectedAgent}
                 placeholder={selectedAgent ? `Ask ${selectedAgent.name}...` : 'No agent selected'}
-                className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/10 text-xs text-white focus:outline-none focus:border-cyan-500 disabled:opacity-50"
+                className="flex-1 px-3 py-1.5 rounded-lg bg-[#1C1F26] border border-white/[0.08] text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#6E7BFF]/60 disabled:opacity-50"
               />
               <button
                 type="submit"
                 disabled={isSendingDirect || !selectedAgent}
-                className="p-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition disabled:opacity-50 cursor-pointer"
-                title={selectedAgent ? `Send direct message to ${selectedAgent.name}` : 'No agent selected'}
+                className="p-2 rounded-lg bg-[#6E7BFF] hover:bg-[#818CFF] text-white transition disabled:opacity-50 cursor-pointer"
+                title={selectedAgent ? `Send message to ${selectedAgent.name}` : 'No agent selected'}
               >
                 <Send className="w-3.5 h-3.5" />
               </button>

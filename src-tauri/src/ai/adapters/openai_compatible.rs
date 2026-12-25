@@ -2,8 +2,9 @@ use crate::ai::capabilities::{Capability, CapabilitySet};
 use crate::ai::errors::{normalize_http_error, sanitize_error_message, ProviderError};
 use crate::ai::model::ModelMetadata;
 use crate::ai::provider::{
-    GenerateRequest, GenerateResponse, ModelDiscoveryCapability, Provider, StreamChunk,
-    StreamingTextCapability, TextGenerationCapability, ToolCall, ToolChoice,
+    GenerateRequest, GenerateResponse, ModelDiscoveryCapability, Provider,
+    RealtimeAudioCapability, StreamChunk, StreamingTextCapability, TextGenerationCapability,
+    ToolCall, ToolChoice,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -12,8 +13,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 /// Universal OpenAI-compatible adapter.
-/// Supports custom user-defined providers, local Ollama, vLLM, LMStudio,
-/// and third-party OpenAI-compatible cloud services (OpenRouter, DeepSeek, Together, etc.).
+/// Powers the built-in OpenAI and OpenRouter Live S2S providers, with optional
+/// Vision and RealtimeAudio capabilities.
 #[derive(Debug, Clone)]
 pub struct OpenAICompatibleAdapter {
     id: String,
@@ -23,6 +24,8 @@ pub struct OpenAICompatibleAdapter {
     models_endpoint: String,
     models: Vec<ModelMetadata>,
     default_model: Option<String>,
+    capabilities: CapabilitySet,
+    realtime_model: Option<String>,
 }
 
 impl OpenAICompatibleAdapter {
@@ -63,7 +66,26 @@ impl OpenAICompatibleAdapter {
             models_endpoint,
             models,
             default_model,
+            capabilities: CapabilitySet::from_slice(&[
+                Capability::TextGeneration,
+                Capability::Streaming,
+                Capability::ToolCalling,
+            ]),
+            realtime_model: None,
         }
+    }
+
+    /// Overrides the capability set advertised by this provider adapter.
+    pub fn with_capabilities(mut self, capabilities: CapabilitySet) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Configures the default Live S2S realtime model and marks `Capability::RealtimeAudio`.
+    pub fn with_realtime_model(mut self, model: impl Into<String>) -> Self {
+        self.capabilities.insert(Capability::RealtimeAudio);
+        self.realtime_model = Some(model.into());
+        self
     }
 
     /// Helper to construct from custom provider JSON object.
@@ -122,11 +144,7 @@ impl Provider for OpenAICompatibleAdapter {
     }
 
     fn capabilities(&self) -> CapabilitySet {
-        CapabilitySet::from_slice(&[
-            Capability::TextGeneration,
-            Capability::Streaming,
-            Capability::ToolCalling,
-        ])
+        self.capabilities.clone()
     }
 
     fn models(&self) -> Vec<ModelMetadata> {
@@ -149,6 +167,20 @@ impl Provider for OpenAICompatibleAdapter {
 
     fn as_model_discovery(&self) -> Option<&dyn ModelDiscoveryCapability> {
         Some(self)
+    }
+
+    fn as_realtime_audio(&self) -> Option<&dyn RealtimeAudioCapability> {
+        if self.capabilities.has(Capability::RealtimeAudio) && self.realtime_model.is_some() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl RealtimeAudioCapability for OpenAICompatibleAdapter {
+    fn default_realtime_model(&self) -> &str {
+        self.realtime_model.as_deref().unwrap_or("")
     }
 }
 
@@ -539,9 +571,14 @@ impl ModelDiscoveryCapability for OpenAICompatibleAdapter {
                             .and_then(|n| n.as_str())
                             .unwrap_or(id);
 
+                        let mut caps = text_and_stream.clone();
+                        let id_lower = id.to_ascii_lowercase();
+                        if id_lower.contains("realtime") || id_lower.contains("native-audio") {
+                            caps.insert(Capability::RealtimeAudio);
+                        }
+
                         discovered.push(
-                            ModelMetadata::new(&self.id, id, label, text_and_stream.clone())
-                                .with_custom(true),
+                            ModelMetadata::new(&self.id, id, label, caps).with_custom(true),
                         );
                     }
                 }
@@ -566,30 +603,27 @@ mod tests {
     #[test]
     fn test_url_normalization() {
         let a1 = OpenAICompatibleAdapter::new(
-            "ollama",
-            "Ollama",
-            "http://localhost:11434/v1",
+            "openai",
+            "OpenAI",
+            "https://api.openai.com/v1",
             vec![],
             None,
         );
-        assert_eq!(
-            a1.chat_endpoint,
-            "http://localhost:11434/v1/chat/completions"
-        );
-        assert_eq!(a1.models_endpoint, "http://localhost:11434/v1/models");
+        assert_eq!(a1.chat_endpoint, "https://api.openai.com/v1/chat/completions");
+        assert_eq!(a1.models_endpoint, "https://api.openai.com/v1/models");
 
         let a2 = OpenAICompatibleAdapter::new(
             "custom",
             "Custom",
-            "http://localhost:8080/v1/chat/completions/",
+            "https://openrouter.ai/api/v1/chat/completions/",
             vec![],
             None,
         );
         assert_eq!(
             a2.chat_endpoint,
-            "http://localhost:8080/v1/chat/completions"
+            "https://openrouter.ai/api/v1/chat/completions"
         );
-        assert_eq!(a2.models_endpoint, "http://localhost:8080/v1/models");
+        assert_eq!(a2.models_endpoint, "https://openrouter.ai/api/v1/models");
     }
 
     #[test]

@@ -135,8 +135,7 @@ extern "system" {
     fn PostMessageW(hwnd: isize, msg: u32, wParam: usize, lParam: isize) -> i32;
     fn GetCursorPos(lpPoint: *mut POINT) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> i32;
-    fn mouse_event(dwFlags: u32, dx: u32, dy: u32, dwData: u32, dwExtraInfo: usize);
-    fn keybd_event(bVk: u8, bScan: u8, dwFlags: u32, dwExtraInfo: usize);
+    fn ClipCursor(lpRect: *const RECT) -> i32;
     fn SendInput(cInputs: u32, pInputs: *const INPUT, cbSize: i32) -> u32;
     fn GetAsyncKeyState(vKey: i32) -> i16;
     fn GetWindowRect(hwnd: isize, lpRect: *mut RECT) -> i32;
@@ -176,6 +175,8 @@ const SW_RESTORE: i32 = 9;
 const WM_CLOSE: u32 = 0x0010;
 
 #[cfg(target_os = "windows")]
+const MOUSEEVENTF_MOVE: u32 = 0x0001;
+#[cfg(target_os = "windows")]
 const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
 #[cfg(target_os = "windows")]
 const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
@@ -192,11 +193,156 @@ const MOUSEEVENTF_WHEEL: u32 = 0x0800;
 #[cfg(target_os = "windows")]
 const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
 #[cfg(target_os = "windows")]
+const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
+#[cfg(target_os = "windows")]
+const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+#[cfg(target_os = "windows")]
 const KEYEVENTF_KEYUP: u32 = 0x0002;
 #[cfg(target_os = "windows")]
 const KEYEVENTF_UNICODE: u32 = 0x0004;
 #[cfg(target_os = "windows")]
+const INPUT_MOUSE: u32 = 0;
+#[cfg(target_os = "windows")]
 const INPUT_KEYBOARD: u32 = 1;
+
+/// Recommended patch verification dimensions for post-action pixel-diff checks.
+pub const PATCH_CHECK_W: usize = 240;
+pub const PATCH_CHECK_H: usize = 108;
+
+/// Converts a virtual-desktop pixel coordinate into Win32 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
+/// normalized space using exact pixel-center math (from MIT-licensed freefall spec):
+/// `((rel * 2 + 1) * 65_536) / (2 * extent)`
+pub fn virtual_desktop_absolute(px: i32, origin: i32, extent: i32) -> i32 {
+    let ext = (extent as i64).max(1);
+    let rel = (px as i64 - origin as i64).clamp(0, ext - 1);
+    let abs = ((rel * 2 + 1) * 65_536) / (2 * ext);
+    abs.clamp(0, 65_535) as i32
+}
+
+/// Returns `true` when two RGB24 frames match inside the given rectangle within <= 0.3% pixel noise.
+pub fn patch_matches(
+    before_rgb: &[u8],
+    after_rgb: &[u8],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    patch_w: usize,
+    patch_h: usize,
+) -> bool {
+    if width == 0 || height == 0 || before_rgb.len() < width * height * 3 || after_rgb.len() < width * height * 3 {
+        return false;
+    }
+    let x0 = x.min(width);
+    let y0 = y.min(height);
+    let x1 = x.saturating_add(patch_w).min(width);
+    let y1 = y.saturating_add(patch_h).min(height);
+    let total = (x1 - x0) * (y1 - y0);
+    if total == 0 {
+        return false;
+    }
+    let mut diff_px = 0usize;
+    for row in y0..y1 {
+        for col in x0..x1 {
+            let idx = (row * width + col) * 3;
+            let dr = (before_rgb[idx] as i16 - after_rgb[idx] as i16).abs();
+            let dg = (before_rgb[idx + 1] as i16 - after_rgb[idx + 1] as i16).abs();
+            let db = (before_rgb[idx + 2] as i16 - after_rgb[idx + 2] as i16).abs();
+            if dr > 8 || dg > 8 || db > 8 {
+                diff_px += 1;
+            }
+        }
+    }
+    // Allow <= 0.3% pixel noise
+    diff_px * 1000 <= total * 3
+}
+
+/// Detects whether a scroll moved pixels in the expected direction by comparing
+/// directional shift error against zero-shift error across a central sample grid.
+pub fn scroll_moved(
+    before_rgb: &[u8],
+    after_rgb: &[u8],
+    width: usize,
+    height: usize,
+    direction: &str,
+) -> bool {
+    if width < 16 || height < 16 {
+        return false;
+    }
+    let needed = width * height * 3;
+    if before_rgb.len() < needed || after_rgb.len() < needed {
+        return false;
+    }
+    let (dx_sign, dy_sign): (isize, isize) = match direction.to_ascii_lowercase().as_str() {
+        "down" => (0, -1),  // content moves upward on screen
+        "up" => (0, 1),     // content moves downward on screen
+        "right" => (-1, 0), // content moves leftward
+        "left" => (1, 0),   // content moves rightward
+        _ => (0, -1),
+    };
+
+    let sample_err = |sx: isize, sy: isize| -> (u64, u64) {
+        let mut total_err = 0u64;
+        let mut samples = 0u64;
+        let step_x = (width / 24).max(1);
+        let step_y = (height / 24).max(1);
+        let mut y = height / 6;
+        while y < (height * 5) / 6 {
+            let mut x = width / 6;
+            while x < (width * 5) / 6 {
+                let ny = y as isize + sy;
+                let nx = x as isize + sx;
+                if nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height {
+                    let i0 = (y * width + x) * 3;
+                    let i1 = (ny as usize * width + nx as usize) * 3;
+                    total_err += (before_rgb[i0] as i32 - after_rgb[i1] as i32).unsigned_abs() as u64
+                        + (before_rgb[i0 + 1] as i32 - after_rgb[i1 + 1] as i32).unsigned_abs() as u64
+                        + (before_rgb[i0 + 2] as i32 - after_rgb[i1 + 2] as i32).unsigned_abs() as u64;
+                    samples += 1;
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+        (total_err, samples)
+    };
+
+    let (zero_err, samples) = sample_err(0, 0);
+    if samples == 0 || zero_err == 0 {
+        return false;
+    }
+    let avg_zero = zero_err as f64 / samples as f64;
+    if avg_zero < 2.0 {
+        // Frame barely changed at all
+        return false;
+    }
+
+    let max_shift = if dy_sign != 0 {
+        (height / 3).min(240) as isize
+    } else {
+        (width / 3).min(240) as isize
+    };
+    let mut best_shifted = u64::MAX;
+    let mut shift = 8isize;
+    while shift <= max_shift {
+        let (err, _) = sample_err(dx_sign * shift, dy_sign * shift);
+        if err < best_shifted {
+            best_shifted = err;
+        }
+        shift += 8;
+    }
+    (best_shifted as f64) < (zero_err as f64) * 0.85
+}
+
+/// Returns `true` for common Chromium/Firefox/CEF browsers where plain `\n` submits forms.
+pub fn is_browser_process(process_name: &str) -> bool {
+    let lower = process_name.to_ascii_lowercase();
+    [
+        "chrome", "msedge", "edge", "firefox", "brave", "opera", "vivaldi", "arc", "cef", "joren",
+    ]
+    .iter()
+    .any(|b| lower.contains(b))
+}
 
 /// Fail-safe global interrupt check: returns true if operator is holding ESC.
 pub fn is_abort_hotkey_pressed() -> bool {
@@ -559,6 +705,63 @@ impl ComputerPlatform for WindowsPlatformAdapter {
         }
     }
 
+    fn send_mouse_input(dx: i32, dy: i32, mouse_data: u32, dw_flags: u32) {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            u: INPUT_UNION {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouse_data,
+                    dw_flags,
+                    time: 0,
+                    dw_extra_info: crate::uia::hooks::EVENT_TAG,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn send_vk_input(vk: u16, key_up: bool) {
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            u: INPUT_UNION {
+                ki: KEYBDINPUT {
+                    w_vk: vk,
+                    w_scan: 0,
+                    dw_flags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dw_extra_info: crate::uia::hooks::EVENT_TAG,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn send_shift_enter() {
+        // Shift+Enter inserts a newline inside browsers/chats without submitting
+        Self::send_vk_input(0x10, false); // VK_SHIFT down
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        Self::send_vk_input(0x0D, false); // VK_RETURN down
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        Self::send_vk_input(0x0D, true); // VK_RETURN up
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        Self::send_vk_input(0x10, true); // VK_SHIFT up
+    }
+
+    fn get_cursor_home() -> Option<POINT> {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            Some(pt)
+        } else {
+            None
+        }
+    }
+
     fn move_cursor(&self, x: i32, y: i32) -> Result<(), String> {
         let (vx, vy, vw, vh) = unsafe {
             (
@@ -570,6 +773,16 @@ impl ComputerPlatform for WindowsPlatformAdapter {
         };
         let clamped_x = if vw > 0 { x.clamp(vx, vx + vw - 1) } else { x };
         let clamped_y = if vh > 0 { y.clamp(vy, vy + vh - 1) } else { y };
+        if vw > 0 && vh > 0 {
+            let abs_x = virtual_desktop_absolute(clamped_x, vx, vw);
+            let abs_y = virtual_desktop_absolute(clamped_y, vy, vh);
+            Self::send_mouse_input(
+                abs_x,
+                abs_y,
+                0,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            );
+        }
         let ok = unsafe { SetCursorPos(clamped_x, clamped_y) };
         if ok == 0 {
             return Err(format!(
@@ -581,6 +794,11 @@ impl ComputerPlatform for WindowsPlatformAdapter {
     }
 
     fn click(&self, button: &str, x: Option<i32>, y: Option<i32>) -> Result<(), String> {
+        let home = if x.is_some() && y.is_some() {
+            Self::get_cursor_home()
+        } else {
+            None
+        };
         if let (Some(cx), Some(cy)) = (x, y) {
             self.move_cursor(cx, cy)?;
         }
@@ -589,18 +807,37 @@ impl ComputerPlatform for WindowsPlatformAdapter {
             "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
             _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         };
-        unsafe {
-            mouse_event(down, 0, 0, 0, 0);
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            mouse_event(up, 0, 0, 0, 0);
+        Self::send_mouse_input(0, 0, 0, down);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        Self::send_mouse_input(0, 0, 0, up);
+        if let Some(prev) = home {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = unsafe { SetCursorPos(prev.x, prev.y) };
         }
         Ok(())
     }
 
     fn double_click(&self, x: Option<i32>, y: Option<i32>) -> Result<(), String> {
-        self.click("left", x, y)?;
+        let home = if x.is_some() && y.is_some() {
+            Self::get_cursor_home()
+        } else {
+            None
+        };
+        if let (Some(cx), Some(cy)) = (x, y) {
+            self.move_cursor(cx, cy)?;
+        }
+        Self::send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        Self::send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP);
         std::thread::sleep(std::time::Duration::from_millis(50));
-        self.click("left", None, None)
+        Self::send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        Self::send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP);
+        if let Some(prev) = home {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = unsafe { SetCursorPos(prev.x, prev.y) };
+        }
+        Ok(())
     }
 
     fn right_click(&self, x: Option<i32>, y: Option<i32>) -> Result<(), String> {
@@ -608,9 +845,36 @@ impl ComputerPlatform for WindowsPlatformAdapter {
     }
 
     fn scroll(&self, direction: &str, amount: i32, x: Option<i32>, y: Option<i32>) -> Result<(), String> {
+        struct ClipCursorGuard;
+        impl Drop for ClipCursorGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    ClipCursor(std::ptr::null());
+                }
+            }
+        }
+
+        let home = Self::get_cursor_home();
         if let (Some(cx), Some(cy)) = (x, y) {
             self.move_cursor(cx, cy)?;
         }
+        // Pin cursor during Chrome/CEF wheel events so focus doesn't drift mid-scroll
+        let target_pt = Self::get_cursor_home();
+        let _clip_guard = if let Some(tp) = target_pt {
+            let pin = RECT {
+                left: tp.x,
+                top: tp.y,
+                right: tp.x + 1,
+                bottom: tp.y + 1,
+            };
+            unsafe {
+                ClipCursor(&pin);
+            }
+            Some(ClipCursorGuard)
+        } else {
+            None
+        };
+
         let ticks = amount.max(1).saturating_mul(120);
         let dir = direction.to_lowercase();
         let (flags, data) = match dir.as_str() {
@@ -620,8 +884,13 @@ impl ComputerPlatform for WindowsPlatformAdapter {
             "left" => (MOUSEEVENTF_HWHEEL, ticks.saturating_neg() as u32),
             _ => (MOUSEEVENTF_WHEEL, ticks.saturating_neg() as u32),
         };
-        unsafe {
-            mouse_event(flags, 0, 0, data, 0);
+        Self::send_mouse_input(0, 0, data, flags);
+        // 100ms Chrome/CEF wheel settle
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(_clip_guard);
+
+        if let Some(prev) = home {
+            let _ = unsafe { SetCursorPos(prev.x, prev.y) };
         }
         Ok(())
     }
@@ -630,17 +899,13 @@ impl ComputerPlatform for WindowsPlatformAdapter {
         struct MouseLeftUpGuard;
         impl Drop for MouseLeftUpGuard {
             fn drop(&mut self) {
-                unsafe {
-                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
-                }
+                WindowsPlatformAdapter::send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP);
             }
         }
 
         self.move_cursor(start_x, start_y)?;
         std::thread::sleep(std::time::Duration::from_millis(25));
-        unsafe {
-            mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
-        }
+        Self::send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN);
         let _up_guard = MouseLeftUpGuard;
 
         let steps = 12;
@@ -655,11 +920,22 @@ impl ComputerPlatform for WindowsPlatformAdapter {
     }
 
     fn type_text(&self, text: &str) -> Result<(), String> {
+        let is_browser = self
+            .get_active_window()
+            .ok()
+            .flatten()
+            .map(|w| is_browser_process(&w.process_name))
+            .unwrap_or(false);
+
         for ch in text.chars() {
             if ch == '\r' {
                 continue;
             } else if ch == '\n' {
-                self.press_key("enter")?;
+                if is_browser {
+                    Self::send_shift_enter();
+                } else {
+                    self.press_key("enter")?;
+                }
             } else if ch == '\t' {
                 self.press_key("tab")?;
             } else {
@@ -674,7 +950,7 @@ impl ComputerPlatform for WindowsPlatformAdapter {
                                     w_scan: unit,
                                     dw_flags: KEYEVENTF_UNICODE,
                                     time: 0,
-                                    dw_extra_info: 0,
+                                    dw_extra_info: crate::uia::hooks::EVENT_TAG,
                                 },
                             },
                         },
@@ -686,7 +962,7 @@ impl ComputerPlatform for WindowsPlatformAdapter {
                                     w_scan: unit,
                                     dw_flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
                                     time: 0,
-                                    dw_extra_info: 0,
+                                    dw_extra_info: crate::uia::hooks::EVENT_TAG,
                                 },
                             },
                         },
@@ -694,9 +970,12 @@ impl ComputerPlatform for WindowsPlatformAdapter {
                     unsafe {
                         SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
                     }
+                    // 15ms per-code-point delay prevents dropped chars in Notepad/UWP editors
+                    std::thread::sleep(std::time::Duration::from_millis(15));
                 }
+                continue;
             }
-            std::thread::sleep(std::time::Duration::from_millis(4));
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
         Ok(())
     }
@@ -704,11 +983,9 @@ impl ComputerPlatform for WindowsPlatformAdapter {
     fn press_key(&self, key: &str) -> Result<(), String> {
         let vk =
             Self::key_to_vk(key).ok_or_else(|| format!("Unsupported keyboard key: '{}'", key))?;
-        unsafe {
-            keybd_event(vk, 0, 0, 0);
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
-        }
+        Self::send_vk_input(vk as u16, false);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        Self::send_vk_input(vk as u16, true);
         Ok(())
     }
 
@@ -720,17 +997,15 @@ impl ComputerPlatform for WindowsPlatformAdapter {
             vks.push(vk);
         }
 
-        unsafe {
-            // Press in order
-            for &vk in &vks {
-                keybd_event(vk, 0, 0, 0);
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            // Release in reverse order
-            for &vk in vks.iter().rev() {
-                keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+        // Press in order
+        for &vk in &vks {
+            Self::send_vk_input(vk as u16, false);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Release in reverse order
+        for &vk in vks.iter().rev() {
+            Self::send_vk_input(vk as u16, true);
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         Ok(())
     }
@@ -911,5 +1186,76 @@ impl ComputerPlatform for MockPlatformAdapter {
     fn hotkey(&self, keys: &[String]) -> Result<(), String> {
         self.key_log.lock().unwrap().push(keys.join("+"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_virtual_desktop_absolute_pixel_centers() {
+        // Single 1920px wide screen: left edge pixel center is 1/3840 * 65536 = 17
+        assert_eq!(virtual_desktop_absolute(0, 0, 1920), 17);
+        // Rightmost pixel center is (3839 * 65536) / 3840 = 65518
+        assert_eq!(virtual_desktop_absolute(1919, 0, 1920), 65_518);
+        // Secondary monitor shifted left at origin -1920
+        assert_eq!(virtual_desktop_absolute(-1920, -1920, 3840), 8);
+        // Clamping out-of-range coordinates
+        assert_eq!(virtual_desktop_absolute(-5000, 0, 1920), 17);
+        assert_eq!(virtual_desktop_absolute(99999, 0, 1920), 65_518);
+    }
+
+    #[test]
+    fn test_patch_matches_noise_tolerance() {
+        let w = 100usize;
+        let h = 100usize;
+        let before = vec![120u8; w * h * 3];
+        let mut after_tiny_noise = before.clone();
+        // Change 2 pixels out of 10000 (0.02% <= 0.3%)
+        after_tiny_noise[0] = 250;
+        after_tiny_noise[3] = 250;
+        assert!(patch_matches(&before, &after_tiny_noise, w, h, 0, 0, 100, 100));
+
+        // Change 200 pixels out of 10000 (2% > 0.3%)
+        let mut after_changed = before.clone();
+        for p in 0..200 {
+            after_changed[p * 3] = 250;
+        }
+        assert!(!patch_matches(&before, &after_changed, w, h, 0, 0, 100, 100));
+    }
+
+    #[test]
+    fn test_scroll_moved_detects_vertical_shift() {
+        let w = 96usize;
+        let h = 96usize;
+        let mut before = vec![0u8; w * h * 3];
+        let mut after = vec![0u8; w * h * 3];
+
+        // Paint high-contrast horizontal stripe pattern shifting upward by 16px (scroll "down")
+        for y in 0..h {
+            let val_b = if (y / 8) % 3 == 0 { 220u8 } else { 20u8 };
+            let src_y = (y + 16) % h;
+            let val_a = if (src_y / 8) % 3 == 0 { 220u8 } else { 20u8 };
+            for x in 0..w {
+                let idx = (y * w + x) * 3;
+                before[idx] = val_b;
+                before[idx + 1] = val_b;
+                before[idx + 2] = val_b;
+                after[idx] = val_a;
+                after[idx + 1] = val_a;
+                after[idx + 2] = val_a;
+            }
+        }
+        assert!(scroll_moved(&before, &after, w, h, "down"));
+        assert!(!scroll_moved(&before, &before, w, h, "down"));
+    }
+
+    #[test]
+    fn test_is_browser_process() {
+        assert!(is_browser_process("chrome.exe"));
+        assert!(is_browser_process("msedge.exe"));
+        assert!(is_browser_process("firefox.exe"));
+        assert!(!is_browser_process("notepad.exe"));
     }
 }

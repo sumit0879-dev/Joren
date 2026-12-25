@@ -68,8 +68,8 @@ pub struct ModelSelection {
 impl Default for ModelSelection {
     fn default() -> Self {
         Self {
-            provider_id: "groq".to_string(),
-            model_id: "llama-3.3-70b-versatile".to_string(),
+            provider_id: "gemini".to_string(),
+            model_id: "gemini-2.5-flash".to_string(),
             temperature: 0.7,
         }
     }

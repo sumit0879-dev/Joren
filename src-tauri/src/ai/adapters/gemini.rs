@@ -2,8 +2,9 @@ use crate::ai::capabilities::{Capability, CapabilitySet};
 use crate::ai::errors::{normalize_http_error, sanitize_error_message, ProviderError};
 use crate::ai::model::{Modality, ModelMetadata};
 use crate::ai::provider::{
-    ChatMessage, GenerateRequest, GenerateResponse, ModelDiscoveryCapability, Provider, StreamChunk,
-    StreamingTextCapability, TextGenerationCapability, ToolCall, ToolChoice,
+    ChatMessage, GenerateRequest, GenerateResponse, ModelDiscoveryCapability, Provider,
+    RealtimeAudioCapability, StreamChunk, StreamingTextCapability, TextGenerationCapability,
+    ToolCall, ToolChoice,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -16,6 +17,7 @@ pub const GEMINI_PROVIDER_NAME: &str = "Google Gemini API";
 pub const GEMINI_OPENAI_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 pub const GEMINI_MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+pub const GEMINI_DEFAULT_REALTIME_MODEL: &str = "gemini-2.5-flash-native-audio-preview-09-2025";
 
 /// Adapter for Google Gemini API via OpenAI-compatible endpoint.
 #[derive(Debug, Clone)]
@@ -46,6 +48,13 @@ impl GeminiAdapter {
     }
 
     fn default_models() -> Vec<ModelMetadata> {
+        let text_stream_vision_tools_realtime = CapabilitySet::from_slice(&[
+            Capability::TextGeneration,
+            Capability::Streaming,
+            Capability::Vision,
+            Capability::ToolCalling,
+            Capability::RealtimeAudio,
+        ]);
         let text_stream_vision_tools = CapabilitySet::from_slice(&[
             Capability::TextGeneration,
             Capability::Streaming,
@@ -59,6 +68,14 @@ impl GeminiAdapter {
         ]);
 
         vec![
+            ModelMetadata::new(
+                GEMINI_PROVIDER_ID,
+                GEMINI_DEFAULT_REALTIME_MODEL,
+                "Gemini 2.5 Flash Native Audio (Live S2S)",
+                text_stream_vision_tools_realtime,
+            )
+            .with_modalities(vec![Modality::Text, Modality::Image, Modality::Audio])
+            .with_context_window(1_000_000),
             ModelMetadata::new(
                 GEMINI_PROVIDER_ID,
                 "gemini-2.5-flash",
@@ -148,6 +165,7 @@ impl Provider for GeminiAdapter {
             Capability::Streaming,
             Capability::Vision,
             Capability::ToolCalling,
+            Capability::RealtimeAudio,
         ])
     }
 
@@ -169,6 +187,16 @@ impl Provider for GeminiAdapter {
 
     fn as_model_discovery(&self) -> Option<&dyn ModelDiscoveryCapability> {
         Some(self)
+    }
+
+    fn as_realtime_audio(&self) -> Option<&dyn RealtimeAudioCapability> {
+        Some(self)
+    }
+}
+
+impl RealtimeAudioCapability for GeminiAdapter {
+    fn default_realtime_model(&self) -> &str {
+        GEMINI_DEFAULT_REALTIME_MODEL
     }
 }
 
@@ -657,14 +685,26 @@ impl ModelDiscoveryCapability for GeminiAdapter {
                                 .and_then(|d| d.as_str())
                                 .unwrap_or(clean_id);
 
+                            let mut caps = text_stream_vision_tools.clone();
+                            let id_lower = clean_id.to_ascii_lowercase();
+                            let supports_realtime = id_lower.contains("native-audio")
+                                || id_lower.contains("live")
+                                || id_lower.contains("realtime");
+                            let modalities = if supports_realtime {
+                                caps.insert(Capability::RealtimeAudio);
+                                vec![Modality::Text, Modality::Image, Modality::Audio]
+                            } else {
+                                vec![Modality::Text, Modality::Image]
+                            };
+
                             discovered.push(
                                 ModelMetadata::new(
                                     GEMINI_PROVIDER_ID,
                                     clean_id,
                                     display_name,
-                                    text_stream_vision_tools.clone(),
+                                    caps,
                                 )
-                                .with_modalities(vec![Modality::Text, Modality::Image]),
+                                .with_modalities(modalities),
                             );
                         }
                     }

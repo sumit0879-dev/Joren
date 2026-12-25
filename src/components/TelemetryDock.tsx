@@ -2,22 +2,16 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import * as tauriService from '../services/tauri';
 import { eventRouter } from '../events';
+import type { McpServerStatus } from '../types';
 import {
-  Activity,
-  Cpu,
-  Flame,
-  Zap,
-  CheckCircle2,
-  Trash2,
+  X,
   Camera,
-  Layers,
-  Volume2,
-  VolumeX,
   RefreshCw,
-  Server,
+  Layers,
   Shield,
-  Clock,
+  Plug,
   AlertTriangle,
+  Eraser,
 } from 'lucide-react';
 
 interface TelemetryDockProps {
@@ -26,44 +20,50 @@ interface TelemetryDockProps {
 }
 
 export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose }) => {
-  const { settings, showToast, isSpeaking } = useApp();
+  const {
+    settings,
+    showToast,
+    isSpeaking,
+    controlMode,
+    overlayState,
+    refreshOverlayStatus,
+    clearOverlay,
+    liveStatus,
+  } = useApp();
 
-  // Authoritative Host Runtime State
   const [runtimeStatus, setRuntimeStatus] = useState<tauriService.RuntimeStatusSummary | null>(null);
   const [activeTasks, setActiveTasks] = useState<tauriService.TaskSnapshot[]>([]);
+  const [mcpInfo, setMcpInfo] = useState<McpServerStatus | null>(null);
   const [memoryUsageMb, setMemoryUsageMb] = useState<number | null>(null);
-  const [memoryTotalMb, setMemoryTotalMb] = useState<number | null>(null);
 
-  // Poll host runtime state and active task snapshots
   const fetchTelemetry = useCallback(async () => {
     try {
-      const [status, tasks] = await Promise.all([
+      const [status, tasks, mcp] = await Promise.all([
         tauriService.runtimeGetStatus(),
         tauriService.taskListActive(),
+        tauriService.mcpStatus().catch(() => null),
       ]);
       setRuntimeStatus(status);
       setActiveTasks(tasks);
+      setMcpInfo(mcp);
+      refreshOverlayStatus();
 
-      // Query real heap memory if available in browser/webview environment
       if (typeof performance !== 'undefined' && (performance as any).memory) {
         const mem = (performance as any).memory;
         setMemoryUsageMb(Math.round(mem.usedJSHeapSize / (1024 * 1024)));
-        setMemoryTotalMb(Math.round(mem.totalJSHeapSize / (1024 * 1024)));
       }
     } catch (err) {
-      console.warn('[TelemetryDock] Telemetry poll failed:', err);
+      console.warn('[Inspector] Poll failed:', err);
     }
-  }, []);
+  }, [refreshOverlayStatus]);
 
   const lastFetchRef = useRef<number>(0);
   const pendingFetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Event-driven reactive wakeup on runtime, task, voice, and security events (throttled)
   const scheduleFetchTelemetry = useCallback(() => {
     const now = Date.now();
-    const minIntervalMs = 1000;
     const elapsed = now - lastFetchRef.current;
-    if (elapsed >= minIntervalMs) {
+    if (elapsed >= 1000) {
       lastFetchRef.current = now;
       fetchTelemetry();
     } else if (!pendingFetchTimerRef.current) {
@@ -71,11 +71,12 @@ export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose })
         pendingFetchTimerRef.current = null;
         lastFetchRef.current = Date.now();
         fetchTelemetry();
-      }, minIntervalMs - elapsed);
+      }, 1000 - elapsed);
     }
   }, [fetchTelemetry]);
 
   useEffect(() => {
+    if (!isOpen) return;
     lastFetchRef.current = Date.now();
     fetchTelemetry();
 
@@ -86,8 +87,7 @@ export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose })
       }
     });
 
-    const interval = setInterval(fetchTelemetry, 2500);
-
+    const interval = setInterval(fetchTelemetry, 3000);
     return () => {
       unsub();
       clearInterval(interval);
@@ -96,293 +96,199 @@ export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose })
         pendingFetchTimerRef.current = null;
       }
     };
-  }, [fetchTelemetry, scheduleFetchTelemetry]);
+  }, [isOpen, fetchTelemetry, scheduleFetchTelemetry]);
 
-  // Derived metrics
-  const uptimeSeconds = runtimeStatus?.uptime_seconds ?? 0;
   const formatUptime = (secs: number) => {
     const h = Math.floor(secs / 3600);
     const m = Math.floor((secs % 3600) / 60);
     const s = secs % 60;
-    if (h > 0) return `${h}h ${m}m ${s}s`;
+    if (h > 0) return `${h}h ${m}m`;
     if (m > 0) return `${m}m ${s}s`;
     return `${s}s`;
   };
 
-  const autonomyState = (runtimeStatus?.autonomy_state || 'idle').toUpperCase();
-  const securityMode = (runtimeStatus?.security_mode || 'standard').toUpperCase();
   const pendingApprovals = runtimeStatus?.pending_approval_count ?? 0;
-  const activeTaskCount = activeTasks.length || (runtimeStatus?.active_task_count ?? 0);
-  const activeExecutionCount = runtimeStatus?.active_execution_count ?? 0;
+  const uptimeSeconds = runtimeStatus?.uptime_seconds ?? 0;
 
-  const ramPercent: number | null =
-    memoryUsageMb !== null && memoryTotalMb !== null && memoryTotalMb > 0
-      ? Math.min(Math.round((memoryUsageMb / memoryTotalMb) * 100), 100)
-      : null;
-
-  const getGaugeColor = (val: number | null) => {
-    if (val === null) return 'bg-slate-600 text-slate-400';
-    if (val >= 85) return 'bg-rose-500 shadow-red-glow text-rose-400';
-    if (val >= 70) return 'bg-amber-400 shadow-amber-glow text-amber-400';
-    return 'bg-cyan-400 shadow-cyan-glow-sm text-cyan-400';
-  };
-
-  const handleTakeScreenshot = async () => {
-    try {
-      await tauriService.takeScreenshot();
-      showToast('HUD snapshot captured to clipboard!', 'success');
-    } catch (e: any) {
-      showToast('Capture error: ' + (e.message || e), 'error');
-    }
-  };
-
-  const handleRefreshTelemetry = () => {
-    fetchTelemetry();
-    showToast('Telemetry refreshed.', 'info');
-  };
+  if (!isOpen) return null;
 
   return (
-    <aside
-      className={`bg-[#030712]/95 backdrop-blur-2xl border-l border-white/[0.08] flex flex-col z-20 shrink-0 select-none transition-all duration-300 ease-in-out overflow-hidden relative ${
-        isOpen ? 'w-72' : 'w-12'
-      }`}
-    >
-      {/* EXPANDED TELEMETRY VIEW (w-72) */}
-      <div
-        className={`flex flex-col h-full w-72 transition-opacity duration-200 ${
-          isOpen ? 'opacity-100' : 'opacity-0 pointer-events-none absolute inset-0'
-        }`}
-      >
-        {/* Header */}
-        <div className="px-3.5 py-3 border-b border-white/[0.08] flex items-center justify-between shrink-0 bg-white/[0.01]">
-          <div className="flex items-center gap-2">
-            <Activity className="w-4 h-4 text-cyan-400 animate-pulse" />
-            <h3 className="text-xs font-black uppercase tracking-wider text-slate-200 font-mono">
-              LIVE TELEMETRY
-            </h3>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span
-              className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border ${
-                autonomyState === 'EXECUTING'
-                  ? 'text-cyan-300 bg-cyan-950/60 border-cyan-500/40 animate-pulse'
-                  : 'text-emerald-400 bg-emerald-950/60 border-emerald-500/30'
-              }`}
-            >
-              {autonomyState}
-            </span>
-          </div>
+    <aside className="w-72 bg-[#14161B] border-l border-white/[0.07] flex flex-col z-20 shrink-0 select-none overflow-hidden">
+      {/* Header */}
+      <div className="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between shrink-0">
+        <div>
+          <h3 className="text-[13px] font-semibold text-[#F3F4F6]">Inspector</h3>
+          <p className="text-[11px] text-[#6B7280]">Runtime & controls</p>
         </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close Inspector"
+          className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-[#1C1F26] transition cursor-pointer"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
 
-        {/* Scrollable Container covering full dock body */}
-        <div className="flex-1 overflow-y-auto custom-scrollbar flex flex-col">
-          {/* Section 1: Host Runtime Authority */}
-          <div className="p-3.5 space-y-2.5 border-b border-white/[0.08] bg-black/20">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-mono flex items-center justify-between">
-              <div className="flex items-center gap-1.5">
-                <Shield className="w-3 h-3 text-cyan-400" />
-                <span>RUNTIME STATE</span>
-              </div>
-              <span className="text-[9px] font-mono text-slate-500">Ctrl+B</span>
-            </div>
+      {/* Content */}
+      <div className="flex-1 overflow-y-auto custom-scrollbar divide-y divide-white/[0.07]">
+        {/* Runtime state */}
+        <section className="p-4 space-y-2.5">
+          <div className="flex items-center gap-2 text-[12px] font-medium text-[#9CA3AF]">
+            <Shield className="w-3.5 h-3.5 text-[#6E7BFF]" />
+            <span>Runtime state</span>
+          </div>
 
-            {/* Mode & Uptime */}
-            <div className="grid grid-cols-2 gap-2 text-xs font-mono">
-              <div className="p-2 rounded-xl bg-white/[0.02] border border-white/5 flex flex-col gap-0.5">
-                <span className="text-slate-500 text-[9px] uppercase">SECURITY</span>
-                <span className="font-bold text-cyan-300">{securityMode}</span>
-              </div>
-              <div className="p-2 rounded-xl bg-white/[0.02] border border-white/5 flex flex-col gap-0.5">
-                <span className="text-slate-500 text-[9px] uppercase">UPTIME</span>
-                <span className="font-bold text-slate-200">{formatUptime(uptimeSeconds)}</span>
-              </div>
-            </div>
-
-            {/* Active Provider & Model */}
-            <div className="p-2 rounded-xl bg-white/[0.02] border border-white/5 text-xs font-mono space-y-1">
-              <div className="flex justify-between items-center text-[10px]">
-                <span className="text-slate-500 uppercase">ACTIVE MODEL</span>
-                <span className="text-slate-400 uppercase">
-                  {settings.aiMode === 'local' ? 'LOCAL' : (settings.selectedProvider || 'groq')}
-                </span>
-              </div>
-              <div className="text-cyan-300 font-semibold text-[11px] truncate">
-                {settings.aiMode === 'local' ? 'Local LLM' : (settings.selectedModel || 'llama-3.3-70b-versatile')}
+          <div className="grid grid-cols-2 gap-2">
+            <div className="p-2.5 rounded-lg bg-[#1C1F26] border border-white/[0.06]">
+              <div className="text-[11px] text-[#6B7280]">Mode</div>
+              <div className="text-[12px] font-medium text-[#F3F4F6] capitalize mt-0.5">
+                {controlMode}
               </div>
             </div>
+            <div className="p-2.5 rounded-lg bg-[#1C1F26] border border-white/[0.06]">
+              <div className="text-[11px] text-[#6B7280]">Uptime</div>
+              <div className="text-[12px] font-mono text-[#F3F4F6] mt-0.5">
+                {formatUptime(uptimeSeconds)}
+              </div>
+            </div>
+          </div>
 
-            {/* Approvals Warning Bar */}
-            {pendingApprovals > 0 && (
-              <div className="p-2 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between text-xs font-mono text-amber-300 animate-pulse">
-                <div className="flex items-center gap-1.5">
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Pending Approvals</span>
-                </div>
-                <span className="font-bold px-1.5 py-0.2 bg-amber-500/20 rounded">
-                  {pendingApprovals}
-                </span>
+          <div className="p-2.5 rounded-lg bg-[#1C1F26] border border-white/[0.06] space-y-1">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-[#6B7280]">Provider</span>
+              <span className="text-[#9CA3AF] capitalize">{settings.selectedProvider || 'gemini'}</span>
+            </div>
+            <div className="text-[12px] font-mono text-[#F3F4F6] truncate">
+              {settings.selectedModel || 'gemini-2.5-flash'}
+            </div>
+            <div className="flex items-center justify-between text-[11px] pt-1 border-t border-white/[0.05]">
+              <span className="text-[#6B7280]">Voice</span>
+              <span className={liveStatus.active || isSpeaking ? 'text-[#F5A524]' : 'text-[#9CA3AF]'}>
+                {isSpeaking ? 'Speaking' : liveStatus.active ? 'Live' : 'Idle'}
+              </span>
+            </div>
+            {memoryUsageMb !== null && (
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[#6B7280]">Heap</span>
+                <span className="font-mono text-[#9CA3AF]">{memoryUsageMb} MB</span>
               </div>
             )}
           </div>
 
-          {/* Section 2: Real Memory & Webview Metrics */}
-          <div className="p-3.5 space-y-2.5 border-b border-white/[0.08] bg-black/10">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-mono flex items-center gap-1.5">
-              <Cpu className="w-3 h-3 text-cyan-400" />
-              <span>MEMORY FOOTPRINT</span>
+          {pendingApprovals > 0 && (
+            <div className="p-2.5 rounded-lg bg-[#F5A524]/10 border border-[#F5A524]/30 flex items-center justify-between text-[12px] text-[#F5A524]">
+              <span className="flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Approvals pending
+              </span>
+              <span className="font-mono font-medium">{pendingApprovals}</span>
             </div>
+          )}
+        </section>
 
-            {/* RAM Gauge */}
-            <div className="p-2 rounded-xl bg-white/[0.02] border border-white/5 space-y-1">
-              <div className="flex justify-between items-center text-xs font-mono">
-                <span className="text-slate-400 text-[11px]">JS HEAP RESIDENT</span>
-                <span className={`font-bold ${getGaugeColor(ramPercent)}`}>
-                  {ramPercent !== null ? `${ramPercent}%` : 'N/A'}
-                </span>
-              </div>
-              <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden flex">
-                <div
-                  className={`h-full rounded-full transition-all duration-500 ${getGaugeColor(ramPercent)}`}
-                  style={{ width: `${ramPercent ?? 0}%` }}
-                />
-              </div>
-              <div className="flex justify-between text-[9px] font-mono text-slate-500 pt-0.5">
-                <span>Used: {memoryUsageMb !== null ? `${memoryUsageMb} MB` : 'N/A'}</span>
-                <span>Limit: {memoryTotalMb !== null ? `${memoryTotalMb} MB` : 'N/A'}</span>
-              </div>
+        {/* Overlay & MCP status */}
+        <section className="p-4 space-y-2.5">
+          <div className="flex items-center gap-2 text-[12px] font-medium text-[#9CA3AF]">
+            <Plug className="w-3.5 h-3.5 text-[#6E7BFF]" />
+            <span>Overlay & MCP</span>
+          </div>
+
+          <div className="p-2.5 rounded-lg bg-[#1C1F26] border border-white/[0.06] space-y-1.5 text-[12px]">
+            <div className="flex items-center justify-between">
+              <span className="text-[#9CA3AF]">Overlay</span>
+              <span className={overlayState.visible ? 'text-[#F5A524]' : 'text-[#6B7280]'}>
+                {overlayState.visible ? `${overlayState.activeShapes} active` : 'Hidden'}
+              </span>
             </div>
-
-            {/* Speech Subsystem Status */}
-            <div className="p-2 rounded-xl bg-white/[0.02] border border-white/5 flex items-center justify-between text-xs font-mono">
-              <div className="flex items-center gap-1.5">
-                {isSpeaking ? (
-                  <Volume2 className="w-3.5 h-3.5 text-cyan-400 animate-pulse" />
-                ) : (
-                  <VolumeX className="w-3.5 h-3.5 text-slate-500" />
-                )}
-                <span className="text-[11px] text-slate-300">VOICE SYNTHESIS</span>
-              </div>
-              <span className={`text-[9px] font-bold uppercase px-1.5 py-0.5 rounded ${
-                isSpeaking ? 'bg-cyan-950 text-cyan-300 border border-cyan-500/30' : 'text-slate-500'
-              }`}>
-                {isSpeaking ? 'SPEAKING' : 'STANDBY'}
+            <div className="flex items-center justify-between">
+              <span className="text-[#9CA3AF]">Number badges</span>
+              <span className={overlayState.numbersShown ? 'text-[#34D399]' : 'text-[#6B7280]'}>
+                {overlayState.numbersShown ? 'On' : 'Off'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-[#9CA3AF]">Local MCP</span>
+              <span className={mcpInfo?.running ? 'text-[#34D399]' : 'text-[#6B7280]'}>
+                {mcpInfo?.running ? `:${mcpInfo.port}` : 'Stopped'}
               </span>
             </div>
           </div>
 
-          {/* Section 3: Active Background Missions */}
-          <div className="p-3.5 space-y-3 flex-1">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-mono flex items-center justify-between">
-              <div className="flex items-center gap-1.5">
-                <Layers className="w-3 h-3 text-cyan-400" />
-                <span>ACTIVE TASKS ({activeTaskCount})</span>
-              </div>
-              {activeExecutionCount > 0 && (
-                <span className="text-[9px] text-cyan-400 font-mono">
-                  {activeExecutionCount} tools
-                </span>
-              )}
-            </div>
+          {overlayState.visible && (
+            <button
+              type="button"
+              onClick={clearOverlay}
+              className="w-full py-1.5 rounded-lg bg-[#1C1F26] hover:bg-[#252933] border border-white/[0.08] text-[12px] text-[#F3F4F6] flex items-center justify-center gap-1.5 transition cursor-pointer"
+            >
+              <Eraser className="w-3.5 h-3.5 text-[#9CA3AF]" />
+              <span>Clear overlay</span>
+            </button>
+          )}
+        </section>
 
-            {activeTasks.length > 0 ? (
-              <div className="space-y-1.5">
-                {activeTasks.map((t) => (
-                  <div
-                    key={t.task_id}
-                    className="p-2 rounded-xl bg-white/[0.02] border border-white/5 flex items-center justify-between text-xs font-mono"
-                  >
-                    <div className="truncate mr-2">
-                      <div className="text-slate-200 font-medium truncate text-[11px]">{t.goal || t.task_id}</div>
-                      <div className="text-[9px] text-slate-500">{t.task_type} • Step {t.progress.step}/{t.progress.max_steps}</div>
-                    </div>
-                    <span className="text-[8px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-500/30 shrink-0">
-                      {t.status}
+        {/* Active tasks */}
+        <section className="p-4 space-y-2.5">
+          <div className="flex items-center justify-between text-[12px] font-medium text-[#9CA3AF]">
+            <span className="flex items-center gap-2">
+              <Layers className="w-3.5 h-3.5 text-[#6E7BFF]" />
+              <span>Active tasks</span>
+            </span>
+            <span className="font-mono text-[11px] text-[#6B7280]">{activeTasks.length}</span>
+          </div>
+
+          {activeTasks.length > 0 ? (
+            <div className="space-y-2">
+              {activeTasks.map((t) => (
+                <div
+                  key={t.task_id}
+                  className="p-2.5 rounded-lg bg-[#1C1F26] border border-white/[0.06] space-y-1"
+                >
+                  <div className="text-[12px] text-[#F3F4F6] truncate">{t.goal || t.task_id}</div>
+                  <div className="flex items-center justify-between text-[11px] text-[#6B7280]">
+                    <span>
+                      Step {t.progress.step}/{t.progress.max_steps}
                     </span>
+                    <span className="text-[#8C96FF]">{t.status}</span>
                   </div>
-                ))}
-              </div>
-            ) : (
-              <div className="p-2.5 rounded-xl bg-white/[0.01] border border-white/5 text-[10px] font-mono text-slate-500 text-center">
-                No autonomous tasks active
-              </div>
-            )}
-
-            {/* Quick Diagnostic Actions */}
-            <div className="space-y-2 pt-2.5 border-t border-white/5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-mono mb-1">
-                QUICK DIAGNOSTICS
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  onClick={handleTakeScreenshot}
-                  className="p-2 rounded-xl bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/20 text-[11px] font-mono font-semibold flex items-center justify-center gap-1.5 transition active:scale-95"
-                >
-                  <Camera className="w-3 h-3" />
-                  <span>Snapshot</span>
-                </button>
-
-                <button
-                  onClick={handleRefreshTelemetry}
-                  className="p-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-white/10 text-[11px] font-mono font-semibold flex items-center justify-center gap-1.5 transition active:scale-95"
-                >
-                  <RefreshCw className="w-3 h-3 text-cyan-400" />
-                  <span>Refresh</span>
-                </button>
-              </div>
+                </div>
+              ))}
             </div>
-          </div>
-        </div>
-      </div>
+          ) : (
+            <p className="text-[12px] text-[#6B7280]">No background tasks running.</p>
+          )}
+        </section>
 
-      {/* COLLAPSED MINI TELEMETRY STRIP (w-12) */}
-      <div
-        onClick={onClose}
-        onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && onClose()}
-        role="button"
-        tabIndex={isOpen ? -1 : 0}
-        aria-hidden={isOpen}
-        aria-label="Expand Telemetry Dock (Ctrl+B)"
-        className={`flex flex-col items-center justify-between h-full py-4 w-12 cursor-pointer group outline-none focus-visible:ring-1 focus-visible:ring-cyan-400 transition-opacity duration-200 ${
-          !isOpen ? 'opacity-100' : 'opacity-0 pointer-events-none absolute inset-0'
-        }`}
-        title="Expand Telemetry Dock (Ctrl+B)"
-      >
-        <div className="flex flex-col items-center gap-1">
-          <div className="p-2 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 group-hover:scale-110 transition shadow-cyan-glow-sm">
-            <Activity className="w-4 h-4 animate-pulse" />
-          </div>
-          <span className="text-[8px] font-mono font-bold text-cyan-400 tracking-tighter">
-            HUD
-          </span>
-        </div>
+        {/* Actions */}
+        <section className="p-4 grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                await tauriService.takeScreenshot();
+                showToast('Snapshot saved', 'success');
+              } catch (e: any) {
+                showToast('Snapshot error: ' + (e?.message || e), 'error');
+              }
+            }}
+            className="py-2 px-3 rounded-lg bg-[#1C1F26] hover:bg-[#252933] border border-white/[0.08] text-[12px] text-[#F3F4F6] flex items-center justify-center gap-1.5 transition cursor-pointer"
+          >
+            <Camera className="w-3.5 h-3.5 text-[#9CA3AF]" />
+            <span>Snapshot</span>
+          </button>
 
-        {/* Vertical Load / Status Bar */}
-        <div className="flex flex-col items-center gap-1.5 h-36 px-1.5 py-2 bg-black/40 rounded-xl border border-white/5 justify-end">
-          <div className="w-1.5 bg-slate-900 rounded-full overflow-hidden flex flex-col justify-end h-28">
-            <div
-              className={`w-full rounded-full transition-all duration-500 ${
-                pendingApprovals > 0
-                  ? 'bg-amber-400 animate-pulse'
-                  : autonomyState === 'EXECUTING'
-                  ? 'bg-cyan-400 animate-pulse'
-                  : 'bg-emerald-400'
-              }`}
-              style={{ height: `${ramPercent ?? 0}%` }}
-            />
-          </div>
-          <span className="text-[8px] font-mono font-bold text-slate-500">M</span>
-        </div>
-
-        {/* Bottom Live Indicator Dot */}
-        <div className="flex flex-col items-center gap-1">
-          <span className={`w-2 h-2 rounded-full ${
-            pendingApprovals > 0 ? 'bg-amber-400 animate-ping' : 'bg-emerald-400 animate-ping'
-          }`} />
-          <span className="text-[8px] font-mono text-emerald-400 font-bold">
-            {pendingApprovals > 0 ? 'REQ' : 'OK'}
-          </span>
-        </div>
+          <button
+            type="button"
+            onClick={() => {
+              fetchTelemetry();
+              showToast('Inspector refreshed', 'info');
+            }}
+            className="py-2 px-3 rounded-lg bg-[#1C1F26] hover:bg-[#252933] border border-white/[0.08] text-[12px] text-[#F3F4F6] flex items-center justify-center gap-1.5 transition cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-[#9CA3AF]" />
+            <span>Refresh</span>
+          </button>
+        </section>
       </div>
     </aside>
   );

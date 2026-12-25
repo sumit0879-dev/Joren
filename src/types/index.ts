@@ -61,6 +61,7 @@ export interface ProviderDef {
   id: string;
   name: string;
   models: ProviderModel[];
+  supportsRealtime?: boolean;
   isCustom?: boolean;
   baseUrl?: string;
   apiKey?: string;
@@ -280,14 +281,82 @@ export interface BrowserInfo {
   bounds?: BrowserViewportBounds;
 }
 
-export type ViewTab = 
-  | 'chat' 
+export type ViewTab =
+  | 'voice'
+  | 'chat'
   | 'browser'
   | 'agent_town'
   | 'memory'
   | 'skills'
-  | 'plugins' 
+  | 'plugins'
   | 'settings';
+
+// --- Obsidian Studio & Skydive Suite Types ---
+export type ControlMode = 'guide' | 'background' | 'execute';
+
+export interface LiveSessionStatus {
+  active: boolean;
+  state: 'idle' | 'connecting' | 'listening' | 'speaking' | 'acting' | 'error';
+  provider: string;
+  model?: string | null;
+  screenShare: boolean;
+  sessionId?: string | null;
+  latencyMs?: number | null;
+  lastError?: string | null;
+}
+
+export interface WakeEnrollmentStatus {
+  enrolled: boolean;
+  samplesCount: number;
+  requiredSamples: number;
+  keyword: string;
+  offlineOnly: boolean;
+  enabled: boolean;
+  lastTriggeredMs?: number | null;
+  error?: string | null;
+}
+
+export interface McpServerStatus {
+  running: boolean;
+  host: string;
+  port: number;
+  endpointUrl: string;
+  bearerToken?: string | null;
+  connectedClients?: number;
+  error?: string | null;
+}
+
+export interface UiaControlInfo {
+  id: string;
+  index?: number;
+  name: string;
+  controlType: string;
+  automationId?: string;
+  enabled: boolean;
+  offscreen?: boolean;
+  bounds?: { x: number; y: number; width: number; height: number };
+}
+
+export interface OverlayDrawShape {
+  kind: 'arrow' | 'box' | 'label' | 'badge' | 'highlight';
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  targetX?: number;
+  targetY?: number;
+  label?: string;
+  color?: string;
+  ttlMs?: number;
+}
+
+export interface OverlayStatus {
+  visible: boolean;
+  activeShapes: number;
+  numbersShown: boolean;
+  excludedFromCapture: boolean;
+  error?: string | null;
+}
 
 export interface BrowserToolDefinition {
   name: string;

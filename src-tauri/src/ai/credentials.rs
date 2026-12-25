@@ -9,9 +9,9 @@ pub trait CredentialStore: Send + Sync {
     fn get_credential(&self, provider_id: &str) -> Result<Option<String>, ProviderError>;
 }
 
-/// A credential store backed by E.D.I.T.H.'s settings key-value map and custom provider definitions.
-/// For Phase 1, this bridges existing SQLite settings storage behind the credential abstraction
-/// without exposing secrets to frontend layers or coupling adapters to storage formats.
+/// A credential store backed by E.D.I.T.H.'s settings key-value map.
+/// Strictly resolves `apiKey_<provider>` / `api_key_<provider>` (and optional env vars)
+/// for the 3 authoritative Live S2S providers: `gemini`, `openai`, `openrouter`.
 #[derive(Clone, Default)]
 pub struct SettingsCredentialStore {
     settings: HashMap<String, String>,
@@ -65,29 +65,11 @@ impl CredentialStore for SettingsCredentialStore {
             }
         }
 
-        // 2. Check custom providers JSON array if present
-        if let Some(custom_providers_raw) = self.settings.get("customProviders") {
-            if let Ok(providers_list) =
-                serde_json::from_str::<Vec<serde_json::Value>>(custom_providers_raw)
-            {
-                for cp in providers_list {
-                    if cp.get("id").and_then(|i| i.as_str()) == Some(provider_id) {
-                        if let Some(key) = cp.get("apiKey").and_then(|k| k.as_str()) {
-                            let trimmed = key.trim();
-                            if !trimmed.is_empty() {
-                                return Ok(Some(trimmed.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Environment variable fallback (optional for local/server setups)
+        // 2. Environment variable fallback (optional for local/server setups)
         let env_var = match provider_id {
-            "groq" => "GROQ_API_KEY",
             "gemini" => "GEMINI_API_KEY",
             "openai" => "OPENAI_API_KEY",
+            "openrouter" => "OPENROUTER_API_KEY",
             _ => "",
         };
 
@@ -111,37 +93,40 @@ mod tests {
     #[test]
     fn test_resolve_direct_key() {
         let mut settings = HashMap::new();
-        settings.insert("apiKey_groq".to_string(), "gsk_test123".to_string());
+        settings.insert("apiKey_gemini".to_string(), "AIza_test123".to_string());
+        settings.insert("apiKey_openrouter".to_string(), "sk-or-test456".to_string());
         let store = SettingsCredentialStore::new(settings);
 
-        let key = store.get_credential("groq").unwrap();
-        assert_eq!(key, Some("gsk_test123".to_string()));
-
-        let missing = store.get_credential("gemini").unwrap();
-        assert_eq!(missing, None);
+        assert_eq!(
+            store.get_credential("gemini").unwrap(),
+            Some("AIza_test123".to_string())
+        );
+        assert_eq!(
+            store.get_credential("openrouter").unwrap(),
+            Some("sk-or-test456".to_string())
+        );
+        assert_eq!(store.get_credential("openai").unwrap(), None);
     }
 
     #[test]
-    fn test_resolve_custom_provider_key() {
+    fn test_no_google_alias_fallback() {
         let mut settings = HashMap::new();
-        let custom_json = r#"[
-            {"id": "my_ollama", "baseUrl": "http://localhost:11434/v1", "apiKey": "custom_secret_key"}
-        ]"#;
-        settings.insert("customProviders".to_string(), custom_json.to_string());
+        settings.insert("apiKey_google".to_string(), "wrong_alias_key".to_string());
         let store = SettingsCredentialStore::new(settings);
-
-        let key = store.get_credential("my_ollama").unwrap();
-        assert_eq!(key, Some("custom_secret_key".to_string()));
+        assert_eq!(store.get_credential("gemini").unwrap(), None);
     }
 
     #[test]
     fn test_debug_redacts_secrets() {
         let mut settings = HashMap::new();
-        settings.insert("apiKey_groq".to_string(), "gsk_super_secret_value".to_string());
+        settings.insert(
+            "apiKey_openai".to_string(),
+            "sk-super_secret_value".to_string(),
+        );
         let store = SettingsCredentialStore::new(settings);
         let debug_str = format!("{:?}", store);
-        assert!(!debug_str.contains("gsk_super_secret_value"));
-        assert!(debug_str.contains("apiKey_groq"));
+        assert!(!debug_str.contains("sk-super_secret_value"));
+        assert!(debug_str.contains("apiKey_openai"));
     }
 
     #[test]

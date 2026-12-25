@@ -155,29 +155,29 @@ export const NativeContextMenu: React.FC = () => {
     <div
       ref={menuRef}
       style={{ top: menu.y, left: menu.x }}
-      className="fixed z-[9999] w-48 rounded-xl bg-[#0b1120]/98 backdrop-blur-2xl border border-white/12 shadow-2xl py-1.5 text-xs text-slate-200 select-none"
+      className="fixed z-[9999] w-48 rounded-xl bg-[#14161B]/98 backdrop-blur-xl border border-white/[0.08] shadow-[0_16px_40px_rgba(0,0,0,0.55)] py-1.5 text-xs text-[#F3F4F6] select-none"
     >
       {menu.isEditable && (
         <button
           type="button"
           onClick={() => execEdit('cut')}
           disabled={!menu.hasSelection}
-          className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-cyan-500/15 hover:text-white disabled:opacity-40 disabled:pointer-events-none transition text-left"
+          className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-[#1C1F26] hover:text-[#F3F4F6] disabled:opacity-40 disabled:pointer-events-none transition text-left"
         >
-          <Scissors className="w-3.5 h-3.5 text-slate-400" />
+          <Scissors className="w-3.5 h-3.5 text-[#9CA3AF]" />
           <span className="flex-1">Cut</span>
-          <span className="text-[10px] font-mono text-slate-500">Ctrl+X</span>
+          <span className="text-[10px] font-mono text-[#6B7280]">Ctrl+X</span>
         </button>
       )}
       {menu.hasSelection && (
         <button
           type="button"
           onClick={() => execEdit('copy')}
-          className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-cyan-500/15 hover:text-white transition text-left"
+          className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-[#1C1F26] hover:text-[#F3F4F6] transition text-left"
         >
-          <Copy className="w-3.5 h-3.5 text-slate-400" />
+          <Copy className="w-3.5 h-3.5 text-[#9CA3AF]" />
           <span className="flex-1">Copy</span>
-          <span className="text-[10px] font-mono text-slate-500">Ctrl+C</span>
+          <span className="text-[10px] font-mono text-[#6B7280]">Ctrl+C</span>
         </button>
       )}
       {menu.isEditable && (
@@ -185,31 +185,31 @@ export const NativeContextMenu: React.FC = () => {
           <button
             type="button"
             onClick={() => execEdit('paste')}
-            className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-cyan-500/15 hover:text-white transition text-left"
+            className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-[#1C1F26] hover:text-[#F3F4F6] transition text-left"
           >
-            <ClipboardPaste className="w-3.5 h-3.5 text-slate-400" />
+            <ClipboardPaste className="w-3.5 h-3.5 text-[#9CA3AF]" />
             <span className="flex-1">Paste</span>
-            <span className="text-[10px] font-mono text-slate-500">Ctrl+V</span>
+            <span className="text-[10px] font-mono text-[#6B7280]">Ctrl+V</span>
           </button>
           {menu.hasSelection && (
             <button
               type="button"
               onClick={() => execEdit('delete')}
-              className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-rose-500/15 hover:text-rose-200 transition text-left"
+              className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-[#F25F5C]/12 hover:text-[#F25F5C] transition text-left"
             >
-              <Trash2 className="w-3.5 h-3.5 text-slate-400" />
+              <Trash2 className="w-3.5 h-3.5 text-[#9CA3AF]" />
               <span className="flex-1">Delete</span>
             </button>
           )}
-          <div className="h-px bg-white/10 my-1" />
+          <div className="h-px bg-white/[0.07] my-1" />
           <button
             type="button"
             onClick={() => execEdit('selectAll')}
-            className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-cyan-500/15 hover:text-white transition text-left"
+            className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-[#1C1F26] hover:text-[#F3F4F6] transition text-left"
           >
-            <CheckSquare className="w-3.5 h-3.5 text-slate-400" />
-            <span className="flex-1">Select All</span>
-            <span className="text-[10px] font-mono text-slate-500">Ctrl+A</span>
+            <CheckSquare className="w-3.5 h-3.5 text-[#9CA3AF]" />
+            <span className="flex-1">Select all</span>
+            <span className="text-[10px] font-mono text-[#6B7280]">Ctrl+A</span>
           </button>
         </>
       )}
@@ -217,9 +217,9 @@ export const NativeContextMenu: React.FC = () => {
         <button
           type="button"
           onClick={handleSearchInBrowser}
-          className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-cyan-500/15 hover:text-cyan-200 transition text-left"
+          className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-[#6E7BFF]/15 hover:text-[#F3F4F6] transition text-left"
         >
-          <Globe className="w-3.5 h-3.5 text-cyan-400" />
+          <Globe className="w-3.5 h-3.5 text-[#6E7BFF]" />
           <span className="flex-1 truncate">Open in Joren Browser</span>
         </button>
       )}

@@ -3,9 +3,11 @@ import { AppProvider, useApp } from './context/AppContext';
 import { TopHudBar } from './components/TopHudBar';
 import { TacticalNavRail } from './components/TacticalNavRail';
 import { TelemetryDock } from './components/TelemetryDock';
+import { LiveFloatingDock } from './components/LiveFloatingDock';
 import { ToastContainer } from './components/Toast';
 import { ApprovalModal } from './components/ApprovalModal';
 
+import { VoiceStageView } from './views/VoiceStageView';
 import { ChatView } from './views/ChatView';
 import { BrowserView } from './views/BrowserView';
 import { AgentTownView } from './views/AgentTownView';
@@ -18,6 +20,18 @@ import { VisualHubPanel } from './components/VisualHubPanel';
 import { ProactiveHintBanner } from './components/ProactiveHintBanner';
 import { browserController } from './services/browserController';
 import { onNavigateView } from './services/tauri';
+import type { ViewTab } from './types';
+
+const VALID_VIEWS: ViewTab[] = [
+  'voice',
+  'chat',
+  'browser',
+  'agent_town',
+  'memory',
+  'skills',
+  'plugins',
+  'settings',
+];
 
 const MainLayout: React.FC = () => {
   const { activeTab, setActiveTab, isTelemetryOpen, toggleTelemetry } = useApp();
@@ -33,9 +47,8 @@ const MainLayout: React.FC = () => {
   React.useEffect(() => {
     let unlisten: (() => void) | undefined;
     onNavigateView((view) => {
-      const validViews = ['chat', 'browser', 'agent_town', 'memory', 'skills', 'plugins', 'settings'];
-      if (validViews.includes(view)) {
-        setActiveTab(view as any);
+      if (VALID_VIEWS.includes(view as ViewTab)) {
+        setActiveTab(view as ViewTab);
       }
     }).then((fn) => {
       unlisten = fn;
@@ -45,7 +58,7 @@ const MainLayout: React.FC = () => {
     };
   }, [setActiveTab]);
 
-  // Browser WebView Visibility Lifecycle: Ensure native child webviews are hidden when navigating away, and restored when navigating back
+  // Browser WebView Visibility Lifecycle
   React.useEffect(() => {
     if (activeTab !== 'browser') {
       browserController.hide().catch(() => {});
@@ -54,26 +67,25 @@ const MainLayout: React.FC = () => {
     }
   }, [activeTab]);
 
-  // Global Keyboard Shortcuts (Ctrl+B for Telemetry Dock, Alt+1..7 for Tab navigation)
+  // Global Keyboard Shortcuts (Ctrl+B for Inspector, Alt+1..8 for View switching)
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Toggle Telemetry Dock: Ctrl+B / Cmd+B
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         toggleTelemetry();
         return;
       }
 
-      // Quick Tab Switching: Alt+1 through Alt+7
       if (e.altKey && !e.ctrlKey && !e.metaKey) {
-        const tabMap: Record<string, typeof activeTab> = {
-          '1': 'chat',
-          '2': 'browser',
-          '3': 'agent_town',
-          '4': 'memory',
+        const tabMap: Record<string, ViewTab> = {
+          '1': 'voice',
+          '2': 'chat',
+          '3': 'browser',
+          '4': 'agent_town',
           '5': 'skills',
-          '6': 'plugins',
-          '7': 'settings',
+          '6': 'memory',
+          '7': 'plugins',
+          '8': 'settings',
         };
         if (tabMap[e.key]) {
           e.preventDefault();
@@ -87,20 +99,19 @@ const MainLayout: React.FC = () => {
   }, [toggleTelemetry, setActiveTab]);
 
   return (
-    <div className="flex flex-col h-screen w-screen overflow-hidden bg-[#000000] text-slate-100 antialiased font-sans select-none">
-      {/* Top 48px HUD Header */}
+    <div className="flex flex-col h-screen w-screen overflow-hidden bg-[#0D0E11] text-[#F3F4F6] antialiased font-sans select-none">
+      {/* Slim 44px Studio Header */}
       <TopHudBar
         isTelemetryOpen={isTelemetryOpen}
         onToggleTelemetry={toggleTelemetry}
       />
 
-      {/* 3-Column Tactical HUD Body */}
+      {/* 3-Column Obsidian Studio Shell */}
       <div className="flex-1 flex overflow-hidden min-h-0 relative">
-        {/* Column 1: Left 64px Icon Navigation Rail */}
         <TacticalNavRail />
 
-        {/* Column 2: Adaptive Center Stage Viewport */}
-        <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden relative bg-[#000000]">
+        <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden relative bg-[#0D0E11]">
+          {activeTab === 'voice' && <VoiceStageView />}
           {activeTab === 'chat' && <ChatView />}
           {activeTab === 'browser' && <BrowserView />}
           {activeTab === 'agent_town' && <AgentTownView />}
@@ -110,14 +121,17 @@ const MainLayout: React.FC = () => {
           {activeTab === 'settings' && <SettingsView />}
         </main>
 
-        {/* Column 3: Right Telemetry Dock (Expanded w-72 / Collapsed w-12) */}
+        {/* Right Inspector Drawer (default closed) */}
         <TelemetryDock
           isOpen={isTelemetryOpen}
           onClose={toggleTelemetry}
         />
       </div>
 
-      {/* Floating System Notifications */}
+      {/* Cross-view Live Floating Dock */}
+      <LiveFloatingDock />
+
+      {/* Notifications & Overlays */}
       <ToastContainer />
       <ApprovalModal />
       <VisualHubPanel />

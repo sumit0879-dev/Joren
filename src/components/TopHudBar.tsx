@@ -3,30 +3,15 @@ import { useApp } from '../context/AppContext';
 import {
   isTauri,
   invoke,
-  onComputerControlUpdated,
-  onVisionStepUpdated,
   pauseAiComputerControl,
   releaseAiComputerControl,
-  type ComputerControlInfo,
-  type VisionStepUpdate,
 } from '../services/tauri';
 import { browserController } from '../services/browserController';
 import {
-  Activity,
-  Cpu,
-  Radio,
-  Sparkles,
-  Layers,
   PanelRightClose,
   PanelRightOpen,
-  Wifi,
-  Clock,
-  Zap,
   ChevronDown,
   Check,
-  Globe,
-  Sliders,
-  ShieldAlert,
   Square,
 } from 'lucide-react';
 
@@ -34,6 +19,12 @@ interface TopHudBarProps {
   isTelemetryOpen: boolean;
   onToggleTelemetry: () => void;
 }
+
+const PROVIDER_SHORT: Record<string, string> = {
+  gemini: 'Gemini',
+  openai: 'OpenAI',
+  openrouter: 'OpenRouter',
+};
 
 export const TopHudBar: React.FC<TopHudBarProps> = ({
   isTelemetryOpen,
@@ -44,48 +35,18 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
     settings,
     updateSetting,
     providers,
-    customProviders,
     showToast,
     isSpeaking,
     isRecording,
+    liveStatus,
+    computerControl,
+    lastLiveAction,
   } = useApp();
-  const [timeStr, setTimeStr] = useState('');
+
   const [latency, setLatency] = useState<number | null>(null);
-  const [waveformBars, setWaveformBars] = useState<number[]>([30, 60, 45, 80, 50, 90, 40, 70, 35]);
   const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
-  const [computerControl, setComputerControl] = useState<ComputerControlInfo | null>(null);
-  const [visionStep, setVisionStep] = useState<VisionStepUpdate | null>(null);
   const modelMenuRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    let unsubCtrl: (() => void) | undefined;
-    let unsubStep: (() => void) | undefined;
-    onComputerControlUpdated((info) => {
-      if (cancelled) return;
-      setComputerControl(info);
-      if (info.control_state === 'USER_CONTROLLED') {
-        setVisionStep(null);
-      }
-    }).then((u) => {
-      if (cancelled) u();
-      else unsubCtrl = u;
-    });
-    onVisionStepUpdated((step) => {
-      if (cancelled) return;
-      setVisionStep(step);
-    }).then((u) => {
-      if (cancelled) u();
-      else unsubStep = u;
-    });
-    return () => {
-      cancelled = true;
-      unsubCtrl?.();
-      unsubStep?.();
-    };
-  }, []);
-
-  // BUG #10: Close dropdown immediately when switching application views
   useEffect(() => {
     setIsModelMenuOpen(false);
   }, [activeTab]);
@@ -96,12 +57,17 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
       const updateClip = () => {
         if (modelMenuRef.current) {
           const rect = modelMenuRef.current.getBoundingClientRect();
-          browserController.setClippingRegion([{
-            x: Math.round(rect.left),
-            y: Math.round(rect.top),
-            width: Math.round(rect.width),
-            height: Math.round(rect.height),
-          }], 'topbar');
+          browserController.setClippingRegion(
+            [
+              {
+                x: Math.round(rect.left),
+                y: Math.round(rect.top),
+                width: Math.round(rect.width),
+                height: Math.round(rect.height),
+              },
+            ],
+            'topbar'
+          );
         }
       };
       updateClip();
@@ -115,23 +81,15 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
     }
   }, [isModelMenuOpen, activeTab]);
 
-  // BUG #10: Close dropdown when pressing Escape key
   useEffect(() => {
     if (!isModelMenuOpen) return;
-
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setIsModelMenuOpen(false);
-      }
+      if (event.key === 'Escape') setIsModelMenuOpen(false);
     };
-
     window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-    };
+    return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isModelMenuOpen]);
 
-  // Close dropdown when clicking outside (mouse or touch)
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent | TouchEvent) => {
       if (modelMenuRef.current && !modelMenuRef.current.contains(event.target as Node)) {
@@ -148,36 +106,6 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
     };
   }, [isModelMenuOpen]);
 
-  // Real-time live clock
-  useEffect(() => {
-    const updateTime = () => {
-      const now = new Date();
-      const hours = String(now.getHours()).padStart(2, '0');
-      const mins = String(now.getMinutes()).padStart(2, '0');
-      const secs = String(now.getSeconds()).padStart(2, '0');
-      setTimeStr(`${hours}:${mins}:${secs}`);
-    };
-    updateTime();
-    const timer = setInterval(updateTime, 1000);
-    return () => clearInterval(timer);
-  }, []);
-
-  // Waveform snippet animation when speaking or recording
-  useEffect(() => {
-    if (!isSpeaking && !isRecording) {
-      setWaveformBars([20, 35, 25, 40, 30, 45, 25, 35, 20]);
-      return;
-    }
-
-    const interval = setInterval(() => {
-      setWaveformBars((prev) =>
-        prev.map(() => Math.floor(Math.random() * 70) + 30)
-      );
-    }, 100);
-
-    return () => clearInterval(interval);
-  }, [isSpeaking, isRecording]);
-
   // Measure real IPC roundtrip latency every 5s
   useEffect(() => {
     const measureLatency = async () => {
@@ -193,290 +121,201 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
     return () => clearInterval(interval);
   }, []);
 
-  const handleSelectModel = async (providerId: string, modelId: string, modelLabel: string, isLocal = false) => {
-    if (isLocal) {
-      await updateSetting('aiMode', 'local');
-      showToast('AI Mode switched to Local Llama GGUF', 'info');
-    } else {
-      await updateSetting('aiMode', 'api');
-      await updateSetting('selectedProvider', providerId);
-      await updateSetting('selectedModel', modelId);
-      showToast(`Model switched to ${modelLabel}`, 'info');
+  const studioProviders = providers.filter((p) =>
+    ['gemini', 'openai', 'openrouter'].includes(p.id)
+  );
+  const activeProvider = studioProviders.find((p) => p.id === settings.selectedProvider) || studioProviders[0];
+  const activeModelObj = activeProvider?.models.find((m) => m.id === settings.selectedModel);
+  const activeModelLabel = activeModelObj?.label || settings.selectedModel || 'Choose model';
+
+  const handleQuickProvider = async (providerId: string) => {
+    await updateSetting('aiMode', 'api');
+    await updateSetting('selectedProvider', providerId);
+    const prov = studioProviders.find((p) => p.id === providerId);
+    if (prov && prov.models.length > 0) {
+      await updateSetting('selectedModel', prov.models[0].id);
     }
+    showToast(`Switched to ${PROVIDER_SHORT[providerId] || providerId}`, 'info');
+  };
+
+  const handleSelectModel = async (providerId: string, modelId: string, modelLabel: string) => {
+    await updateSetting('aiMode', 'api');
+    await updateSetting('selectedProvider', providerId);
+    await updateSetting('selectedModel', modelId);
     setIsModelMenuOpen(false);
+    showToast(`Model: ${modelLabel}`, 'info');
   };
 
-  const handleModelMenuClick = () => {
-    setIsModelMenuOpen((prev) => !prev);
-  };
+  const isDesktopActive = computerControl?.control_state === 'AI_CONTROLLED';
+  const statusDotClass =
+    isDesktopActive
+      ? 'bg-[#F25F5C]'
+      : liveStatus.state === 'speaking' || isSpeaking
+      ? 'bg-[#F5A524]'
+      : liveStatus.active || isRecording
+      ? 'bg-[#6E7BFF]'
+      : 'bg-[#34D399]';
 
-  const getActiveModelDisplay = () => {
-    if (settings.aiMode === 'local') return 'Local GGUF';
-    const activeProv =
-      providers.find((p) => p.id === settings.selectedProvider) ||
-      customProviders.find((p) => p.id === settings.selectedProvider);
-    const activeModelObj = activeProv?.models.find((m) => m.id === settings.selectedModel);
-    return activeModelObj?.label || settings.selectedModel || 'Select Model';
-  };
+  const statusLabel = isDesktopActive
+    ? 'Controlling'
+    : liveStatus.state === 'speaking' || isSpeaking
+    ? 'Speaking'
+    : liveStatus.state === 'listening' || isRecording
+    ? 'Listening'
+    : liveStatus.state === 'acting'
+    ? 'Acting'
+    : 'Ready';
 
   return (
-    <header className="h-12 bg-[#030712]/90 backdrop-blur-xl border-b border-white/[0.08] px-4 flex items-center justify-between z-40 select-none relative">
-      {/* Left: Mark Logo + Pulse Status */}
-      <div className="flex items-center gap-3">
+    <header className="h-11 bg-[#0D0E11]/95 backdrop-blur-xl border-b border-white/[0.07] px-3.5 flex items-center justify-between z-40 select-none relative shrink-0">
+      {/* Left: Geometric Joren Mark + State Dot */}
+      <div className="flex items-center gap-3 min-w-0">
         <div className="flex items-center gap-2">
-          {/* Core Icon */}
-          <div className="relative w-7 h-7 rounded-lg bg-cyan-950/60 border border-cyan-500/40 flex items-center justify-center shadow-cyan-glow-sm">
-            <Sparkles className="w-4 h-4 text-cyan-400 animate-pulse" />
-            <div className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-cyan-400 animate-ping" />
+          <div className="w-6 h-6 rounded-lg bg-[#6E7BFF]/15 border border-[#6E7BFF]/35 flex items-center justify-center shrink-0">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="5.5" stroke="#6E7BFF" strokeWidth="1.75" />
+              <circle cx="8" cy="8" r="2.2" fill="#F3F4F6" />
+            </svg>
           </div>
-
-          <div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs font-black tracking-widest text-white font-mono">
-                JOREN
-              </span>
-              <span className="text-[9px] font-mono font-bold text-cyan-400 bg-cyan-950/70 px-1.5 py-0.2 rounded border border-cyan-500/30">
-                CORE
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <div className="hidden sm:flex items-center gap-1.5 pl-3 border-l border-white/10 text-[11px] font-mono">
-          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-          <span className="text-emerald-400 font-semibold text-[10px] tracking-wider uppercase">
-            {isRecording ? 'LISTENING' : isSpeaking ? 'AUDIO OUTPUT' : 'STANDBY ACTIVE'}
+          <span className="text-[13px] font-semibold text-[#F3F4F6] tracking-tight">
+            Joren
           </span>
         </div>
+
+        <div className="hidden sm:flex items-center gap-1.5 pl-2.5 border-l border-white/[0.07] text-[12px] text-[#9CA3AF]">
+          <span className={`w-1.5 h-1.5 rounded-full ${statusDotClass} ${liveStatus.active || isDesktopActive ? 'animate-pulse' : ''}`} />
+          <span>{statusLabel}</span>
+        </div>
       </div>
 
-      {/* Center: Realtime Voice Waveform Snippet */}
-      <div className="hidden md:flex items-center gap-2 px-4 py-1 rounded-xl bg-black/40 border border-white/5">
-        <Radio className={`w-3.5 h-3.5 ${isRecording || isSpeaking ? 'text-cyan-400 animate-pulse' : 'text-slate-500'}`} />
-        <div className="flex items-center gap-1 h-4 px-1">
-          {waveformBars.map((h, i) => (
-            <span
-              key={i}
-              className={`w-0.5 rounded-full transition-all duration-100 ${
-                isRecording
-                  ? 'bg-cyan-400'
-                  : isSpeaking
-                  ? 'bg-sky-400'
-                  : 'bg-slate-600'
-              }`}
-              style={{ height: `${h}%` }}
-            />
-          ))}
-        </div>
-        <span className="text-[10px] font-mono text-slate-400 uppercase tracking-wider">
-          {isRecording ? 'VOICE IN' : isSpeaking ? 'TTS OUT' : 'AUDIO HUD'}
-        </span>
-      </div>
-
-      {/* Right: Telemetry Indicators + Clock + Model Selector + Dock Toggle */}
-      <div className="flex items-center gap-3">
-        {computerControl?.control_state === 'AI_CONTROLLED' && (
-          <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-rose-500/20 border border-rose-400/50 text-rose-200 text-[11px] font-mono shadow-sm">
-            <ShieldAlert className="w-3.5 h-3.5 text-rose-400 animate-pulse shrink-0" />
-            <span className="max-w-[180px] truncate">
-              {visionStep ? `Vision ${visionStep.step}/${visionStep.maxSteps}: ${visionStep.action}` : 'AI Desktop Active (ESC stops)'}
-            </span>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  await pauseAiComputerControl('User clicked Emergency Stop in HUD');
-                  await releaseAiComputerControl();
-                  showToast('AI desktop control stopped', 'info');
-                } catch (err: any) {
-                  showToast(`Failed to stop AI desktop control: ${err?.message || err}`, 'error');
-                }
-              }}
-              className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold text-[10px] cursor-pointer"
-              title="Emergency Stop AI Desktop Control"
-            >
-              <Square className="w-2.5 h-2.5 fill-current" />
-              STOP
-            </button>
-          </div>
-        )}
-        {/* Host Info */}
-        <div className="hidden lg:flex items-center gap-1.5 text-[11px] font-mono text-slate-400 bg-white/[0.02] px-2.5 py-1 rounded-lg border border-white/5">
-          <Wifi className="w-3 h-3 text-cyan-400" />
-          <span>IPC</span>
-          <span className="text-slate-600">·</span>
-          <span className="text-emerald-400">{latency !== null ? `${latency}ms` : '—'}</span>
+      {/* Center: Compact 3-Provider Switcher + Model Dropdown */}
+      <div className="hidden md:flex items-center gap-2" ref={modelMenuRef}>
+        <div className="flex items-center p-0.5 rounded-lg bg-[#14161B] border border-white/[0.07]">
+          {studioProviders.map((prov) => {
+            const isActive = settings.selectedProvider === prov.id;
+            return (
+              <button
+                key={prov.id}
+                type="button"
+                onClick={() => handleQuickProvider(prov.id)}
+                className={`px-2.5 py-1 rounded-md text-[12px] font-medium transition cursor-pointer ${
+                  isActive
+                    ? 'bg-[#1C1F26] text-[#F3F4F6] border border-white/[0.09]'
+                    : 'text-[#9CA3AF] hover:text-[#F3F4F6] border border-transparent'
+                }`}
+              >
+                {PROVIDER_SHORT[prov.id] || prov.name}
+              </button>
+            );
+          })}
         </div>
 
-        {/* Interactive Quick Model Selector Pill & Dropdown */}
-        <div className="relative hidden sm:block" ref={modelMenuRef}>
+        <div className="relative">
           <button
             type="button"
-            onClick={handleModelMenuClick}
-            aria-label="Change AI Model"
-            className="flex items-center gap-1.5 text-[11px] font-mono text-cyan-300 bg-cyan-950/50 hover:bg-cyan-900/60 px-2.5 py-1 rounded-lg border border-cyan-500/30 hover:border-cyan-400/60 max-w-[200px] xl:max-w-[300px] truncate shadow-sm transition cursor-pointer"
-            title="Click to quickly switch AI Model"
+            onClick={() => setIsModelMenuOpen((prev) => !prev)}
+            aria-label="Choose model"
+            className="flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#14161B] hover:bg-[#1C1F26] border border-white/[0.07] hover:border-white/[0.14] text-[12px] text-[#F3F4F6] max-w-[190px] transition cursor-pointer"
           >
-            <Cpu className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-            <span className="truncate font-semibold">{getActiveModelDisplay()}</span>
-            <ChevronDown className={`w-3.5 h-3.5 text-cyan-400/80 shrink-0 transition-transform duration-200 ${isModelMenuOpen ? 'rotate-180' : ''}`} />
+            <span className="truncate">{activeModelLabel}</span>
+            <ChevronDown
+              className={`w-3.5 h-3.5 text-[#6B7280] shrink-0 transition-transform ${
+                isModelMenuOpen ? 'rotate-180' : ''
+              }`}
+            />
           </button>
 
-          {/* Model Selection Dropdown */}
           {isModelMenuOpen && (
-            <div className="absolute right-0 mt-2 w-80 sm:w-96 max-w-[calc(100vw-2rem)] bg-[#090e1a]/98 backdrop-blur-2xl border border-cyan-500/40 rounded-2xl shadow-2xl z-50 p-2.5 space-y-2 animate-fade-in text-xs">
-              <div className="px-2 py-1.5 border-b border-white/10 flex items-center justify-between text-slate-300">
-                <span className="font-bold text-white flex items-center gap-1.5 font-mono text-[11px]">
-                  <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-                  <span>Select AI Model</span>
-                </span>
-                <span className="text-[10px] text-cyan-400 font-mono">Quick Switch</span>
-              </div>
-
-              <div className="max-h-80 overflow-y-auto custom-scrollbar space-y-3 pr-1">
-                {/* Built-in Providers (Groq, Gemini) */}
-                {providers.map((prov) => {
-                  const isCurrentProvider = settings.aiMode === 'api' && settings.selectedProvider === prov.id;
-
-                  return (
-                    <div key={prov.id} className="space-y-1">
-                      <div className="px-2 py-0.5 text-[10px] font-bold font-mono text-slate-400 uppercase tracking-wider flex items-center justify-between">
-                        <span>{prov.name}</span>
-                        {isCurrentProvider && (
-                          <span className="text-[9px] text-cyan-400 font-mono">Active Provider</span>
-                        )}
-                      </div>
-
-                      {prov.models.length === 0 ? (
-                        <div className="px-2.5 py-1 text-[10px] text-slate-500 italic font-mono">
-                          No models discovered. Fetch in Settings.
-                        </div>
-                      ) : (
-                        <div className="space-y-0.5">
-                          {prov.models.map((m) => {
-                            const isSelected =
-                              settings.aiMode === 'api' &&
-                              settings.selectedProvider === prov.id &&
-                              settings.selectedModel === m.id;
-
-                            return (
-                              <button
-                                key={m.id}
-                                type="button"
-                                onClick={() => handleSelectModel(prov.id, m.id, m.label)}
-                                className={`w-full px-2.5 py-1.5 rounded-xl text-left transition flex items-center justify-between group cursor-pointer ${
-                                  isSelected
-                                    ? 'bg-cyan-500/20 text-white font-bold border border-cyan-500/40 shadow-sm'
-                                    : 'hover:bg-white/[0.05] text-slate-300'
-                                }`}
-                              >
-                                <div className="truncate mr-2">
-                                  <div className="truncate text-xs">{m.label}</div>
-                                  <div className="text-[10px] font-mono text-cyan-400/70 truncate">{m.id}</div>
-                                </div>
-                                {isSelected && (
-                                  <Check className="w-4 h-4 text-cyan-400 shrink-0" />
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
+            <div className="absolute right-0 mt-1.5 w-72 bg-[#14161B] border border-white/[0.12] rounded-xl shadow-studio-lg z-50 p-1.5 space-y-2 animate-fade-in">
+              <div className="max-h-72 overflow-y-auto custom-scrollbar space-y-2 p-1">
+                {studioProviders.map((prov) => (
+                  <div key={prov.id} className="space-y-0.5">
+                    <div className="px-2 py-1 text-[11px] font-medium text-[#6B7280]">
+                      {prov.name}
                     </div>
-                  );
-                })}
-
-                {/* Custom Providers */}
-                {customProviders.length > 0 && (
-                  <div className="space-y-1 pt-1 border-t border-white/5">
-                    <div className="px-2 py-0.5 text-[10px] font-bold font-mono text-slate-400 uppercase tracking-wider">
-                      Custom OpenAI Endpoints
-                    </div>
-                    {customProviders.map((cp) => (
-                      <div key={cp.id} className="space-y-0.5">
-                        <div className="px-2 text-[10px] text-cyan-300 font-semibold">{cp.name}</div>
-                        {cp.models.map((m) => {
-                          const isSelected =
-                            settings.aiMode === 'api' &&
-                            settings.selectedProvider === cp.id &&
-                            settings.selectedModel === m.id;
-
-                          return (
-                            <button
-                              key={m.id}
-                              type="button"
-                              onClick={() => handleSelectModel(cp.id, m.id, m.label)}
-                              className={`w-full px-2.5 py-1.5 rounded-xl text-left transition flex items-center justify-between group cursor-pointer ${
-                                isSelected
-                                  ? 'bg-cyan-500/20 text-white font-bold border border-cyan-500/40 shadow-sm'
-                                  : 'hover:bg-white/[0.05] text-slate-300'
-                              }`}
-                            >
-                              <div className="truncate mr-2">
-                                <div className="truncate text-xs">{m.label}</div>
-                                <div className="text-[10px] font-mono text-cyan-400/70 truncate">{m.id}</div>
-                              </div>
-                              {isSelected && (
-                                <Check className="w-4 h-4 text-cyan-400 shrink-0" />
-                              )}
-                            </button>
-                          );
-                        })}
+                    {prov.models.length === 0 ? (
+                      <div className="px-2 py-1 text-[11px] text-[#6B7280]">
+                        No models fetched yet. Open Settings to discover models.
                       </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* Local Llama GGUF Mode Option */}
-                <div className="pt-1 border-t border-white/5">
-                  <button
-                    type="button"
-                    onClick={() => handleSelectModel('local', 'local-gguf', 'Local Llama GGUF', true)}
-                    className={`w-full px-2.5 py-2 rounded-xl text-left transition flex items-center justify-between group cursor-pointer ${
-                      settings.aiMode === 'local'
-                        ? 'bg-cyan-500/20 text-white font-bold border border-cyan-500/40 shadow-sm'
-                        : 'hover:bg-white/[0.05] text-slate-300'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 truncate">
-                      <Sliders className="w-4 h-4 text-cyan-400 shrink-0" />
-                      <div>
-                        <div className="text-xs font-bold text-white">Local Llama-Server GGUF</div>
-                        <div className="text-[10px] text-slate-400 font-mono">Offline inference</div>
-                      </div>
-                    </div>
-                    {settings.aiMode === 'local' && (
-                      <Check className="w-4 h-4 text-cyan-400 shrink-0" />
+                    ) : (
+                      prov.models.map((m) => {
+                        const isSelected =
+                          settings.selectedProvider === prov.id && settings.selectedModel === m.id;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => handleSelectModel(prov.id, m.id, m.label)}
+                            className={`w-full px-2.5 py-1.5 rounded-lg text-left transition flex items-center justify-between cursor-pointer ${
+                              isSelected
+                                ? 'bg-[#6E7BFF]/15 text-[#F3F4F6] border border-[#6E7BFF]/30'
+                                : 'text-[#9CA3AF] hover:bg-[#1C1F26] hover:text-[#F3F4F6] border border-transparent'
+                            }`}
+                          >
+                            <div className="truncate mr-2">
+                              <div className="truncate text-[12px] font-medium">{m.label}</div>
+                              <div className="truncate text-[10px] font-mono text-[#6B7280]">{m.id}</div>
+                            </div>
+                            {isSelected && <Check className="w-3.5 h-3.5 text-[#6E7BFF] shrink-0" />}
+                          </button>
+                        );
+                      })
                     )}
-                  </button>
-                </div>
+                  </div>
+                ))}
               </div>
             </div>
           )}
         </div>
+      </div>
 
-        {/* Digital Monospace Live Clock */}
-        <div className="flex items-center gap-1.5 text-xs font-mono font-bold text-white bg-slate-900/80 px-2.5 py-1 rounded-lg border border-white/10">
-          <Clock className="w-3.5 h-3.5 text-cyan-400" />
-          <span className="tracking-wider">{timeStr || '00:00:00'}</span>
+      {/* Right: Latency Chip + Emergency Stop + Inspector Toggle */}
+      <div className="flex items-center gap-2">
+        {isDesktopActive && (
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                await pauseAiComputerControl('Stopped from header');
+                await releaseAiComputerControl();
+                showToast('Desktop control stopped', 'info');
+              } catch (err: any) {
+                showToast('Failed to stop: ' + (err?.message || err), 'error');
+              }
+            }}
+            className="flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#F25F5C] hover:bg-[#e54f4c] text-white text-[12px] font-medium transition cursor-pointer"
+            title={lastLiveAction || 'Stop desktop control'}
+          >
+            <Square className="w-2.5 h-2.5 fill-current" />
+            <span>Stop</span>
+          </button>
+        )}
+
+        <div
+          className="hidden sm:flex items-center gap-1.5 h-7 px-2 rounded-lg bg-[#14161B] border border-white/[0.07] text-[11px] font-mono text-[#9CA3AF]"
+          title="Host IPC roundtrip latency"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-[#34D399]" />
+          <span>{latency !== null ? `${latency}ms` : '—'}</span>
         </div>
 
-        {/* Toggle Telemetry Dock Button */}
         <button
+          type="button"
           onClick={onToggleTelemetry}
-          aria-label={isTelemetryOpen ? 'Collapse Telemetry Dock (Ctrl+B)' : 'Expand Telemetry Dock (Ctrl+B)'}
-          className={`p-1.5 rounded-lg border transition flex items-center gap-1 text-xs font-mono cursor-pointer ${
+          aria-label={isTelemetryOpen ? 'Close Inspector (Ctrl+B)' : 'Open Inspector (Ctrl+B)'}
+          title={isTelemetryOpen ? 'Close Inspector (Ctrl+B)' : 'Open Inspector (Ctrl+B)'}
+          className={`h-7 px-2 rounded-lg border flex items-center gap-1.5 text-[12px] transition cursor-pointer ${
             isTelemetryOpen
-              ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300 shadow-cyan-glow-sm'
-              : 'bg-white/[0.03] border-white/10 text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
+              ? 'bg-[#6E7BFF]/15 border-[#6E7BFF]/35 text-[#F3F4F6]'
+              : 'bg-[#14161B] border-white/[0.07] text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-[#1C1F26]'
           }`}
-          title={isTelemetryOpen ? 'Collapse Telemetry Dock (Ctrl+B)' : 'Expand Telemetry Dock (Ctrl+B)'}
         >
           {isTelemetryOpen ? (
-            <PanelRightClose className="w-4 h-4 text-cyan-400" />
+            <PanelRightClose className="w-3.5 h-3.5" />
           ) : (
-            <PanelRightOpen className="w-4 h-4" />
+            <PanelRightOpen className="w-3.5 h-3.5" />
           )}
+          <span className="hidden lg:inline">Inspector</span>
         </button>
       </div>
     </header>

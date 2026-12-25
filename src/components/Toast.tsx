@@ -12,23 +12,23 @@ export const ToastContainer: React.FC = () => {
       {toasts.map((toast) => (
         <div
           key={toast.id}
-          className="pointer-events-auto flex items-start gap-3 p-3.5 rounded-xl hud-glass-card shadow-2xl border border-cyan-500/30 text-sm animate-slide-in backdrop-blur-2xl"
+          className="pointer-events-auto flex items-start gap-3 p-3.5 rounded-xl bg-[#14161B]/95 backdrop-blur-xl shadow-[0_12px_32px_rgba(0,0,0,0.45)] border border-white/[0.08] text-sm animate-slide-in"
         >
-          {toast.type === 'success' && <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />}
-          {toast.type === 'error' && <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />}
-          {toast.type === 'warning' && <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />}
-          {toast.type === 'info' && <Info className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />}
+          {toast.type === 'success' && <CheckCircle2 className="w-4 h-4 text-[#34D399] shrink-0 mt-0.5" />}
+          {toast.type === 'error' && <AlertCircle className="w-4 h-4 text-[#F25F5C] shrink-0 mt-0.5" />}
+          {toast.type === 'warning' && <AlertTriangle className="w-4 h-4 text-[#F5A524] shrink-0 mt-0.5" />}
+          {toast.type === 'info' && <Info className="w-4 h-4 text-[#6E7BFF] shrink-0 mt-0.5" />}
 
-          <div className="flex-1 text-slate-200 leading-relaxed break-words">
+          <div className="flex-1 text-[#F3F4F6] text-xs leading-relaxed break-words">
             {toast.message}
           </div>
 
           <button
             onClick={() => removeToast(toast.id)}
             aria-label="Dismiss notification"
-            className="text-slate-400 hover:text-slate-200 transition p-1"
+            className="text-[#6B7280] hover:text-[#F3F4F6] hover:bg-white/[0.06] rounded-md transition p-1 -m-0.5"
           >
-            <X className="w-4 h-4" />
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       ))}

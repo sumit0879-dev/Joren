@@ -1,15 +1,17 @@
-//! engine.rs — Realtime duplex voice engine for E.D.I.T.H.
+//! engine.rs — Realtime duplex voice engine for E.D.I.T.H. / Joren.
 //!
 //! Enforces:
 //! 1. Turn ownership strictly in `ConversationCore` (zero independent TurnId authority).
 //! 2. Tool execution strictly through `ToolRouter` and `PolicyEngine` (UTR).
 //! 3. Single authoritative capture driver and single authoritative audio output sink.
 //! 4. Dual backpressure: safe stale assistant frame discard + intact mic jitter buffer with explicit stream discontinuity on saturation.
-//! 5. Bounded reconnection and automatic fallback to Phase 9.
-//! 6. Concurrency safety: no locks held across `.await` points.
+//! 5. Real `rustfft` 8-band log-spaced spectral visualizer energy.
+//! 6. Live `cpal` mic pump & change-gated <=1fps `FrameGate` screen-share pump.
+//! 7. Concurrency safety: no locks held across `.await` points.
 
 use super::adapter::{RealtimeProviderEvent, RealtimeSessionAdapter};
 use super::frame::{AudioFrame, FrameDirection};
+use super::frame_gate::{capture_primary_screen, FrameGate, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_EDGE};
 use super::session::RealtimeVoiceSession;
 use crate::conversation::ConversationCore;
 use crate::events::{
@@ -20,8 +22,14 @@ use crate::tools::{ToolExecutionId, ToolRequest, ToolRouter};
 use crate::voice::capture::AudioCaptureDriver;
 use crate::voice::errors::VoiceError;
 use crate::voice::output::AudioOutputDriver;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rodio::cpal::SampleFormat;
+use rustfft::{num_complex::Complex, FftPlanner};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::f32::consts::PI;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::RwLock;
 
@@ -45,6 +53,106 @@ impl Default for RealtimeEngineConfig {
     }
 }
 
+/// Snapshot of the current Live S2S voice session status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveSessionStatus {
+    pub active: bool,
+    pub session_id: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub mode: String,
+    pub state: String,
+    pub screen_share: bool,
+    pub frames_sent: u64,
+    pub frames_skipped: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LiveSessionMeta {
+    provider: Option<String>,
+    model: Option<String>,
+    mode: String,
+    state: String,
+    error: Option<String>,
+}
+
+impl Default for LiveSessionMeta {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            model: None,
+            mode: "voice".to_string(),
+            state: "idle".to_string(),
+            error: None,
+        }
+    }
+}
+
+/// Computes 8 log-spaced FFT spectral magnitude bands (80 Hz .. min(8 kHz, Nyquist))
+/// scaled to basis points `[0, 10000]` for the live voice visualizer.
+pub fn compute_spectral_bands(samples: &[f32], sample_rate: u32) -> [u32; 8] {
+    if samples.is_empty() || sample_rate == 0 {
+        return [0u32; 8];
+    }
+
+    let used = samples.len().min(2048);
+    let fft_len = used.next_power_of_two().max(64).min(2048);
+    let mut buffer = vec![Complex::new(0.0f32, 0.0f32); fft_len];
+
+    let denom = (used.saturating_sub(1)).max(1) as f32;
+    for i in 0..used {
+        let hann = 0.5 * (1.0 - (2.0 * PI * i as f32 / denom).cos());
+        buffer[i] = Complex::new(samples[i] * hann, 0.0);
+    }
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(fft_len);
+    fft.process(&mut buffer);
+
+    let nyquist = (sample_rate as f32) * 0.5;
+    let f_min = 80.0f32.min(nyquist * 0.25).max(20.0);
+    let f_max = nyquist.min(8000.0).max(f_min * 2.0);
+    let bin_hz = sample_rate as f32 / fft_len as f32;
+    let half_bins = fft_len / 2;
+    let norm_scale = (used as f32 * 0.25).max(1.0);
+
+    let mut bands = [0u32; 8];
+    let log_ratio = (f_max / f_min).ln();
+
+    for (b_idx, band_out) in bands.iter_mut().enumerate() {
+        let t0 = b_idx as f32 / 8.0;
+        let t1 = (b_idx + 1) as f32 / 8.0;
+        let freq_lo = f_min * (log_ratio * t0).exp();
+        let freq_hi = f_min * (log_ratio * t1).exp();
+
+        let bin_lo = (freq_lo / bin_hz).floor() as usize;
+        let mut bin_hi = (freq_hi / bin_hz).ceil() as usize;
+        let bin_lo = bin_lo.clamp(1, half_bins.saturating_sub(1));
+        if bin_hi <= bin_lo {
+            bin_hi = bin_lo + 1;
+        }
+        bin_hi = bin_hi.min(half_bins);
+
+        let mut sum_sq = 0.0f32;
+        let mut count = 0usize;
+        for bin in &buffer[bin_lo..bin_hi] {
+            let mag = bin.norm() / norm_scale;
+            sum_sq += mag * mag;
+            count += 1;
+        }
+
+        if count > 0 {
+            let rms_mag = (sum_sq / count as f32).sqrt();
+            // Gentle perceptual curve so quiet harmonics remain visible
+            let perceptual = rms_mag.clamp(0.0, 1.0).powf(0.6);
+            *band_out = (perceptual * 10000.0).clamp(0.0, 10000.0) as u32;
+        }
+    }
+
+    bands
+}
+
 /// Central engine orchestrating duplex realtime voice sessions.
 pub struct RealtimeVoiceEngine {
     conversation_core: Arc<ConversationCore>,
@@ -53,6 +161,11 @@ pub struct RealtimeVoiceEngine {
     capture_driver: Arc<dyn AudioCaptureDriver>,
     event_emitter: Option<Arc<EventEmitter>>,
     active_session: Arc<RwLock<Option<Arc<RealtimeVoiceSession>>>>,
+    active_adapter: Arc<RwLock<Option<Arc<dyn RealtimeSessionAdapter>>>>,
+    live_meta: Arc<RwLock<LiveSessionMeta>>,
+    screen_share_enabled: Arc<AtomicBool>,
+    frames_sent: Arc<AtomicU64>,
+    frames_skipped: Arc<AtomicU64>,
     config: RealtimeEngineConfig,
     is_fallback_triggered: Arc<AtomicBool>,
 }
@@ -72,6 +185,11 @@ impl RealtimeVoiceEngine {
             capture_driver,
             event_emitter,
             active_session: Arc::new(RwLock::new(None)),
+            active_adapter: Arc::new(RwLock::new(None)),
+            live_meta: Arc::new(RwLock::new(LiveSessionMeta::default())),
+            screen_share_enabled: Arc::new(AtomicBool::new(false)),
+            frames_sent: Arc::new(AtomicU64::new(0)),
+            frames_skipped: Arc::new(AtomicU64::new(0)),
             config: RealtimeEngineConfig::default(),
             is_fallback_triggered: Arc::new(AtomicBool::new(false)),
         }
@@ -94,6 +212,47 @@ impl RealtimeVoiceEngine {
             }
             let _ = emitter.emit_payload(correlation, EdithPayload::Voice(payload));
         }
+    }
+
+    /// Returns a snapshot of the current Live S2S session status.
+    pub async fn status(&self) -> LiveSessionStatus {
+        let session_id = {
+            let s = self.active_session.read().await;
+            s.as_ref().map(|sess| sess.id.to_string())
+        };
+        let meta = self.live_meta.read().await.clone();
+        LiveSessionStatus {
+            active: session_id.is_some(),
+            session_id,
+            provider: meta.provider,
+            model: meta.model,
+            mode: meta.mode,
+            state: meta.state,
+            screen_share: self.screen_share_enabled.load(Ordering::Relaxed),
+            frames_sent: self.frames_sent.load(Ordering::Relaxed),
+            frames_skipped: self.frames_skipped.load(Ordering::Relaxed),
+            error: meta.error,
+        }
+    }
+
+    /// Toggles live change-gated screen sharing during an active session.
+    pub async fn set_screen_share(&self, enabled: bool) {
+        self.screen_share_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Updates the session mode metadata (e.g. "voice", "vision", "assistant").
+    pub async fn set_mode(&self, mode: String) {
+        let mut meta = self.live_meta.write().await;
+        meta.mode = mode;
+    }
+
+    /// Sends an explicit user text turn to the currently active realtime adapter.
+    pub async fn send_text(&self, text: String) -> Result<(), VoiceError> {
+        let adapter_opt = self.active_adapter.read().await.clone();
+        let adapter = adapter_opt.ok_or_else(|| {
+            VoiceError::ProviderUnavailable("No active realtime voice session".to_string())
+        })?;
+        adapter.send_text_turn(text, None).await
     }
 
     /// Authoritatively allocates or retrieves the active conversational turn in ConversationCore.
@@ -184,13 +343,26 @@ impl RealtimeVoiceEngine {
         ));
         let session_id = session.id.clone();
 
+        // Bind shared atomic generation counter so live adapters stamp inbound frames accurately
+        adapter.set_generation_counter(Arc::clone(&session.active_generation_id));
+
         // 1. Acquire single authoritative microphone capture
         self.capture_driver.start_capture(&session_id)?;
 
-        // 2. Store active session under a brief lock
+        // 2. Store active session & adapter under brief locks
         {
             let mut lock = self.active_session.write().await;
             *lock = Some(Arc::clone(&session));
+        }
+        {
+            let mut lock = self.active_adapter.write().await;
+            *lock = Some(Arc::clone(&adapter));
+        }
+        {
+            let mut meta = self.live_meta.write().await;
+            meta.provider = Some(prov.clone());
+            meta.state = "listening".to_string();
+            meta.error = None;
         }
         self.is_fallback_triggered.store(false, Ordering::SeqCst);
 
@@ -234,6 +406,59 @@ impl RealtimeVoiceEngine {
         Ok(session_id)
     }
 
+    /// Commences a live realtime duplex session with dedicated `cpal` 20ms microphone capture
+    /// pump and optional change-gated `<=1fps` screen-share frame pump.
+    pub async fn start_live_session_with_screen(
+        &self,
+        conversation_id: ConversationId,
+        provider_id: impl Into<String>,
+        model_id: Option<String>,
+        mode: impl Into<String>,
+        screen_share: bool,
+        adapter: Arc<dyn RealtimeSessionAdapter>,
+    ) -> Result<VoiceSessionId, VoiceError> {
+        let prov = provider_id.into();
+        let mode_str = mode.into();
+        self.frames_sent.store(0, Ordering::Relaxed);
+        self.frames_skipped.store(0, Ordering::Relaxed);
+        self.screen_share_enabled
+            .store(screen_share, Ordering::Relaxed);
+
+        let session_id = self
+            .start_session(conversation_id, prov.clone(), Arc::clone(&adapter))
+            .await?;
+
+        {
+            let mut meta = self.live_meta.write().await;
+            meta.provider = Some(prov);
+            meta.model = model_id;
+            meta.mode = mode_str;
+            meta.state = "listening".to_string();
+            meta.error = None;
+        }
+
+        let session_opt = self.active_session.read().await.clone();
+        if let Some(session) = session_opt {
+            // Spawn dedicated cpal microphone capture pump (20ms PCM frames)
+            let engine_mic = self.clone_for_task();
+            let session_mic = Arc::clone(&session);
+            let adapter_mic = Arc::clone(&adapter);
+            tokio::spawn(async move {
+                run_live_mic_pump(engine_mic, session_mic, adapter_mic).await;
+            });
+
+            // Spawn adaptive change-gated <=1fps screen-share pump
+            let engine_scr = self.clone_for_task();
+            let session_scr = Arc::clone(&session);
+            let adapter_scr = Arc::clone(&adapter);
+            tokio::spawn(async move {
+                run_screen_share_pump(engine_scr, session_scr, adapter_scr).await;
+            });
+        }
+
+        Ok(session_id)
+    }
+
     /// Handles continuous streaming events arriving from the provider session adapter.
     async fn run_event_loop(
         &self,
@@ -258,6 +483,11 @@ impl RealtimeVoiceEngine {
             match next_res {
                 Ok(Some(event)) => match event {
                     RealtimeProviderEvent::Connected => {
+                        {
+                            let mut meta = self.live_meta.write().await;
+                            meta.state = "listening".to_string();
+                            meta.error = None;
+                        }
                         self.emit_voice_event(
                             &session,
                             None,
@@ -283,11 +513,29 @@ impl RealtimeVoiceEngine {
                             },
                         );
                     }
+                    RealtimeProviderEvent::AssistantTranscriptDelta { text, is_final } => {
+                        let active_tid = match self.ensure_active_turn(&session).await {
+                            Ok(tid) => tid,
+                            Err(_) => continue,
+                        };
+
+                        accumulated_assistant.push_str(&text);
+                        {
+                            let mut meta = self.live_meta.write().await;
+                            meta.state = "speaking".to_string();
+                        }
+                        if !text.is_empty() || is_final {
+                            self.emit_voice_event(
+                                &session,
+                                Some(&active_tid),
+                                VoicePayload::TranscriptDelta { text, is_final },
+                            );
+                        }
+                    }
                     RealtimeProviderEvent::AudioDelta { frame } => {
                         // Dual Backpressure Rule A: Obsolete Assistant Frame Discard
                         let current_gen = session.current_generation();
                         if frame.generation_id < current_gen {
-                            // Frame belongs to an older interrupted/cancelled generation — discard immediately!
                             continue;
                         }
 
@@ -295,6 +543,11 @@ impl RealtimeVoiceEngine {
                             Ok(tid) => tid,
                             Err(_) => continue,
                         };
+
+                        {
+                            let mut meta = self.live_meta.write().await;
+                            meta.state = "speaking".to_string();
+                        }
 
                         let duration = frame.duration_ms();
                         let seq = frame.sequence;
@@ -308,26 +561,13 @@ impl RealtimeVoiceEngine {
                             },
                         );
 
-                        // Signal-driven Visualizer Energy for outbound assistant speech
+                        // Real FFT 8-band log-spaced spectral visualizer energy for assistant speech
                         let rms = frame.rms_energy();
                         let peak = frame.samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-                        let mut bands = [0.0f32; 8];
-                        let chunk_size = frame.samples.len() / 8;
-                        if chunk_size > 0 {
-                            for (i, b) in bands.iter_mut().enumerate() {
-                                let start = i * chunk_size;
-                                let end = (start + chunk_size).min(frame.samples.len());
-                                let sub_sq: f32 =
-                                    frame.samples[start..end].iter().map(|s| s * s).sum();
-                                *b = (sub_sq / (end - start) as f32).sqrt().clamp(0.0, 1.0);
-                            }
-                        }
+                        let bands_bp = compute_spectral_bands(&frame.samples, frame.sample_rate);
                         let rms_bp = (rms * 10000.0).clamp(0.0, 10000.0) as u32;
                         let peak_bp = (peak * 10000.0).clamp(0.0, 10000.0) as u32;
-                        let mut bands_bp = [0u32; 8];
-                        for idx in 0..8 {
-                            bands_bp[idx] = (bands[idx] * 10000.0).clamp(0.0, 10000.0) as u32;
-                        }
+
                         self.emit_voice_event(
                             &session,
                             Some(&active_tid),
@@ -355,6 +595,11 @@ impl RealtimeVoiceEngine {
                             Err(_) => continue,
                         };
 
+                        {
+                            let mut meta = self.live_meta.write().await;
+                            meta.state = "acting".to_string();
+                        }
+
                         // Realtime Tool Calling Invariant: Strict execution through Universal Tool Runtime
                         let exec_id = format!("exec_{}", uuid::Uuid::new_v4());
                         let mut correlation = EventCorrelation::for_voice(
@@ -374,9 +619,10 @@ impl RealtimeVoiceEngine {
                         let _ = adapter.send_tool_result(call_id, result).await;
                     }
                     RealtimeProviderEvent::Interrupted { reason } => {
-                        // Low-latency barge-in handling
                         self.handle_barge_in(&session, adapter.as_ref(), &reason)
                             .await;
+                        let mut meta = self.live_meta.write().await;
+                        meta.state = "listening".to_string();
                     }
                     RealtimeProviderEvent::TurnComplete => {
                         let u_text = if accumulated_transcript.is_empty() {
@@ -394,8 +640,15 @@ impl RealtimeVoiceEngine {
 
                         accumulated_transcript.clear();
                         accumulated_assistant.clear();
+
+                        let mut meta = self.live_meta.write().await;
+                        meta.state = "listening".to_string();
                     }
                     RealtimeProviderEvent::Error { message } => {
+                        {
+                            let mut meta = self.live_meta.write().await;
+                            meta.error = Some(message.clone());
+                        }
                         self.emit_voice_event(
                             &session,
                             None,
@@ -403,24 +656,22 @@ impl RealtimeVoiceEngine {
                         );
                     }
                 },
-                Ok(None) => {
-                    // Adapter closed cleanly
-                    break;
-                }
+                Ok(None) => break,
                 Err(e) => {
-                    self.emit_voice_event(
-                        &session,
-                        None,
-                        VoicePayload::RealtimeError {
-                            error: format!("Transport error: {}", e),
-                        },
-                    );
+                    let msg = format!("Transport error: {}", e);
+                    {
+                        let mut meta = self.live_meta.write().await;
+                        meta.state = "error".to_string();
+                        meta.error = Some(msg.clone());
+                    }
+                    self.emit_voice_event(&session, None, VoicePayload::RealtimeError { error: msg });
                     break;
                 }
             }
         }
 
         // Close provider adapter and teardown turn/resources cleanly on exit
+        session.cancellation_token.cancel();
         let _ = adapter.close();
         let _ = self.cancel_active_turn(&session, "session_ended").await;
 
@@ -437,6 +688,17 @@ impl RealtimeVoiceEngine {
             }
         };
         if cleared_active {
+            {
+                let mut a_lock = self.active_adapter.write().await;
+                a_lock.take();
+            }
+            self.screen_share_enabled.store(false, Ordering::Relaxed);
+            {
+                let mut meta = self.live_meta.write().await;
+                if meta.state != "error" {
+                    meta.state = "idle".to_string();
+                }
+            }
             let _ = self.capture_driver.cancel_capture();
             let _ = self.audio_output.stop();
         }
@@ -503,27 +765,14 @@ impl RealtimeVoiceEngine {
             session.current_generation(),
         );
 
-        // Signal-driven Visualizer Energy for live microphone speech
+        // Real FFT 8-band spectral visualizer energy for live microphone speech
         let rms = frame.rms_energy();
         let peak = frame.samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-        let mut bands = [0.0f32; 8];
-        let chunk_size = frame.samples.len() / 8;
-        if chunk_size > 0 {
-            for (i, b) in bands.iter_mut().enumerate() {
-                let start = i * chunk_size;
-                let end = (start + chunk_size).min(frame.samples.len());
-                let sub_sq: f32 = frame.samples[start..end].iter().map(|s| s * s).sum();
-                *b = (sub_sq / (end - start) as f32).sqrt().clamp(0.0, 1.0);
-            }
-        }
+        let bands_bp = compute_spectral_bands(&frame.samples, frame.sample_rate);
         let is_speech = rms >= 0.02;
 
         let rms_bp = (rms * 10000.0).clamp(0.0, 10000.0) as u32;
         let peak_bp = (peak * 10000.0).clamp(0.0, 10000.0) as u32;
-        let mut bands_bp = [0u32; 8];
-        for idx in 0..8 {
-            bands_bp[idx] = (bands[idx] * 10000.0).clamp(0.0, 10000.0) as u32;
-        }
 
         self.emit_voice_event(
             session,
@@ -549,7 +798,6 @@ impl RealtimeVoiceEngine {
             Ok(Err(e)) => Err(e),
             Err(_) => {
                 // Dual Backpressure Rule B: Buffer Saturation & Explicit Stream Discontinuity
-                // Do NOT randomly drop isolated frames from live speech!
                 self.emit_voice_event(
                     session,
                     None,
@@ -587,6 +835,18 @@ impl RealtimeVoiceEngine {
             let mut lock = self.active_session.write().await;
             lock.take()
         };
+        let adapter_opt = {
+            let mut lock = self.active_adapter.write().await;
+            lock.take()
+        };
+        self.screen_share_enabled.store(false, Ordering::Relaxed);
+        {
+            let mut meta = self.live_meta.write().await;
+            meta.state = "idle".to_string();
+        }
+        if let Some(adapter) = adapter_opt {
+            let _ = adapter.close();
+        }
         if let Some(session) = session_opt {
             session.cancellation_token.cancel();
             let _ = self
@@ -648,8 +908,308 @@ impl RealtimeVoiceEngine {
             capture_driver: Arc::clone(&self.capture_driver),
             event_emitter: self.event_emitter.clone(),
             active_session: Arc::clone(&self.active_session),
+            active_adapter: Arc::clone(&self.active_adapter),
+            live_meta: Arc::clone(&self.live_meta),
+            screen_share_enabled: Arc::clone(&self.screen_share_enabled),
+            frames_sent: Arc::clone(&self.frames_sent),
+            frames_skipped: Arc::clone(&self.frames_skipped),
             config: self.config.clone(),
             is_fallback_triggered: Arc::clone(&self.is_fallback_triggered),
         }
+    }
+}
+
+/// Continuously captures 20ms mono PCM chunks from the default `cpal` microphone
+/// (never panicking inside audio callbacks) and forwards them into `dispatch_input_frame`.
+async fn run_live_mic_pump(
+    engine: RealtimeVoiceEngine,
+    session: Arc<RealtimeVoiceSession>,
+    adapter: Arc<dyn RealtimeSessionAdapter>,
+) {
+    let ring = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(16000)));
+    let sample_rate_cell = Arc::new(AtomicU64::new(0));
+    let mic_err = Arc::new(Mutex::new(Option::<String>::None));
+
+    let ring_thread = Arc::clone(&ring);
+    let sr_thread = Arc::clone(&sample_rate_cell);
+    let err_thread = Arc::clone(&mic_err);
+    let cancel_thread = session.cancellation_token.clone();
+
+    let capture_handle = tokio::task::spawn_blocking(move || {
+        let host = rodio::cpal::default_host();
+        let device = match host.default_input_device() {
+            Some(d) => d,
+            None => {
+                if let Ok(mut g) = err_thread.lock() {
+                    *g = Some("No default microphone found".to_string());
+                }
+                return;
+            }
+        };
+
+        let config = match device.default_input_config() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Ok(mut g) = err_thread.lock() {
+                    *g = Some(format!("Mic config error: {}", e));
+                }
+                return;
+            }
+        };
+
+        let sr = config.sample_rate();
+        let channels = (config.channels() as usize).max(1);
+        let max_buf = (sr as usize).saturating_mul(2);
+        sr_thread.store(sr as u64, Ordering::Relaxed);
+
+        let err_fn = {
+            let err_cb = Arc::clone(&err_thread);
+            move |err| {
+                if let Ok(mut g) = err_cb.lock() {
+                    *g = Some(format!("Mic stream error: {}", err));
+                }
+            }
+        };
+
+        let ring_cb = Arc::clone(&ring_thread);
+        let stream = match config.sample_format() {
+            SampleFormat::F32 => device.build_input_stream(
+                &config.into(),
+                move |data: &[f32], _| {
+                    if let Ok(mut buf) = ring_cb.try_lock() {
+                        for frame in data.chunks(channels) {
+                            let mono = frame.iter().sum::<f32>() / channels as f32;
+                            if buf.len() >= max_buf {
+                                buf.pop_front();
+                            }
+                            buf.push_back(mono.clamp(-1.0, 1.0));
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::I16 => device.build_input_stream(
+                &config.into(),
+                move |data: &[i16], _| {
+                    if let Ok(mut buf) = ring_cb.try_lock() {
+                        for frame in data.chunks(channels) {
+                            let mono = frame
+                                .iter()
+                                .map(|&s| (s as f32 / 32768.0).clamp(-1.0, 1.0))
+                                .sum::<f32>()
+                                / channels as f32;
+                            if buf.len() >= max_buf {
+                                buf.pop_front();
+                            }
+                            buf.push_back(mono.clamp(-1.0, 1.0));
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::U16 => device.build_input_stream(
+                &config.into(),
+                move |data: &[u16], _| {
+                    if let Ok(mut buf) = ring_cb.try_lock() {
+                        for frame in data.chunks(channels) {
+                            let mono = frame
+                                .iter()
+                                .map(|&s| ((s as f32 - 32768.0) / 32768.0).clamp(-1.0, 1.0))
+                                .sum::<f32>()
+                                / channels as f32;
+                            if buf.len() >= max_buf {
+                                buf.pop_front();
+                            }
+                            buf.push_back(mono.clamp(-1.0, 1.0));
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::I32 => device.build_input_stream(
+                &config.into(),
+                move |data: &[i32], _| {
+                    if let Ok(mut buf) = ring_cb.try_lock() {
+                        for frame in data.chunks(channels) {
+                            let mono = frame
+                                .iter()
+                                .map(|&s| (s as f32 / 2_147_483_648.0).clamp(-1.0, 1.0))
+                                .sum::<f32>()
+                                / channels as f32;
+                            if buf.len() >= max_buf {
+                                buf.pop_front();
+                            }
+                            buf.push_back(mono.clamp(-1.0, 1.0));
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            other => {
+                if let Ok(mut g) = err_thread.lock() {
+                    *g = Some(format!("Unsupported mic sample format: {:?}", other));
+                }
+                return;
+            }
+        };
+
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                if let Ok(mut g) = err_thread.lock() {
+                    *g = Some(format!("Failed to build mic stream: {}", e));
+                }
+                return;
+            }
+        };
+
+        if let Err(e) = stream.play() {
+            if let Ok(mut g) = err_thread.lock() {
+                *g = Some(format!("Failed to start mic stream: {}", e));
+            }
+            return;
+        }
+
+        while !cancel_thread.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        drop(stream);
+    });
+
+    while !session.cancellation_token.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        if let Some(err_msg) = mic_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            {
+                let mut meta = engine.live_meta.write().await;
+                meta.error = Some(err_msg.clone());
+            }
+            engine.emit_voice_event(
+                &session,
+                None,
+                VoicePayload::RealtimeError { error: err_msg },
+            );
+        }
+
+        let sr = sample_rate_cell.load(Ordering::Relaxed) as u32;
+        if sr == 0 {
+            continue;
+        }
+        let chunk_len = ((sr as usize) / 50).max(160); // 20ms frame
+
+        loop {
+            let chunk: Option<Vec<f32>> = {
+                let mut buf = ring.lock().unwrap_or_else(|e| e.into_inner());
+                if buf.len() >= chunk_len {
+                    Some(buf.drain(0..chunk_len).collect())
+                } else {
+                    None
+                }
+            };
+
+            let Some(samples) = chunk else {
+                break;
+            };
+
+            if engine
+                .dispatch_input_frame(&session, adapter.as_ref(), samples, sr)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    let _ = capture_handle.await;
+}
+
+/// Polls the primary display while `screen_share_enabled` is true and streams
+/// change-gated <=1fps JPEG frames into the active realtime adapter.
+async fn run_screen_share_pump(
+    engine: RealtimeVoiceEngine,
+    session: Arc<RealtimeVoiceSession>,
+    adapter: Arc<dyn RealtimeSessionAdapter>,
+) {
+    let mut gate = FrameGate::new();
+
+    while !session.cancellation_token.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if !engine.screen_share_enabled.load(Ordering::Relaxed) {
+            continue;
+        }
+
+        let is_busy = {
+            let meta = engine.live_meta.read().await;
+            matches!(meta.state.as_str(), "speaking" | "acting" | "processing")
+        };
+
+        let capture_res = tokio::task::spawn_blocking(capture_primary_screen).await;
+        let img = match capture_res {
+            Ok(Ok(i)) => i,
+            _ => continue,
+        };
+
+        let should_send = gate.should_send(&img, is_busy);
+        engine
+            .frames_sent
+            .store(gate.frames_sent(), Ordering::Relaxed);
+        engine
+            .frames_skipped
+            .store(gate.frames_skipped(), Ordering::Relaxed);
+
+        if !should_send {
+            continue;
+        }
+
+        let jpeg_res = tokio::task::spawn_blocking(move || {
+            FrameGate::encode_jpeg(&img, DEFAULT_MAX_EDGE, DEFAULT_JPEG_QUALITY)
+        })
+        .await;
+
+        if let Ok(Ok(jpeg)) = jpeg_res {
+            let _ = adapter.send_image_frame(jpeg, None).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod spectral_tests {
+    use super::compute_spectral_bands;
+    use std::f32::consts::PI;
+
+    #[test]
+    fn test_compute_spectral_bands_distinguishes_low_vs_high_freq() {
+        let sr = 16_000u32;
+        let n = 1024usize;
+        let low_tone: Vec<f32> = (0..n)
+            .map(|i| 0.5 * (2.0 * PI * 250.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let high_tone: Vec<f32> = (0..n)
+            .map(|i| 0.5 * (2.0 * PI * 5000.0 * i as f32 / sr as f32).sin())
+            .collect();
+
+        let low_bands = compute_spectral_bands(&low_tone, sr);
+        let high_bands = compute_spectral_bands(&high_tone, sr);
+
+        let low_peak_idx = low_bands
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, &v)| v)
+            .unwrap()
+            .0;
+        let high_peak_idx = high_bands
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, &v)| v)
+            .unwrap()
+            .0;
+
+        assert!(low_peak_idx <= 3, "low tone peaked at band {}", low_peak_idx);
+        assert!(high_peak_idx >= 5, "high tone peaked at band {}", high_peak_idx);
     }
 }

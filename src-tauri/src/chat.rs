@@ -300,38 +300,35 @@ pub async fn chat_command(
         content: message.clone(),
     });
 
-    let ai_mode = app_settings
-        .get("aiMode")
+    let raw_selected_provider = app_settings
+        .get("selectedProvider")
         .and_then(|v| v.as_str())
-        .unwrap_or("api");
-    let provider_id = if ai_mode == "local" && !is_search {
-        "local".to_string()
+        .map(str::trim)
+        .unwrap_or("");
+    let has_valid_selected_provider = matches!(raw_selected_provider, "gemini" | "openai" | "openrouter");
+    let provider_id = if has_valid_selected_provider {
+        raw_selected_provider.to_string()
     } else {
-        app_settings
-            .get("selectedProvider")
-            .and_then(|v| v.as_str())
-            .unwrap_or("groq")
-            .to_string()
+        "gemini".to_string()
     };
 
-    let model = if ai_mode == "local" && !is_search {
-        "local-model".to_string()
-    } else {
+    let model = if has_valid_selected_provider {
         app_settings
             .get("selectedModel")
             .and_then(|v| v.as_str())
-            .unwrap_or("llama-3.3-70b-versatile")
-            .to_string()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match provider_id.as_str() {
+                "openai" => "gpt-4o".to_string(),
+                "openrouter" => "google/gemini-2.5-flash".to_string(),
+                _ => "gemini-2.5-flash".to_string(),
+            })
+    } else {
+        "gemini-2.5-flash".to_string()
     };
 
-    let mut has_custom_providers = false;
-    let mut registry = crate::ai::ProviderRegistry::standard_builtins();
-    if let Some(custom_providers_raw) = app_settings.get("customProviders").and_then(|v| v.as_str())
-    {
-        has_custom_providers = !custom_providers_raw.trim().is_empty()
-            && custom_providers_raw.trim() != "[]";
-        registry.load_custom_providers(custom_providers_raw);
-    }
+    let registry = crate::ai::ProviderRegistry::standard_builtins();
 
     let cred_store = crate::ai::SettingsCredentialStore::from_json_value(&app_settings);
     let creds = cred_store.get_credential(&provider_id).ok().flatten();
@@ -356,12 +353,11 @@ pub async fn chat_command(
 
     // Only delegate to ConversationCore when no enriched context would be dropped.
     // ConversationCore::submit_turn/execute_turn does not accept custom system prompts,
-    // client-supplied history, web search/memory context, or per-request customProviders.
+    // client-supplied history, or web search/memory context.
     let can_use_conversation_core = !has_custom_sys_context
         && !is_search
         && !has_memory_context
-        && !has_client_history
-        && !has_custom_providers;
+        && !has_client_history;
 
     if can_use_conversation_core {
         if let Some(core) = app.try_state::<crate::conversation::ConversationCore>() {

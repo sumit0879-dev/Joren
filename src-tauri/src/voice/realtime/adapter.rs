@@ -1,6 +1,7 @@
-//! adapter.rs — Provider adapter boundary for E.D.I.T.H. Realtime S2S.
+//! adapter.rs — Provider adapter boundary for E.D.I.T.H. / Joren Realtime S2S.
 //!
-//! Isolates vendor-specific protocols (Gemini Multimodal Live, OpenAI Realtime) from the core voice runtime.
+//! Isolates vendor-specific protocols (Gemini Multimodal Live, OpenAI/OpenRouter Realtime)
+//! from the core voice runtime.
 //! Enforces:
 //! - Normalized `RealtimeProviderEvent` vocabulary.
 //! - Dyn-compatible asynchronous adapter interface.
@@ -13,7 +14,7 @@ use crate::voice::errors::VoiceError;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Normalized events emitted by a realtime voice provider session.
@@ -21,8 +22,10 @@ use std::sync::Arc;
 pub enum RealtimeProviderEvent {
     /// Provider connected and session initialized.
     Connected,
-    /// Partial or finalized speech transcription delta.
+    /// Partial or finalized user speech transcription delta.
     TranscriptDelta { text: String, is_final: bool },
+    /// Partial or finalized assistant speech/text transcription delta.
+    AssistantTranscriptDelta { text: String, is_final: bool },
     /// Synthesized speech audio chunk for immediate hardware playback.
     AudioDelta { frame: AudioFrame },
     /// Model-requested tool invocation requiring execution through Universal Tool Runtime.
@@ -31,7 +34,7 @@ pub enum RealtimeProviderEvent {
         tool_name: String,
         arguments: serde_json::Value,
     },
-    /// Interruption signal from provider (e.g. server-side VAD).
+    /// Interruption signal from provider (e.g. server-side VAD or stop phrase).
     Interrupted { reason: String },
     /// Conversational exchange boundary signaled by provider.
     TurnComplete,
@@ -64,6 +67,37 @@ pub trait RealtimeSessionAdapter: Send + Sync {
 
     /// Closes the provider session cleanly.
     fn close(&self) -> Result<(), VoiceError>;
+
+    /// Transmits a JPEG screen/camera frame to the multimodal live session.
+    fn send_image_frame<'a>(
+        &'a self,
+        _jpeg_bytes: Vec<u8>,
+        _hint: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), VoiceError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Sends an explicit user text turn (optionally accompanied by a JPEG image).
+    fn send_text_turn<'a>(
+        &'a self,
+        _text: String,
+        _image_jpeg: Option<Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), VoiceError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(VoiceError::ProviderUnavailable(
+                "Text turns are not supported by this realtime adapter".to_string(),
+            ))
+        })
+    }
+
+    /// Returns the short canonical provider name (e.g. "gemini", "openai", "openrouter").
+    fn provider_name(&self) -> &'static str {
+        "unknown"
+    }
+
+    /// Attaches the session's shared atomic generation counter so inbound audio frames
+    /// are stamped with the live response generation at arrival time for barge-in rejection.
+    fn set_generation_counter(&self, _counter: Arc<AtomicU64>) {}
 }
 
 /// Deterministic mock realtime session adapter backed by an `AudioFrameTransport`.
@@ -166,5 +200,9 @@ impl RealtimeSessionAdapter for MockRealtimeSessionAdapter {
     fn close(&self) -> Result<(), VoiceError> {
         self.closed_flag.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "mock"
     }
 }

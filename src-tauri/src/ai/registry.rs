@@ -1,11 +1,26 @@
-use super::adapters::{GeminiAdapter, GroqAdapter, OpenAICompatibleAdapter};
-use super::capabilities::CapabilitySet;
+use super::adapters::gemini::GEMINI_DEFAULT_REALTIME_MODEL;
+use super::adapters::{GeminiAdapter, OpenAICompatibleAdapter};
+use super::capabilities::{Capability, CapabilitySet};
 use super::errors::ProviderError;
-use super::model::ModelMetadata;
+use super::model::{Modality, ModelMetadata};
 use super::provider::Provider;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Authoritative built-in providers supporting Live S2S WebSockets, Vision, ToolCalling, and Streaming.
+pub const AUTHORITATIVE_PROVIDERS: &[&str] = &["gemini", "openai", "openrouter"];
+
+/// Returns the default Live S2S (Realtime Audio) model identifier for one of the
+/// 3 authoritative providers (`gemini`, `openai`, `openrouter`).
+pub fn default_realtime_model(provider_id: &str) -> &'static str {
+    match provider_id {
+        "gemini" => GEMINI_DEFAULT_REALTIME_MODEL,
+        "openai" => "gpt-realtime-2.1",
+        "openrouter" => "google/gemini-2.5-flash-native-audio-preview",
+        _ => "",
+    }
+}
 
 /// A lightweight summary of an available provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,45 +51,87 @@ impl ProviderRegistry {
         }
     }
 
-    /// Initializes a registry pre-populated with standard built-in providers
-    /// (Groq, Gemini) and well-known OpenAI-compatible cloud services and local endpoints.
+    /// Initializes a registry pre-populated with ONLY the 3 authoritative Live S2S providers:
+    /// 1. `gemini`     — Google Gemini (`BidiGenerateContent` WSS)
+    /// 2. `openai`     — OpenAI (`Realtime` WSS)
+    /// 3. `openrouter` — OpenRouter (`Realtime` WSS)
     pub fn standard_builtins() -> Self {
         let mut registry = Self::new();
 
-        // 1. Primary built-in adapters
-        registry.register(Arc::new(GroqAdapter::new()));
+        let full_s2s_caps = CapabilitySet::from_slice(&[
+            Capability::TextGeneration,
+            Capability::Streaming,
+            Capability::ToolCalling,
+            Capability::Vision,
+            Capability::RealtimeAudio,
+        ]);
+        let text_stream_vision_tools = CapabilitySet::from_slice(&[
+            Capability::TextGeneration,
+            Capability::Streaming,
+            Capability::ToolCalling,
+            Capability::Vision,
+        ]);
+
+        // 1. Google Gemini (Gemini Live BidiGenerateContent WSS)
         registry.register(Arc::new(GeminiAdapter::new()));
 
-        // 2. Standard OpenAI-compatible services previously referenced across call sites
-        let standard_endpoints = [
-            ("openai", "OpenAI", "https://api.openai.com/v1"),
-            ("together", "Together AI", "https://api.together.xyz/v1"),
-            ("openrouter", "OpenRouter", "https://openrouter.ai/api/v1"),
-            ("deepseek", "DeepSeek", "https://api.deepseek.com"),
-            ("cerebras", "Cerebras", "https://api.cerebras.ai/v1"),
-            ("sambanova", "SambaNova", "https://api.sambanova.ai/v1"),
-            ("mistral", "Mistral AI", "https://api.mistral.ai/v1"),
-            (
-                "huggingface",
-                "Hugging Face",
-                "https://api-inference.huggingface.co/v1",
-            ),
-            (
-                "local",
-                "Local LLM (Ollama / Llama-Server)",
-                "http://127.0.0.1:11434/v1",
-            ),
+        // 2. OpenAI (OpenAI Realtime WSS)
+        let openai_models = vec![
+            ModelMetadata::new(
+                "openai",
+                default_realtime_model("openai"),
+                "GPT Realtime 2.1 (Live S2S)",
+                full_s2s_caps.clone(),
+            )
+            .with_modalities(vec![Modality::Text, Modality::Image, Modality::Audio]),
+            ModelMetadata::new(
+                "openai",
+                "gpt-4o",
+                "GPT-4o",
+                text_stream_vision_tools.clone(),
+            )
+            .with_modalities(vec![Modality::Text, Modality::Image]),
         ];
+        registry.register(Arc::new(
+            OpenAICompatibleAdapter::new(
+                "openai",
+                "OpenAI",
+                "https://api.openai.com/v1",
+                openai_models,
+                Some("gpt-4o".to_string()),
+            )
+            .with_capabilities(full_s2s_caps.clone())
+            .with_realtime_model(default_realtime_model("openai")),
+        ));
 
-        for (id, name, base_url) in standard_endpoints {
-            registry.register(Arc::new(OpenAICompatibleAdapter::new(
-                id,
-                name,
-                base_url,
-                vec![],
-                None,
-            )));
-        }
+        // 3. OpenRouter (OpenRouter Realtime WSS)
+        let openrouter_models = vec![
+            ModelMetadata::new(
+                "openrouter",
+                default_realtime_model("openrouter"),
+                "Gemini 2.5 Flash Native Audio (Live S2S)",
+                full_s2s_caps.clone(),
+            )
+            .with_modalities(vec![Modality::Text, Modality::Image, Modality::Audio]),
+            ModelMetadata::new(
+                "openrouter",
+                "google/gemini-2.5-flash",
+                "Google Gemini 2.5 Flash",
+                text_stream_vision_tools,
+            )
+            .with_modalities(vec![Modality::Text, Modality::Image]),
+        ];
+        registry.register(Arc::new(
+            OpenAICompatibleAdapter::new(
+                "openrouter",
+                "OpenRouter",
+                "https://openrouter.ai/api/v1",
+                openrouter_models,
+                Some("google/gemini-2.5-flash".to_string()),
+            )
+            .with_capabilities(full_s2s_caps)
+            .with_realtime_model(default_realtime_model("openrouter")),
+        ));
 
         registry
     }
@@ -145,49 +202,17 @@ impl ProviderRegistry {
         Ok(provider_caps)
     }
 
-    /// Parses custom provider definitions from settings JSON and dynamically registers adapters.
+    /// Custom provider registration is intentionally disabled so only the 3 authoritative
+    /// Live S2S providers (`gemini`, `openai`, `openrouter`) remain active.
+    /// Signature is preserved for backwards compatibility with existing callers.
     pub fn load_custom_providers(&mut self, custom_providers_json: &str) {
-        const BUILTIN_IDS: &[&str] = &[
-            "groq",
-            "gemini",
-            "openai",
-            "together",
-            "openrouter",
-            "deepseek",
-            "cerebras",
-            "sambanova",
-            "mistral",
-            "huggingface",
-            "local",
-        ];
-
-        if custom_providers_json.trim().is_empty() {
+        let trimmed = custom_providers_json.trim();
+        if trimmed.is_empty() || trimmed == "[]" {
             return;
         }
-
-        match serde_json::from_str::<Vec<serde_json::Value>>(custom_providers_json) {
-            Ok(list) => {
-                for cp in list {
-                    if let Some(adapter) = OpenAICompatibleAdapter::from_json_value(&cp) {
-                        let id_lower = adapter.id().to_ascii_lowercase();
-                        if BUILTIN_IDS.contains(&id_lower.as_str()) {
-                            eprintln!(
-                                "[ProviderRegistry] Ignoring custom provider '{}' because it conflicts with a built-in provider ID.",
-                                adapter.id()
-                            );
-                            continue;
-                        }
-                        self.register(Arc::new(adapter));
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "[ProviderRegistry] Failed to parse customProviders JSON: {}",
-                    e
-                );
-            }
-        }
+        eprintln!(
+            "[ProviderRegistry] Custom providers are disabled; only the 3 built-in Live S2S providers (gemini, openai, openrouter) are active."
+        );
     }
 }
 
@@ -198,11 +223,50 @@ mod tests {
     #[test]
     fn test_registry_builtins() {
         let reg = ProviderRegistry::standard_builtins();
-        assert!(reg.get("groq").is_some());
-        assert!(reg.get("gemini").is_some());
-        assert!(reg.get("local").is_some());
-        assert!(reg.get("openai").is_some());
-        assert!(reg.get("nonexistent").is_none());
+        let list = reg.list_providers();
+        assert_eq!(list.len(), 3, "Registry must expose exactly 3 Live S2S providers");
+
+        for id in AUTHORITATIVE_PROVIDERS {
+            let provider = reg.get(id).expect("authoritative provider must be registered");
+            let caps = provider.capabilities();
+            assert!(caps.has(Capability::RealtimeAudio));
+            assert!(caps.has(Capability::Vision));
+            assert!(caps.has(Capability::ToolCalling));
+            assert!(caps.has(Capability::Streaming));
+            assert!(caps.has(Capability::TextGeneration));
+            let rt = provider
+                .as_realtime_audio()
+                .expect("authoritative provider must expose RealtimeAudioCapability");
+            assert_eq!(rt.default_realtime_model(), default_realtime_model(id));
+        }
+
+        for removed in [
+            "groq",
+            "local",
+            "together",
+            "deepseek",
+            "cerebras",
+            "sambanova",
+            "mistral",
+            "huggingface",
+            "nonexistent",
+        ] {
+            assert!(reg.get(removed).is_none(), "removed provider '{}' must not exist", removed);
+        }
+    }
+
+    #[test]
+    fn test_default_realtime_model_helper() {
+        assert_eq!(
+            default_realtime_model("gemini"),
+            "gemini-2.5-flash-native-audio-preview-09-2025"
+        );
+        assert_eq!(default_realtime_model("openai"), "gpt-realtime-2.1");
+        assert_eq!(
+            default_realtime_model("openrouter"),
+            "google/gemini-2.5-flash-native-audio-preview"
+        );
+        assert_eq!(default_realtime_model("groq"), "");
     }
 
     #[test]
@@ -221,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn test_custom_provider_loading() {
+    fn test_custom_provider_loading_disabled() {
         let mut reg = ProviderRegistry::standard_builtins();
         let custom_json = r#"[
             {
@@ -229,30 +293,39 @@ mod tests {
                 "name": "Local vLLM Server",
                 "baseUrl": "http://localhost:8000/v1",
                 "models": [
-                    {"id": "mistral-7b-instruct", "label": "Mistral 7B Instruct"}
+                    {"id": "custom-model", "label": "Custom Model"}
                 ]
             }
         ]"#;
 
         reg.load_custom_providers(custom_json);
-        let resolved = reg.resolve_provider("my_vllm").unwrap();
-        assert_eq!(resolved.id(), "my_vllm");
-        assert_eq!(resolved.name(), "Local vLLM Server");
-        assert_eq!(resolved.models().len(), 1);
-        assert_eq!(resolved.models()[0].model_id, "mistral-7b-instruct");
+        assert!(reg.get("my_vllm").is_none());
+        assert_eq!(reg.list_providers().len(), 3);
     }
 
     #[test]
     fn test_query_effective_capabilities() {
         let reg = ProviderRegistry::standard_builtins();
-        // Groq has Text, Streaming, ToolCalling
-        // llama-3.1-8b-instant only has Text, Streaming
-        let caps = reg
-            .query_effective_capabilities("groq", Some("llama-3.1-8b-instant"))
+        // gemini-2.5-flash-lite supports Text, Streaming, ToolCalling (no Vision / RealtimeAudio)
+        let lite_caps = reg
+            .query_effective_capabilities("gemini", Some("gemini-2.5-flash-lite"))
             .unwrap();
+        assert!(lite_caps.has(Capability::TextGeneration));
+        assert!(lite_caps.has(Capability::Streaming));
+        assert!(lite_caps.has(Capability::ToolCalling));
+        assert!(!lite_caps.has(Capability::Vision));
+        assert!(!lite_caps.has(Capability::RealtimeAudio));
 
-        assert!(caps.has(crate::ai::capabilities::Capability::TextGeneration));
-        assert!(caps.has(crate::ai::capabilities::Capability::Streaming));
-        assert!(!caps.has(crate::ai::capabilities::Capability::ToolCalling));
+        // Realtime models expose RealtimeAudio
+        let rt_caps = reg
+            .query_effective_capabilities("gemini", Some(default_realtime_model("gemini")))
+            .unwrap();
+        assert!(rt_caps.has(Capability::RealtimeAudio));
+
+        let openai_rt_caps = reg
+            .query_effective_capabilities("openai", Some(default_realtime_model("openai")))
+            .unwrap();
+        assert!(openai_rt_caps.has(Capability::RealtimeAudio));
+        assert!(openai_rt_caps.has(Capability::Vision));
     }
 }

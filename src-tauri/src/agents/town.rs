@@ -323,13 +323,13 @@ async fn run_agent_llm(
         .or_else(|| settings_map.get("activeProvider"))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "groq".to_string());
+        .unwrap_or_else(|| "gemini".to_string());
     let model_id = settings_map
         .get("selectedModel")
         .or_else(|| settings_map.get("model"))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "llama-3.3-70b-versatile".to_string());
+        .unwrap_or_else(|| "gemini-2.5-flash".to_string());
     let creds = cred_store
         .get_credential(&provider_id)
         .map_err(|e| crate::ai::errors::sanitize_error_message(&e.to_string()))?;

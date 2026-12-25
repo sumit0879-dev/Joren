@@ -1,4 +1,4 @@
-//! voice/mod.rs — Fallback Voice Pipeline for E.D.I.T.H.
+//! voice/mod.rs — Voice Pipeline & Live S2S Subsystem for E.D.I.T.H. / Joren.
 //!
 //! Subsystem architecture:
 //! - `audio`: Canonical AudioBuffer, conversions, mono normalization.
@@ -8,6 +8,8 @@
 //! - `tts`: TTSAdapter, EdgeTtsAdapter, MockTtsAdapter, LocalTtsAdapter.
 //! - `output`: AudioOutputDriver, single authoritative hardware playback sink.
 //! - `session`: VoiceSession lifecycle, ConversationCore turn convergence, barge-in, VoiceController.
+//! - `realtime`: Duplex S2S adapters (`GeminiLiveAdapter`, `OpenAIRealtimeAdapter`), `FrameGate`, and engine.
+//! - `wake_word`: 100% offline MFCC + DTW wake-word detector.
 
 pub mod audio;
 pub mod capture;
@@ -37,6 +39,7 @@ pub use devices::{
     compute_opaque_device_id, AudioDeviceInfo, AudioDeviceManager, AudioDeviceProvider,
     AudioDevicesSummary, CpalAudioDeviceProvider, MockAudioDeviceProvider,
 };
+pub use dsp::vad::{is_stop_phrase, AdaptiveRoomVad, AdaptiveRoomVadConfig, VadDecision};
 pub use dsp::{
     AudioNormalizer, AudioPreprocessor, EchoCanceller, EnergyVad, SoftwareDuckingEchoCanceller,
     VadConfig, VoiceActivityDetector,
@@ -44,10 +47,11 @@ pub use dsp::{
 pub use errors::VoiceError;
 pub use output::{AudioOutputDriver, MockAudioOutputDriver, RodioAudioOutputDriver};
 pub use realtime::{
-    AudioFrame, AudioFrameTransport, FrameDirection, MockAudioFrameTransport,
-    MockRealtimeSessionAdapter, RealtimeEngineConfig, RealtimeProviderEvent,
-    RealtimeSessionAdapter, RealtimeSessionState, RealtimeVoiceEngine, RealtimeVoiceSession,
-    TransportEvent, TransportState,
+    capture_primary_screen, compute_spectral_bands, AudioFrame, AudioFrameTransport, DiffBbox,
+    FrameDirection, FrameGate, GeminiLiveAdapter, LiveSessionStatus, MockAudioFrameTransport,
+    MockRealtimeSessionAdapter, OpenAIRealtimeAdapter, RealtimeEngineConfig,
+    RealtimeProviderEvent, RealtimeSessionAdapter, RealtimeSessionState, RealtimeVoiceEngine,
+    RealtimeVoiceSession, TransportEvent, TransportState,
 };
 pub use session::{VoiceController, VoiceSession, VoiceSessionState, VoiceStatusSummary};
 pub use stt::{
@@ -56,4 +60,8 @@ pub use stt::{
 pub use telemetry::{VoiceTelemetryCollector, VoiceTelemetryReport};
 pub use tts::{
     EdgeTtsAdapter, LocalTtsAdapter, MockTtsAdapter, TTSAdapter, TTSOptions, VoiceDescriptor,
+};
+pub use wake_word::{
+    dtw_distance, extract_mfcc, matches_joren_wake_word, WakeEnrollment, WakeWordService,
+    WakeWordStatus, GLOBAL_WAKE_WORD_SVC,
 };
