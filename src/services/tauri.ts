@@ -3007,7 +3007,11 @@ export async function wakeWordEnrollSample(
     samplesCount: count,
     requiredSamples: req,
     keyword: res?.keyword || 'Joren',
-    offlineOnly: Boolean(res?.offlineOnly ?? res?.offline_only ?? res?.mode === 'offline_mfcc_dtw' ?? true),
+    offlineOnly: Boolean(
+      res?.offlineOnly ??
+        res?.offline_only ??
+        (res?.mode !== undefined ? res.mode === 'offline_mfcc_dtw' : true)
+    ),
     enabled: Boolean(res?.enabled ?? true),
     lastTriggeredMs: res?.lastTriggeredMs ?? res?.last_triggered_ms ?? null,
     error: res?.error ?? null,
@@ -3063,7 +3067,11 @@ export async function wakeWordGetEnrollmentStatus(): Promise<WakeEnrollmentStatu
       samplesCount: count,
       requiredSamples: req,
       keyword: res?.keyword || 'Joren',
-      offlineOnly: Boolean(res?.offlineOnly ?? res?.offline_only ?? res?.mode === 'offline_mfcc_dtw' ?? true),
+      offlineOnly: Boolean(
+        res?.offlineOnly ??
+          res?.offline_only ??
+          (res?.mode !== undefined ? res.mode === 'offline_mfcc_dtw' : true)
+      ),
       enabled: Boolean(res?.enabled ?? false),
       lastTriggeredMs: res?.lastTriggeredMs ?? res?.last_triggered_ms ?? null,
       error: res?.error ?? null,
