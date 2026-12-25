@@ -1083,7 +1083,11 @@ async fn run_live_mic_pump(
     while !session.cancellation_token.is_cancelled() {
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        if let Some(err_msg) = mic_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let pending_err = {
+            let mut guard = mic_err.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(err_msg) = pending_err {
             {
                 let mut meta = engine.live_meta.write().await;
                 meta.error = Some(err_msg.clone());
