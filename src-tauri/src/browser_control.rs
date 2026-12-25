@@ -60,7 +60,10 @@ fn current_timestamp_ms() -> u64 {
 impl BrowserControlManager {
     /// Returns control state of a tab, defaulting to UserControlled (Step 20 & 22 Fail-Safe)
     pub fn get_tab_control_state(&self, tab_id: &str) -> BrowserControlState {
-        let controls = self.tab_controls.lock().unwrap();
+        let controls = self
+            .tab_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         controls
             .get(tab_id)
             .map(|c| c.control_state)
@@ -69,7 +72,10 @@ impl BrowserControlManager {
 
     /// Returns full TabControlInfo for a tab
     pub fn get_tab_control_info(&self, tab_id: &str) -> TabControlInfo {
-        let controls = self.tab_controls.lock().unwrap();
+        let controls = self
+            .tab_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         controls
             .get(tab_id)
             .cloned()
@@ -84,7 +90,10 @@ impl BrowserControlManager {
 
     /// Returns all tab control records
     pub fn get_all_tab_controls(&self) -> Vec<TabControlInfo> {
-        let controls = self.tab_controls.lock().unwrap();
+        let controls = self
+            .tab_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         controls.values().cloned().collect()
     }
 
@@ -95,7 +104,48 @@ impl BrowserControlManager {
         tab_id: &str,
         task_id: Option<String>,
     ) -> Result<TabControlInfo, String> {
-        let mut controls = self.tab_controls.lock().unwrap();
+        let mut controls = self
+            .tab_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if let Some(existing) = controls.get(tab_id) {
+            match existing.control_state {
+                BrowserControlState::WaitingForApproval => {
+                    return Err(format!(
+                        "INVALID_TRANSITION: Tab '{}' is WAITING_FOR_APPROVAL. Resolve approval before requesting AI control.",
+                        tab_id
+                    ));
+                }
+                BrowserControlState::AiPaused => {
+                    return Err(format!(
+                        "INVALID_TRANSITION: Tab '{}' is AI_PAUSED. Resume AI control explicitly instead of requesting new control.",
+                        tab_id
+                    ));
+                }
+                BrowserControlState::Transitioning => {
+                    return Err(format!(
+                        "INVALID_TRANSITION: Tab '{}' is currently TRANSITIONING.",
+                        tab_id
+                    ));
+                }
+                BrowserControlState::AiControlled => {
+                    if existing.ai_task_id.is_some() && existing.ai_task_id != task_id {
+                        return Err(format!(
+                            "INVALID_TRANSITION: Tab '{}' is already controlled by another AI task.",
+                            tab_id
+                        ));
+                    }
+                }
+                BrowserControlState::UserControlled => {
+                    return Err(format!(
+                        "INVALID_TRANSITION: Tab '{}' is explicitly USER_CONTROLLED. Release or hand off from user before AI can take control.",
+                        tab_id
+                    ));
+                }
+            }
+        }
+
         let now = current_timestamp_ms();
 
         let info = TabControlInfo {
@@ -127,7 +177,10 @@ impl BrowserControlManager {
         tab_id: &str,
         reason: Option<String>,
     ) -> Result<TabControlInfo, String> {
-        let mut controls = self.tab_controls.lock().unwrap();
+        let mut controls = self
+            .tab_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let now = current_timestamp_ms();
 
         let info = TabControlInfo {
@@ -159,7 +212,10 @@ impl BrowserControlManager {
         app: &AppHandle,
         tab_id: &str,
     ) -> Result<TabControlInfo, String> {
-        let mut controls = self.tab_controls.lock().unwrap();
+        let mut controls = self
+            .tab_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let now = current_timestamp_ms();
 
         let info = TabControlInfo {
@@ -191,7 +247,23 @@ impl BrowserControlManager {
         app: &AppHandle,
         tab_id: &str,
     ) -> Result<TabControlInfo, String> {
-        let mut controls = self.tab_controls.lock().unwrap();
+        let mut controls = self
+            .tab_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let current_state = controls
+            .get(tab_id)
+            .map(|c| c.control_state)
+            .unwrap_or(BrowserControlState::UserControlled);
+
+        if current_state != BrowserControlState::AiControlled {
+            return Err(format!(
+                "INVALID_TRANSITION: Cannot pause AI control for tab '{}' in state {:?}.",
+                tab_id, current_state
+            ));
+        }
+
         let now = current_timestamp_ms();
 
         let current_task = controls.get(tab_id).and_then(|c| c.ai_task_id.clone());
@@ -223,7 +295,23 @@ impl BrowserControlManager {
         app: &AppHandle,
         tab_id: &str,
     ) -> Result<TabControlInfo, String> {
-        let mut controls = self.tab_controls.lock().unwrap();
+        let mut controls = self
+            .tab_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let current_state = controls
+            .get(tab_id)
+            .map(|c| c.control_state)
+            .unwrap_or(BrowserControlState::UserControlled);
+
+        if current_state != BrowserControlState::AiPaused {
+            return Err(format!(
+                "INVALID_TRANSITION: Cannot resume AI control for tab '{}' in state {:?}; tab must be AI_PAUSED.",
+                tab_id, current_state
+            ));
+        }
+
         let now = current_timestamp_ms();
 
         let current_task = controls.get(tab_id).and_then(|c| c.ai_task_id.clone());

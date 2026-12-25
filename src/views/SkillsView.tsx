@@ -37,12 +37,12 @@ export const SkillsView: React.FC = () => {
   const [editMarkdown, setEditMarkdown] = useState(DEFAULT_TEMPLATE);
   const [isCreating, setIsCreating] = useState(false);
 
-  const loadSkills = async () => {
+  const loadSkills = async (autoSelectFirst = true) => {
     if (!isTauri()) return;
     try {
       const list = await invoke<SkillPlaybook[]>('skills_list');
       setSkills(list || []);
-      if (!selectedId && list?.length > 0) {
+      if (autoSelectFirst && !selectedId && list?.length > 0) {
         setSelectedId(list[0].id);
         setEditName(list[0].name);
         setEditMarkdown(list[0].raw_markdown);
@@ -106,7 +106,10 @@ export const SkillsView: React.FC = () => {
       await invoke<boolean>('skills_delete', { id });
       showToast('Playbook removed', 'info');
       setSelectedId(null);
-      await loadSkills();
+      setIsCreating(false);
+      setEditName('');
+      setEditMarkdown(DEFAULT_TEMPLATE);
+      await loadSkills(false);
     } catch (err: any) {
       showToast(`Delete failed: ${err?.message || err}`, 'error');
     }
@@ -211,7 +214,8 @@ export const SkillsView: React.FC = () => {
             <button
               type="button"
               onClick={handleSave}
-              className="px-4 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 transition"
+              disabled={!editName.trim() || !editMarkdown.trim()}
+              className="px-4 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 transition disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Save className="w-3.5 h-3.5" />
               Save SKILL.md

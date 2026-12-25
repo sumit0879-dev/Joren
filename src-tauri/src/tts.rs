@@ -4,7 +4,7 @@ use regex::Regex;
 use rodio::Decoder;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::thread;
 
 lazy_static! {
@@ -23,87 +23,97 @@ enum AudioCommand {
     Stop,
 }
 
-fn ensure_audio_thread() {
+fn ensure_audio_thread() -> Option<Sender<AudioCommand>> {
     let mut sender = AUDIO_SENDER.lock().unwrap();
-    if sender.is_none() {
-        println!("[AUDIO THREAD] Initializing audio thread...");
-        let (tx, rx) = channel::<AudioCommand>();
-        *sender = Some(tx);
-        thread::spawn(
-            move || match rodio::DeviceSinkBuilder::open_default_sink() {
-                Ok(handle) => {
-                    println!("[AUDIO THREAD] Audio device opened successfully");
-                    let mut current_player: Option<rodio::Player> = None;
-                    for cmd in rx {
-                        match cmd {
-                            AudioCommand::PlayRawPcm {
-                                samples,
-                                channels,
-                                sample_rate,
-                            } => {
-                                println!(
-                                    "[AUDIO THREAD] PlayRawPcm command received ({} samples, {}Hz)",
-                                    samples.len(),
-                                    sample_rate
-                                );
+    if let Some(existing) = sender.as_ref() {
+        return Some(existing.clone());
+    }
+    println!("[AUDIO THREAD] Initializing audio thread...");
+    let (tx, rx) = channel::<AudioCommand>();
+    let tx_clone = tx.clone();
+    *sender = Some(tx);
+    thread::spawn(move || match rodio::DeviceSinkBuilder::open_default_sink() {
+        Ok(handle) => {
+            println!("[AUDIO THREAD] Audio device opened successfully");
+            let mut current_player: Option<rodio::Player> = None;
+            for cmd in rx {
+                match cmd {
+                    AudioCommand::PlayRawPcm {
+                        samples,
+                        channels,
+                        sample_rate,
+                    } => {
+                        println!(
+                            "[AUDIO THREAD] PlayRawPcm command received ({} samples, {}Hz)",
+                            samples.len(),
+                            sample_rate
+                        );
+                        let player = rodio::Player::connect_new(&handle.mixer());
+                        player.set_volume(1.0);
+                        let ch = NonZeroU16::new(channels)
+                            .unwrap_or(NonZeroU16::new(1).unwrap());
+                        let sr = NonZeroU32::new(sample_rate)
+                            .unwrap_or(NonZeroU32::new(24000).unwrap());
+                        let source = rodio::buffer::SamplesBuffer::new(ch, sr, samples);
+                        player.append(source);
+                        player.play();
+                        current_player = Some(player);
+                        println!(
+                            "[AUDIO THREAD] Audio appended to player, starting playback..."
+                        );
+                    }
+                    AudioCommand::PlayEncodedBytes(bytes) => {
+                        println!(
+                            "[AUDIO THREAD] PlayEncodedBytes command received ({} bytes)",
+                            bytes.len()
+                        );
+                        let cursor = std::io::Cursor::new(bytes);
+                        match Decoder::new(cursor) {
+                            Ok(source) => {
+                                println!("[AUDIO THREAD] Decoder ready");
                                 let player = rodio::Player::connect_new(&handle.mixer());
                                 player.set_volume(1.0);
-                                let ch = NonZeroU16::new(channels)
-                                    .unwrap_or(NonZeroU16::new(1).unwrap());
-                                let sr = NonZeroU32::new(sample_rate)
-                                    .unwrap_or(NonZeroU32::new(24000).unwrap());
-                                let source = rodio::buffer::SamplesBuffer::new(ch, sr, samples);
                                 player.append(source);
                                 player.play();
                                 current_player = Some(player);
-                                println!(
-                                    "[AUDIO THREAD] Audio appended to player, starting playback..."
-                                );
+                                println!("[AUDIO THREAD] Audio appended to player, starting playback...");
                             }
-                            AudioCommand::PlayEncodedBytes(bytes) => {
-                                println!(
-                                    "[AUDIO THREAD] PlayEncodedBytes command received ({} bytes)",
-                                    bytes.len()
-                                );
-                                let cursor = std::io::Cursor::new(bytes);
-                                match Decoder::new(cursor) {
-                                    Ok(source) => {
-                                        println!("[AUDIO THREAD] Decoder ready");
-                                        let player = rodio::Player::connect_new(&handle.mixer());
-                                        player.set_volume(1.0);
-                                        player.append(source);
-                                        player.play();
-                                        current_player = Some(player);
-                                        println!("[AUDIO THREAD] Audio appended to player, starting playback...");
-                                    }
-                                    Err(e) => {
-                                        println!("[AUDIO THREAD] Decoder error: {}", e);
-                                    }
-                                }
-                            }
-                            AudioCommand::Stop => {
-                                println!("[AUDIO THREAD] Stop command received");
-                                if let Some(player) = current_player.take() {
-                                    player.stop();
-                                    println!("[AUDIO THREAD] Player stopped");
-                                }
+                            Err(e) => {
+                                println!("[AUDIO THREAD] Decoder error: {}", e);
                             }
                         }
                     }
-                    println!("[AUDIO THREAD] Channel closed, audio thread exiting");
+                    AudioCommand::Stop => {
+                        println!("[AUDIO THREAD] Stop command received");
+                        if let Some(player) = current_player.take() {
+                            player.stop();
+                            println!("[AUDIO THREAD] Player stopped");
+                        }
+                    }
                 }
-                Err(e) => {
-                    println!(
-                        "[AUDIO THREAD] CRITICAL: Failed to open audio device: {}",
-                        e
-                    );
-                    println!("[AUDIO THREAD] No audio output will work!");
-                }
-            },
-        );
-        println!("[AUDIO THREAD] Audio thread spawned");
-    } else {
-        println!("[AUDIO THREAD] Audio thread already exists");
+            }
+            println!("[AUDIO THREAD] Channel closed, audio thread exiting");
+            *AUDIO_SENDER.lock().unwrap() = None;
+        }
+        Err(e) => {
+            println!(
+                "[AUDIO THREAD] CRITICAL: Failed to open audio device: {}",
+                e
+            );
+            println!("[AUDIO THREAD] Clearing AUDIO_SENDER so future TTS calls can retry.");
+            *AUDIO_SENDER.lock().unwrap() = None;
+        }
+    });
+    println!("[AUDIO THREAD] Audio thread spawned");
+    Some(tx_clone)
+}
+
+fn send_audio_command(cmd: AudioCommand) {
+    if let Some(tx) = ensure_audio_thread() {
+        if tx.send(cmd).is_err() {
+            // Worker exited (e.g., audio device failure); reset and retry once.
+            *AUDIO_SENDER.lock().unwrap() = None;
+        }
     }
 }
 
@@ -134,7 +144,8 @@ pub async fn tts_speak(text: String, voice: Option<String>) -> Result<String, St
         ..Default::default()
     };
 
-    let re = Regex::new(r"[*`_~#]").unwrap();
+    static CLEAN_MD_RE: OnceLock<Regex> = OnceLock::new();
+    let re = CLEAN_MD_RE.get_or_init(|| Regex::new(r"[*`_~#]").unwrap());
     let clean_text = re.replace_all(&text, "").to_string();
     println!("[CLOUD TTS] Cleaned text: \"{}\"", clean_text);
 
@@ -146,9 +157,7 @@ pub async fn tts_speak(text: String, voice: Option<String>) -> Result<String, St
 
     println!("[CLOUD TTS] Synthesis OK ({} bytes)", res.audio.len());
 
-    if let Some(sender) = AUDIO_SENDER.lock().unwrap().as_ref() {
-        let _ = sender.send(AudioCommand::PlayEncodedBytes(res.audio.clone()));
-    }
+    send_audio_command(AudioCommand::PlayEncodedBytes(res.audio.clone()));
 
     // Eliminates duplicate playback: host audio sink is authoritative.
     println!("[CLOUD TTS] Done (audio playing natively on host soundcard)!");
@@ -160,10 +169,14 @@ pub async fn tts_speak(text: String, voice: Option<String>) -> Result<String, St
 #[tauri::command]
 pub async fn tts_stop() -> Result<(), String> {
     println!("⏹️ [AUDIO] Stop command received");
-    if let Some(sender) = AUDIO_SENDER.lock().unwrap().as_ref() {
+    let sender_opt = AUDIO_SENDER.lock().unwrap().clone();
+    if let Some(sender) = sender_opt {
         match sender.send(AudioCommand::Stop) {
             Ok(_) => println!("⏹️ [AUDIO] ✅ Stop command sent"),
-            Err(e) => println!("⏹️ [AUDIO] ❌ Failed to send stop command: {}", e),
+            Err(e) => {
+                println!("⏹️ [AUDIO] ❌ Failed to send stop command: {}", e);
+                *AUDIO_SENDER.lock().unwrap() = None;
+            }
         }
     } else {
         println!("⏹️ [AUDIO] ❌ No audio sender available!");

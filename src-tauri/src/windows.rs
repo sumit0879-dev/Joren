@@ -1,6 +1,11 @@
 use std::process::Command;
 use tauri::command;
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 #[command]
 pub async fn arrange_windows_cmd(action: String) -> Result<String, String> {
     let script = match action.as_str() {
@@ -12,8 +17,11 @@ pub async fn arrange_windows_cmd(action: String) -> Result<String, String> {
         _ => return Err("Unknown window action".to_string()),
     };
 
-    let output = Command::new("powershell")
-        .args(&["-NoProfile", "-Command", script])
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", script]);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = cmd
         .output()
         .map_err(|e| format!("Failed to execute powershell: {}", e))?;
 

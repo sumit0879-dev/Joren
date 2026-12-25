@@ -70,15 +70,18 @@ export const NativeContextMenu: React.FC = () => {
       if (e.key === 'Escape') setMenu(null);
     };
 
+    const handleBlur = () => setMenu(null);
+
     document.addEventListener('contextmenu', handleContextMenu);
     document.addEventListener('mousedown', closeMenu);
     window.addEventListener('keydown', closeOnEscape);
-    window.addEventListener('blur', () => setMenu(null));
+    window.addEventListener('blur', handleBlur);
 
     return () => {
       document.removeEventListener('contextmenu', handleContextMenu);
       document.removeEventListener('mousedown', closeMenu);
       window.removeEventListener('keydown', closeOnEscape);
+      window.removeEventListener('blur', handleBlur);
     };
   }, []);
 

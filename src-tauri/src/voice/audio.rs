@@ -167,6 +167,9 @@ impl AudioBuffer {
 
     /// Performs linear interpolation resampling to the target sample rate.
     pub fn resample_linear(&self, target_sample_rate: u32) -> AudioBuffer {
+        if target_sample_rate == 0 || self.sample_rate == 0 || self.channels == 0 {
+            return AudioBuffer::empty(target_sample_rate);
+        }
         if self.sample_rate == target_sample_rate || self.samples.is_empty() {
             let mut out = self.clone();
             out.sample_rate = target_sample_rate;

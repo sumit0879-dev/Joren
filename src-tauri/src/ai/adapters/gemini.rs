@@ -1,5 +1,5 @@
 use crate::ai::capabilities::{Capability, CapabilitySet};
-use crate::ai::errors::{normalize_http_error, ProviderError};
+use crate::ai::errors::{normalize_http_error, sanitize_error_message, ProviderError};
 use crate::ai::model::{Modality, ModelMetadata};
 use crate::ai::provider::{
     ChatMessage, GenerateRequest, GenerateResponse, ModelDiscoveryCapability, Provider, StreamChunk,
@@ -46,20 +46,24 @@ impl GeminiAdapter {
     }
 
     fn default_models() -> Vec<ModelMetadata> {
-        let text_stream_vision = CapabilitySet::from_slice(&[
+        let text_stream_vision_tools = CapabilitySet::from_slice(&[
             Capability::TextGeneration,
             Capability::Streaming,
             Capability::Vision,
+            Capability::ToolCalling,
         ]);
-        let text_and_stream =
-            CapabilitySet::from_slice(&[Capability::TextGeneration, Capability::Streaming]);
+        let text_stream_tools = CapabilitySet::from_slice(&[
+            Capability::TextGeneration,
+            Capability::Streaming,
+            Capability::ToolCalling,
+        ]);
 
         vec![
             ModelMetadata::new(
                 GEMINI_PROVIDER_ID,
                 "gemini-2.5-flash",
                 "Gemini 2.5 Flash",
-                text_stream_vision.clone(),
+                text_stream_vision_tools.clone(),
             )
             .with_modalities(vec![Modality::Text, Modality::Image])
             .with_context_window(1_000_000),
@@ -67,14 +71,14 @@ impl GeminiAdapter {
                 GEMINI_PROVIDER_ID,
                 "gemini-2.5-flash-lite",
                 "Gemini 2.5 Flash Lite",
-                text_and_stream.clone(),
+                text_stream_tools.clone(),
             )
             .with_context_window(1_000_000),
             ModelMetadata::new(
                 GEMINI_PROVIDER_ID,
                 "gemini-2.5-pro",
                 "Gemini 2.5 Pro",
-                text_stream_vision.clone(),
+                text_stream_vision_tools.clone(),
             )
             .with_modalities(vec![Modality::Text, Modality::Image])
             .with_context_window(2_000_000),
@@ -82,7 +86,7 @@ impl GeminiAdapter {
                 GEMINI_PROVIDER_ID,
                 "gemini-2.0-flash",
                 "Gemini 2.0 Flash",
-                text_stream_vision.clone(),
+                text_stream_vision_tools.clone(),
             )
             .with_modalities(vec![Modality::Text, Modality::Image])
             .with_context_window(1_000_000),
@@ -90,20 +94,20 @@ impl GeminiAdapter {
                 GEMINI_PROVIDER_ID,
                 "gemini-2.0-flash-lite",
                 "Gemini 2.0 Flash Lite",
-                text_and_stream.clone(),
+                text_stream_tools,
             ),
             ModelMetadata::new(
                 GEMINI_PROVIDER_ID,
                 "gemini-1.5-flash",
                 "Gemini 1.5 Flash",
-                text_stream_vision.clone(),
+                text_stream_vision_tools.clone(),
             )
             .with_modalities(vec![Modality::Text, Modality::Image]),
             ModelMetadata::new(
                 GEMINI_PROVIDER_ID,
                 "gemini-1.5-pro",
                 "Gemini 1.5 Pro",
-                text_stream_vision.clone(),
+                text_stream_vision_tools.clone(),
             )
             .with_modalities(vec![Modality::Text, Modality::Image])
             .with_context_window(2_000_000),
@@ -111,19 +115,19 @@ impl GeminiAdapter {
                 GEMINI_PROVIDER_ID,
                 "gemini-3.7-flash",
                 "Gemini 3.7 Flash",
-                text_stream_vision.clone(),
+                text_stream_vision_tools.clone(),
             ),
             ModelMetadata::new(
                 GEMINI_PROVIDER_ID,
                 "gemini-3.6-flash",
                 "Gemini 3.6 Flash",
-                text_stream_vision.clone(),
+                text_stream_vision_tools.clone(),
             ),
             ModelMetadata::new(
                 GEMINI_PROVIDER_ID,
                 "gemini-3.1-pro",
                 "Gemini 3.1 Pro",
-                text_stream_vision,
+                text_stream_vision_tools,
             ),
         ]
     }
@@ -263,6 +267,9 @@ impl TextGenerationCapability for GeminiAdapter {
                 "temperature": req.temperature,
                 "stream": false
             });
+            if let Some(max_tokens) = req.max_tokens {
+                body["max_tokens"] = json!(max_tokens);
+            }
 
             if let Some(ref tools) = req.tools {
                 if !tools.is_empty() {
@@ -305,7 +312,10 @@ impl TextGenerationCapability for GeminiAdapter {
                 .send()
                 .await
                 .map_err(|e| ProviderError::NetworkFailure {
-                    message: format!("Failed to reach Gemini API: {}", e),
+                    message: format!(
+                        "Failed to reach Gemini API: {}",
+                        sanitize_error_message(&e.to_string())
+                    ),
                 })?;
 
             let status = res.status();
@@ -318,7 +328,10 @@ impl TextGenerationCapability for GeminiAdapter {
                 .json()
                 .await
                 .map_err(|e| ProviderError::MalformedResponse {
-                    message: format!("Failed to parse Gemini response: {}", e),
+                    message: format!(
+                        "Failed to parse Gemini response: {}",
+                        sanitize_error_message(&e.to_string())
+                    ),
                 })?;
 
             let text = val["choices"][0]["message"]["content"]
@@ -387,6 +400,9 @@ impl StreamingTextCapability for GeminiAdapter {
                 "temperature": req.temperature,
                 "stream": true
             });
+            if let Some(max_tokens) = req.max_tokens {
+                body["max_tokens"] = json!(max_tokens);
+            }
 
             if let Some(ref tools) = req.tools {
                 if !tools.is_empty() {
@@ -429,7 +445,10 @@ impl StreamingTextCapability for GeminiAdapter {
                 .send()
                 .await
                 .map_err(|e| ProviderError::NetworkFailure {
-                    message: format!("Failed to reach Gemini API: {}", e),
+                    message: format!(
+                        "Failed to reach Gemini API: {}",
+                        sanitize_error_message(&e.to_string())
+                    ),
                 })?;
 
             let status = res.status();
@@ -443,62 +462,101 @@ impl StreamingTextCapability for GeminiAdapter {
             let mut partial_tool_calls: std::collections::HashMap<usize, ToolCall> =
                 std::collections::HashMap::new();
             let mut emitted_done = false;
+            let mut byte_buf: Vec<u8> = Vec::new();
 
-            'stream_loop: while let Ok(Some(chunk)) = res.chunk().await {
-                let chunk_str = String::from_utf8_lossy(&chunk);
-                for line in chunk_str.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("data: ") {
-                        let data = &trimmed[6..].trim();
-                        if *data == "[DONE]" {
-                            if !emitted_done {
-                                emitted_done = true;
-                                on_chunk(StreamChunk {
-                                    text: String::new(),
-                                    is_done: true,
-                                    tool_calls: None,
-                                });
-                            }
-                            break 'stream_loop;
-                        }
+            let mut process_line = |raw_line: &[u8]| -> bool {
+                let line = String::from_utf8_lossy(raw_line);
+                let trimmed = line.trim();
+                let Some(data_raw) = trimmed.strip_prefix("data:") else {
+                    return false;
+                };
+                let data = data_raw.trim();
+                if data == "[DONE]" {
+                    if !emitted_done {
+                        emitted_done = true;
+                        on_chunk(StreamChunk {
+                            text: String::new(),
+                            is_done: true,
+                            tool_calls: None,
+                        });
+                    }
+                    return true;
+                }
 
-                        if let Ok(parsed) = serde_json::from_str::<Value>(data) {
-                            if let Some(content) = parsed["choices"][0]["delta"]["content"].as_str()
-                            {
-                                full_text.push_str(content);
-                                on_chunk(StreamChunk {
-                                    text: content.to_string(),
-                                    is_done: false,
-                                    tool_calls: None,
-                                });
-                            }
-                            if let Some(delta_tool_calls) =
-                                parsed["choices"][0]["delta"]["tool_calls"].as_array()
-                            {
-                                for tc in delta_tool_calls {
-                                    let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                                    let entry = partial_tool_calls.entry(idx).or_insert_with(|| {
-                                        ToolCall {
-                                            id: String::new(),
-                                            name: String::new(),
-                                            arguments: String::new(),
-                                        }
+                if let Ok(parsed) = serde_json::from_str::<Value>(data) {
+                    if let Some(content) = parsed["choices"][0]["delta"]["content"].as_str() {
+                        full_text.push_str(content);
+                        on_chunk(StreamChunk {
+                            text: content.to_string(),
+                            is_done: false,
+                            tool_calls: None,
+                        });
+                    }
+                    if let Some(delta_tool_calls) =
+                        parsed["choices"][0]["delta"]["tool_calls"].as_array()
+                    {
+                        for tc in delta_tool_calls {
+                            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                            let entry =
+                                partial_tool_calls
+                                    .entry(idx)
+                                    .or_insert_with(|| ToolCall {
+                                        id: String::new(),
+                                        name: String::new(),
+                                        arguments: String::new(),
                                     });
-                                    if let Some(id) = tc["id"].as_str() {
-                                        entry.id.push_str(id);
-                                    }
-                                    if let Some(name) = tc["function"]["name"].as_str() {
-                                        entry.name.push_str(&from_gemini_name(name));
-                                    }
-                                    if let Some(args) = tc["function"]["arguments"].as_str() {
-                                        entry.arguments.push_str(args);
-                                    }
-                                }
+                            if let Some(id) = tc["id"].as_str() {
+                                entry.id.push_str(id);
                             }
-                            if let Some(reason) = parsed["choices"][0]["finish_reason"].as_str() {
-                                finish_reason = Some(reason.to_string());
+                            if let Some(name) = tc["function"]["name"].as_str() {
+                                entry.name.push_str(&from_gemini_name(name));
+                            }
+                            if let Some(args) = tc["function"]["arguments"].as_str() {
+                                entry.arguments.push_str(args);
                             }
                         }
+                    }
+                    if let Some(reason) = parsed["choices"][0]["finish_reason"].as_str() {
+                        finish_reason = Some(reason.to_string());
+                    }
+                }
+                false
+            };
+
+            'stream_loop: loop {
+                match res.chunk().await {
+                    Ok(Some(chunk)) => {
+                        byte_buf.extend_from_slice(&chunk);
+                        while let Some(nl_pos) = byte_buf.iter().position(|&b| b == b'\n') {
+                            let mut line_bytes: Vec<u8> = byte_buf.drain(..=nl_pos).collect();
+                            if line_bytes.last() == Some(&b'\n') {
+                                line_bytes.pop();
+                            }
+                            if line_bytes.last() == Some(&b'\r') {
+                                line_bytes.pop();
+                            }
+                            if process_line(&line_bytes) {
+                                break 'stream_loop;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if !byte_buf.is_empty() {
+                            if byte_buf.last() == Some(&b'\r') {
+                                byte_buf.pop();
+                            }
+                            let _ = process_line(&byte_buf);
+                            byte_buf.clear();
+                        }
+                        break 'stream_loop;
+                    }
+                    Err(e) => {
+                        return Err(ProviderError::NetworkFailure {
+                            message: format!(
+                                "Gemini stream interrupted: {}",
+                                sanitize_error_message(&e.to_string())
+                            ),
+                        });
                     }
                 }
             }
@@ -536,20 +594,20 @@ impl ModelDiscoveryCapability for GeminiAdapter {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelMetadata>, ProviderError>> + Send + 'a>> {
         Box::pin(async move {
             let api_key = creds.as_deref().unwrap_or("").trim();
-            let url = if !api_key.is_empty() {
-                format!("{}?key={}", self.models_endpoint, api_key)
-            } else {
-                self.models_endpoint.clone()
-            };
+            let mut req_builder = self.client.get(&self.models_endpoint);
+            if !api_key.is_empty() {
+                req_builder = req_builder.header("x-goog-api-key", api_key);
+            }
 
-            let res =
-                self.client
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|e| ProviderError::NetworkFailure {
-                        message: format!("Failed to query Gemini models: {}", e),
-                    })?;
+            let res = req_builder
+                .send()
+                .await
+                .map_err(|e| ProviderError::NetworkFailure {
+                    message: format!(
+                        "Failed to query Gemini models: {}",
+                        sanitize_error_message(&e.to_string())
+                    ),
+                })?;
 
             let status = res.status();
             if !status.is_success() {
@@ -561,14 +619,18 @@ impl ModelDiscoveryCapability for GeminiAdapter {
                 .json()
                 .await
                 .map_err(|e| ProviderError::MalformedResponse {
-                    message: format!("Failed to parse Gemini models JSON: {}", e),
+                    message: format!(
+                        "Failed to parse Gemini models JSON: {}",
+                        sanitize_error_message(&e.to_string())
+                    ),
                 })?;
 
             let mut discovered = Vec::new();
-            let text_stream_vision = CapabilitySet::from_slice(&[
+            let text_stream_vision_tools = CapabilitySet::from_slice(&[
                 Capability::TextGeneration,
                 Capability::Streaming,
                 Capability::Vision,
+                Capability::ToolCalling,
             ]);
 
             if let Some(data) = val.get("models").and_then(|d| d.as_array()) {
@@ -600,7 +662,7 @@ impl ModelDiscoveryCapability for GeminiAdapter {
                                     GEMINI_PROVIDER_ID,
                                     clean_id,
                                     display_name,
-                                    text_stream_vision.clone(),
+                                    text_stream_vision_tools.clone(),
                                 )
                                 .with_modalities(vec![Modality::Text, Modality::Image]),
                             );

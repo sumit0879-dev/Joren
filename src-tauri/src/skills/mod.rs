@@ -76,16 +76,35 @@ pub fn parse_skill_markdown(id: &str, raw: &str, enabled: bool, updated_at: u64,
     let mut body = raw.to_string();
 
     let trimmed = raw.trim_start();
-    if let Some(after_open) = trimmed.strip_prefix("---") {
-        if let Some(end_idx) = after_open.find("\n---") {
-            let frontmatter = &after_open[..end_idx];
-            body = after_open[end_idx + 4..].trim_start_matches(['\r', '\n']).to_string();
+    let after_open = trimmed
+        .strip_prefix("---\r\n")
+        .or_else(|| trimmed.strip_prefix("---\n"));
+    if let Some(after_open) = after_open {
+        let mut offset = 0usize;
+        let mut end_match: Option<(usize, usize)> = None;
+        for line in after_open.split_inclusive('\n') {
+            let clean = line.trim_end_matches(['\r', '\n']);
+            if clean == "---" {
+                end_match = Some((offset, offset + line.len()));
+                break;
+            }
+            offset += line.len();
+        }
+        if let Some((fm_end, body_start)) = end_match {
+            let frontmatter = &after_open[..fm_end];
+            body = after_open[body_start..]
+                .trim_start_matches(['\r', '\n'])
+                .to_string();
             for line in frontmatter.lines() {
                 if let Some((k, v)) = line.split_once(':') {
                     let key = k.trim().to_lowercase();
                     let val = v.trim().trim_matches('"').trim_matches('\'');
                     match key.as_str() {
-                        "name" => if !val.is_empty() { name = val.to_string(); },
+                        "name" => {
+                            if !val.is_empty() {
+                                name = val.to_string();
+                            }
+                        }
                         "description" => description = val.to_string(),
                         "triggers" => triggers = parse_yaml_list(v),
                         "allowed_tools" | "tools" => allowed_tools = parse_yaml_list(v),
@@ -223,31 +242,78 @@ pub fn create_or_update_skill(id: Option<&str>, name: &str, markdown: &str) -> R
     Ok(parse_skill_markdown(&folder_id, markdown, enabled, now_secs(), &md_path))
 }
 
-pub fn toggle_skill(id: &str, enabled: bool) -> Result<SkillPlaybook, String> {
-    let dir = get_custom_skills_dir();
-    let skill_dir = dir.join(id);
-    if skill_dir.is_dir() {
-        write_enabled_state(&skill_dir, enabled)?;
-        return get_skill(id);
+fn validate_skill_id(id: &str) -> Result<String, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("Skill ID cannot be empty.".to_string());
     }
-    let states_dir = dir.join("..").join(".states");
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return Err(format!("Invalid skill ID '{}': path traversal or separators are prohibited.", id));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(trimmed.to_string()),
+        _ => Err(format!("Invalid skill ID '{}': must be a single path segment.", id)),
+    }
+}
+
+fn ensure_contained_existing(base_dir: &Path, target: &Path) -> Result<PathBuf, String> {
+    let canon_base = base_dir
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve skills base directory: {}", e))?;
+    let canon_target = target
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve target skill path: {}", e))?;
+    if !canon_target.starts_with(&canon_base) || canon_target == canon_base {
+        return Err("Resolved skill path escapes the allowed skills directory.".to_string());
+    }
+    Ok(canon_target)
+}
+
+pub fn toggle_skill(id: &str, enabled: bool) -> Result<SkillPlaybook, String> {
+    let clean_id = validate_skill_id(id)?;
+    let dir = get_custom_skills_dir();
+    let skill_dir = dir.join(&clean_id);
+    if skill_dir.is_dir() {
+        let safe_dir = ensure_contained_existing(&dir, &skill_dir)?;
+        write_enabled_state(&safe_dir, enabled)?;
+        return get_skill(&clean_id);
+    }
+    let states_dir = dir.parent().unwrap_or(&dir).join(".states");
     fs::create_dir_all(&states_dir).map_err(|e| e.to_string())?;
-    let state_file = states_dir.join(format!("{}.json", id));
+    let canon_states = states_dir
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve skills state directory: {}", e))?;
+    let state_file = canon_states.join(format!("{}.json", clean_id));
+    if state_file.exists() {
+        let _ = ensure_contained_existing(&canon_states, &state_file)?;
+    } else if state_file.parent().and_then(|p| p.canonicalize().ok()).as_deref() != Some(canon_states.as_path()) {
+        return Err("Skill state path escapes the allowed state directory.".to_string());
+    }
     let json = serde_json::to_string_pretty(&SkillStateFile { enabled }).map_err(|e| e.to_string())?;
     fs::write(state_file, json).map_err(|e| e.to_string())?;
-    get_skill(id)
+    get_skill(&clean_id)
 }
 
 pub fn delete_skill(id: &str) -> Result<bool, String> {
+    let clean_id = validate_skill_id(id)?;
     let dir = get_custom_skills_dir();
-    let skill_dir = dir.join(id);
+    let skill_dir = dir.join(&clean_id);
     if skill_dir.is_dir() {
-        fs::remove_dir_all(&skill_dir).map_err(|e| e.to_string())?;
+        let safe_dir = ensure_contained_existing(&dir, &skill_dir)?;
+        fs::remove_dir_all(&safe_dir).map_err(|e| e.to_string())?;
         return Ok(true);
     }
-    let loose = dir.join(format!("{}.md", id));
+    let loose = dir.join(format!("{}.md", clean_id));
     if loose.exists() {
-        fs::remove_file(&loose).map_err(|e| e.to_string())?;
+        let safe_file = ensure_contained_existing(&dir, &loose)?;
+        fs::remove_file(&safe_file).map_err(|e| e.to_string())?;
         return Ok(true);
     }
     Ok(false)
@@ -289,5 +355,29 @@ mod tests {
         assert_eq!(sk.triggers, vec!["brief", "morning"]);
         assert_eq!(sk.allowed_tools, vec!["joren.show_visual"]);
         assert!(sk.body.contains("# Steps"));
+    }
+
+    #[test]
+    fn test_parse_skill_frontmatter_boundary() {
+        let raw = "----\nname: Not Frontmatter\n---\nBody";
+        let sk = parse_skill_markdown("boundary", raw, true, 100, Path::new("SKILL.md"));
+        assert_eq!(sk.name, "boundary");
+        assert!(sk.body.starts_with("----"));
+
+        let raw_crlf = "---\r\nname: CRLF Skill\r\n---\r\n# Body";
+        let sk_crlf = parse_skill_markdown("crlf", raw_crlf, true, 100, Path::new("SKILL.md"));
+        assert_eq!(sk_crlf.name, "CRLF Skill");
+        assert_eq!(sk_crlf.body, "# Body");
+    }
+
+    #[test]
+    fn test_validate_skill_id_rejects_traversal() {
+        assert!(validate_skill_id("").is_err());
+        assert!(validate_skill_id("..").is_err());
+        assert!(validate_skill_id("../secret").is_err());
+        assert!(validate_skill_id("foo\\bar").is_err());
+        assert!(validate_skill_id("foo/bar").is_err());
+        assert!(validate_skill_id("bad\0id").is_err());
+        assert_eq!(validate_skill_id("research-briefing").unwrap(), "research-briefing");
     }
 }

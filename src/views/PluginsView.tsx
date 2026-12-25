@@ -14,7 +14,6 @@ import {
   Play,
   AppWindow,
   MessageCircle,
-  Mail,
   Minimize2,
   Maximize2,
   Copy,
@@ -57,11 +56,9 @@ export const PluginsView: React.FC = () => {
   const [weatherData, setWeatherData] = useState<WeatherResult | null>(null);
   const [isFetchingWeather, setIsFetchingWeather] = useState(false);
 
-  // WhatsApp & Gmail state
+  // WhatsApp state
   const [waNumber, setWaNumber] = useState('');
   const [waMessage, setWaMessage] = useState('');
-  const [gmailAddress, setGmailAddress] = useState('');
-  const [gmailMessage, setGmailMessage] = useState('');
 
   // Screenshot state
   const [screenshotB64, setScreenshotB64] = useState<string | null>(null);
@@ -69,8 +66,8 @@ export const PluginsView: React.FC = () => {
   const effectivePlugins = plugins.length > 0 ? plugins : tauriService.DEFAULT_PLUGINS;
 
   useEffect(() => {
-    tauriService.getBuiltinApps().then(setBuiltinApps);
-    tauriService.getCustomApps().then(setCustomApps);
+    tauriService.getBuiltinApps().then(setBuiltinApps).catch((e) => console.warn('Failed to load builtin apps:', e));
+    tauriService.getCustomApps().then(setCustomApps).catch((e) => console.warn('Failed to load custom apps:', e));
     fetchCityWeather(cityPresets[0]);
   }, []);
 
@@ -136,16 +133,6 @@ export const PluginsView: React.FC = () => {
       showToast(res, 'success');
     } catch (e: any) {
       showToast('WhatsApp error: ' + (e.message || e), 'error');
-    }
-  };
-
-  const handleSendGmail = async () => {
-    if (!gmailAddress.trim() || !gmailMessage.trim()) return;
-    try {
-      const res = await tauriService.pluginGmail(gmailAddress.trim(), gmailMessage.trim());
-      showToast(res, 'success');
-    } catch (e: any) {
-      showToast('Email error: ' + (e.message || e), 'error');
     }
   };
 
@@ -301,8 +288,8 @@ export const PluginsView: React.FC = () => {
                 <MapPin className="w-3.5 h-3.5 text-amber-400" />
                 <span>{selectedCity.name}</span>
               </span>
-              <div className="flex gap-1">
-                {cityPresets.slice(0, 4).map((city) => (
+              <div className="flex flex-wrap gap-1 justify-end">
+                {cityPresets.map((city) => (
                   <button
                     key={city.name}
                     onClick={() => fetchCityWeather(city)}
@@ -424,7 +411,7 @@ export const PluginsView: React.FC = () => {
           </div>
 
           <div className="text-[10px] text-slate-500">
-            Executes quietly in background via `plugin_system_terminal`
+            Executes quietly in background via <code className="font-mono text-slate-400">plugin_system_terminal</code>
           </div>
         </div>
       </div>

@@ -43,7 +43,7 @@ pub trait ComputerPlatform: Send + Sync {
     fn get_active_window(&self) -> Result<Option<PlatformWindowInfo>, String>;
     fn list_windows(&self) -> Result<Vec<PlatformWindowInfo>, String>;
     fn focus_window(&self, title: &str, process_name: Option<&str>) -> Result<bool, String>;
-    fn close_window(&self, title: &str) -> Result<bool, String>;
+    fn close_window(&self, title: &str, process_name: Option<&str>) -> Result<bool, String>;
     fn move_cursor(&self, x: i32, y: i32) -> Result<(), String>;
     fn click(&self, button: &str, x: Option<i32>, y: Option<i32>) -> Result<(), String>;
     fn double_click(&self, x: Option<i32>, y: Option<i32>) -> Result<(), String>;
@@ -365,6 +365,9 @@ impl WindowsPlatformAdapter {
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn enum_windows_callback(hwnd: isize, lparam: isize) -> i32 {
+    if lparam == 0 {
+        return 0;
+    }
     let list = &mut *(lparam as *mut Vec<PlatformWindowInfo>);
     if IsWindowVisible(hwnd) != 0 {
         if let Some(info) = WindowsPlatformAdapter::get_window_info_from_hwnd(hwnd) {
@@ -400,15 +403,32 @@ impl ComputerPlatform for WindowsPlatformAdapter {
     fn screenshot(&self, target: &str) -> Result<String, String> {
         let screens =
             screenshots::Screen::all().map_err(|e| format!("Failed to query screens: {}", e))?;
-        let screen_idx = if let Some(rest) = target.strip_prefix("screen:") {
-            rest.trim().parse::<usize>().unwrap_or(0)
+
+        let active_win = if target.eq_ignore_ascii_case("active_window") {
+            self.get_active_window().ok().flatten()
         } else {
-            0
+            None
         };
-        let screen = screens
-            .get(screen_idx)
-            .or_else(|| screens.first())
-            .ok_or("No screen display detected.")?;
+
+        let screen = if let Some(ref win) = active_win {
+            let cx = win.bounds.x.saturating_add(win.bounds.width / 2);
+            let cy = win.bounds.y.saturating_add(win.bounds.height / 2);
+            screenshots::Screen::from_point(cx, cy)
+                .ok()
+                .or_else(|| screens.first().copied())
+                .ok_or("No screen display detected.")?
+        } else {
+            let screen_idx = if let Some(rest) = target.strip_prefix("screen:") {
+                rest.trim().parse::<usize>().unwrap_or(0)
+            } else {
+                0
+            };
+            *screens
+                .get(screen_idx)
+                .or_else(|| screens.first())
+                .ok_or("No screen display detected.")?
+        };
+
         let capture = screen
             .capture()
             .map_err(|e| format!("Failed screen capture: {}", e))?;
@@ -417,16 +437,19 @@ impl ComputerPlatform for WindowsPlatformAdapter {
             image::RgbaImage::from_raw(capture.width(), capture.height(), capture.into_raw())
                 .ok_or("Failed to construct image buffer.")?;
 
-        if target.eq_ignore_ascii_case("active_window") {
-            if let Ok(Some(win)) = self.get_active_window() {
-                let x = win.bounds.x.max(0) as u32;
-                let y = win.bounds.y.max(0) as u32;
-                let w = (win.bounds.width as u32).min(img.width().saturating_sub(x));
-                let h = (win.bounds.height as u32).min(img.height().saturating_sub(y));
-                if w > 0 && h > 0 {
-                    let cropped = image::imageops::crop_imm(&img, x, y, w, h).to_image();
-                    img = cropped;
-                }
+        if let Some(win) = active_win {
+            // Compute window coordinates relative to the monitor containing its center
+            let rel_x = win.bounds.x.saturating_sub(screen.display_info.x);
+            let rel_y = win.bounds.y.saturating_sub(screen.display_info.y);
+            let x = rel_x.max(0) as u32;
+            let y = rel_y.max(0) as u32;
+            let adj_w = win.bounds.width.saturating_add(rel_x.min(0)).max(0) as u32;
+            let adj_h = win.bounds.height.saturating_add(rel_y.min(0)).max(0) as u32;
+            let w = adj_w.min(img.width().saturating_sub(x));
+            let h = adj_h.min(img.height().saturating_sub(y));
+            if w > 0 && h > 0 {
+                let cropped = image::imageops::crop_imm(&img, x, y, w, h).to_image();
+                img = cropped;
             }
         }
 
@@ -485,9 +508,12 @@ impl ComputerPlatform for WindowsPlatformAdapter {
                     ShowWindow(hwnd, SW_RESTORE);
                 }
                 BringWindowToTop(hwnd);
-                SetForegroundWindow(hwnd);
+                let fg_ok = SetForegroundWindow(hwnd) != 0;
                 if attached {
                     AttachThreadInput(cur_tid, fg_tid, 0);
+                }
+                if !fg_ok {
+                    return Err(format!("SetForegroundWindow failed for '{}'.", win.title));
                 }
             }
             Ok(true)
@@ -496,23 +522,36 @@ impl ComputerPlatform for WindowsPlatformAdapter {
         }
     }
 
-    fn close_window(&self, title: &str) -> Result<bool, String> {
+    fn close_window(&self, title: &str, process_name: Option<&str>) -> Result<bool, String> {
         let windows = self.list_windows()?;
-        let target = windows
-            .into_iter()
-            .find(|w| w.title.to_lowercase().contains(&title.to_lowercase()));
+        let title_lower = title.to_lowercase();
+        let target = windows.into_iter().find(|w| {
+            let title_match = w.title.to_lowercase().contains(&title_lower);
+            if let Some(p) = process_name {
+                title_match && w.process_name.to_lowercase().contains(&p.to_lowercase())
+            } else {
+                title_match
+            }
+        });
 
         if let Some(win) = target {
-            // Safety guard: prevent closing explorer.exe, joren, or edith
+            // Safety guard: prevent closing protected core system or host windows
             let proc_lower = win.process_name.to_lowercase();
-            if proc_lower.contains("explorer") || proc_lower.contains("joren") || proc_lower.contains("edith") {
+            const PROTECTED: &[&str] = &[
+                "explorer", "joren", "edith", "dwm", "csrss", "taskmgr", "winlogon",
+            ];
+            if PROTECTED.iter().any(|p| proc_lower.contains(p)) {
                 return Err(format!(
                     "Closing protected core system window '{}' is strictly prohibited.",
                     win.process_name
                 ));
             }
-            unsafe {
-                PostMessageW(win.handle as isize, WM_CLOSE, 0, 0);
+            let posted = unsafe { PostMessageW(win.handle as isize, WM_CLOSE, 0, 0) };
+            if posted == 0 {
+                return Err(format!(
+                    "PostMessageW(WM_CLOSE) failed for window '{}'.",
+                    win.title
+                ));
             }
             Ok(true)
         } else {
@@ -531,8 +570,12 @@ impl ComputerPlatform for WindowsPlatformAdapter {
         };
         let clamped_x = if vw > 0 { x.clamp(vx, vx + vw - 1) } else { x };
         let clamped_y = if vh > 0 { y.clamp(vy, vy + vh - 1) } else { y };
-        unsafe {
-            SetCursorPos(clamped_x, clamped_y);
+        let ok = unsafe { SetCursorPos(clamped_x, clamped_y) };
+        if ok == 0 {
+            return Err(format!(
+                "SetCursorPos({}, {}) failed.",
+                clamped_x, clamped_y
+            ));
         }
         Ok(())
     }
@@ -568,14 +611,14 @@ impl ComputerPlatform for WindowsPlatformAdapter {
         if let (Some(cx), Some(cy)) = (x, y) {
             self.move_cursor(cx, cy)?;
         }
-        let ticks = amount.max(1) * 120;
+        let ticks = amount.max(1).saturating_mul(120);
         let dir = direction.to_lowercase();
         let (flags, data) = match dir.as_str() {
             "up" => (MOUSEEVENTF_WHEEL, ticks as u32),
-            "down" => (MOUSEEVENTF_WHEEL, (-ticks) as i32 as u32),
+            "down" => (MOUSEEVENTF_WHEEL, ticks.saturating_neg() as u32),
             "right" => (MOUSEEVENTF_HWHEEL, ticks as u32),
-            "left" => (MOUSEEVENTF_HWHEEL, (-ticks) as i32 as u32),
-            _ => (MOUSEEVENTF_WHEEL, (-ticks) as i32 as u32),
+            "left" => (MOUSEEVENTF_HWHEEL, ticks.saturating_neg() as u32),
+            _ => (MOUSEEVENTF_WHEEL, ticks.saturating_neg() as u32),
         };
         unsafe {
             mouse_event(flags, 0, 0, data, 0);
@@ -584,11 +627,22 @@ impl ComputerPlatform for WindowsPlatformAdapter {
     }
 
     fn drag(&self, start_x: i32, start_y: i32, end_x: i32, end_y: i32) -> Result<(), String> {
+        struct MouseLeftUpGuard;
+        impl Drop for MouseLeftUpGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                }
+            }
+        }
+
         self.move_cursor(start_x, start_y)?;
         std::thread::sleep(std::time::Duration::from_millis(25));
         unsafe {
             mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
         }
+        let _up_guard = MouseLeftUpGuard;
+
         let steps = 12;
         for step in 1..=steps {
             let t = step as f32 / steps as f32;
@@ -596,9 +650,6 @@ impl ComputerPlatform for WindowsPlatformAdapter {
             let ny = start_y + ((end_y - start_y) as f32 * t).round() as i32;
             self.move_cursor(nx, ny)?;
             std::thread::sleep(std::time::Duration::from_millis(12));
-        }
-        unsafe {
-            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
         }
         Ok(())
     }
@@ -783,12 +834,17 @@ impl ComputerPlatform for MockPlatformAdapter {
         }
     }
 
-    fn close_window(&self, title: &str) -> Result<bool, String> {
-        let mut list = self.windows.lock().unwrap();
-        if let Some(pos) = list
-            .iter()
-            .position(|w| w.title.to_lowercase().contains(&title.to_lowercase()))
-        {
+    fn close_window(&self, title: &str, process_name: Option<&str>) -> Result<bool, String> {
+        let mut list = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let title_lower = title.to_lowercase();
+        if let Some(pos) = list.iter().position(|w| {
+            let title_match = w.title.to_lowercase().contains(&title_lower);
+            if let Some(p) = process_name {
+                title_match && w.process_name.to_lowercase().contains(&p.to_lowercase())
+            } else {
+                title_match
+            }
+        }) {
             list.remove(pos);
             Ok(true)
         } else {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Sparkles, X, ArrowRight, Mic } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
@@ -14,26 +14,43 @@ export const ProactiveHintBanner: React.FC = () => {
   const [hint, setHint] = useState<ProactiveHint | null>(null);
   const [wakeBanner, setWakeBanner] = useState<WakeWordEvent | null>(null);
 
+  const activeTabRef = useRef(activeTab);
+  const setActiveTabRef = useRef(setActiveTab);
+  const showToastRef = useRef(showToast);
+  activeTabRef.current = activeTab;
+  setActiveTabRef.current = setActiveTab;
+  showToastRef.current = showToast;
+
   useEffect(() => {
+    let cancelled = false;
     let unsubHint: (() => void) | undefined;
     let unsubWake: (() => void) | undefined;
+    let hintTimer: ReturnType<typeof setTimeout> | undefined;
+    let wakeTimer: ReturnType<typeof setTimeout> | undefined;
 
     onProactiveHint((h) => {
+      if (cancelled) return;
       setHint(h);
-      setTimeout(() => {
+      if (hintTimer) clearTimeout(hintTimer);
+      hintTimer = setTimeout(() => {
         setHint((prev) => (prev?.id === h.id ? null : prev));
       }, 15000);
     }).then((u) => {
-      unsubHint = u;
+      if (cancelled) {
+        u();
+      } else {
+        unsubHint = u;
+      }
     });
 
     onWakeWord((evt) => {
+      if (cancelled) return;
       setWakeBanner(evt);
-      setActiveTab('chat');
-      if (activeTab === 'browser') {
+      setActiveTabRef.current('chat');
+      if (activeTabRef.current === 'browser') {
         browserController.hide();
       }
-      showToast(
+      showToastRef.current(
         evt.trailingCommand
           ? `Wake Word "Joren": ${evt.trailingCommand}`
           : 'Wake Word "Joren" detected — ready!',
@@ -42,18 +59,26 @@ export const ProactiveHintBanner: React.FC = () => {
       window.dispatchEvent(
         new CustomEvent('joren-wake-word-activated', { detail: evt })
       );
-      setTimeout(() => {
+      if (wakeTimer) clearTimeout(wakeTimer);
+      wakeTimer = setTimeout(() => {
         setWakeBanner((prev) => (prev?.timestamp === evt.timestamp ? null : prev));
       }, 5000);
     }).then((u) => {
-      unsubWake = u;
+      if (cancelled) {
+        u();
+      } else {
+        unsubWake = u;
+      }
     });
 
     return () => {
+      cancelled = true;
+      if (hintTimer) clearTimeout(hintTimer);
+      if (wakeTimer) clearTimeout(wakeTimer);
       unsubHint?.();
       unsubWake?.();
     };
-  }, [activeTab, setActiveTab, showToast]);
+  }, []);
 
   const handleAcceptHint = () => {
     if (!hint) return;

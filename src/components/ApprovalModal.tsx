@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ShieldAlert, CheckCircle, XCircle, Clock, ChevronRight, Terminal } from 'lucide-react';
 import {
   listPendingApprovals,
@@ -15,18 +15,17 @@ export const ApprovalModal: React.FC = () => {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [resolving, setResolving] = useState(false);
   const [timeLeftSec, setTimeLeftSec] = useState<number | null>(null);
+  const expiredFetchedIdRef = useRef<string | null>(null);
 
   const fetchApprovals = useCallback(async () => {
     try {
       const approvals = await listPendingApprovals();
       setPendingApprovals(approvals);
-      if (currentIndex >= approvals.length && approvals.length > 0) {
-        setCurrentIndex(0);
-      }
+      setCurrentIndex((prev) => (approvals.length === 0 || prev >= approvals.length ? 0 : prev));
     } catch (err) {
       console.error('Failed to list pending approvals:', err);
     }
-  }, [currentIndex]);
+  }, []);
 
   useEffect(() => {
     fetchApprovals();
@@ -60,7 +59,8 @@ export const ApprovalModal: React.FC = () => {
       const remainingMs = activeApproval.expires_at_ms - Date.now();
       const sec = Math.max(0, Math.floor(remainingMs / 1000));
       setTimeLeftSec(sec);
-      if (sec === 0) {
+      if (sec === 0 && expiredFetchedIdRef.current !== activeApproval.approval_id) {
+        expiredFetchedIdRef.current = activeApproval.approval_id;
         fetchApprovals();
       }
     };
@@ -68,7 +68,7 @@ export const ApprovalModal: React.FC = () => {
     updateTimer();
     const timer = setInterval(updateTimer, 1000);
     return () => clearInterval(timer);
-  }, [activeApproval, fetchApprovals]);
+  }, [activeApproval?.approval_id, activeApproval?.expires_at_ms, fetchApprovals]);
 
   const handleResolve = async (decisionType: 'approve' | 'deny') => {
     if (!activeApproval || resolving) return;
@@ -95,14 +95,14 @@ export const ApprovalModal: React.FC = () => {
 
   const getRiskBadge = (level: RiskLevel) => {
     switch (level) {
-      case 'critical':
+      case 'CRITICAL':
         return <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-500/20 text-rose-400 border border-rose-500/40">CRITICAL RISK</span>;
-      case 'high':
+      case 'HIGH':
         return <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-400 border border-amber-500/40">HIGH RISK</span>;
-      case 'medium':
+      case 'MEDIUM':
         return <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-yellow-500/20 text-yellow-400 border border-yellow-500/40">MEDIUM RISK</span>;
-      case 'low':
-      case 'safe':
+      case 'LOW':
+      case 'SAFE':
       default:
         return <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/20 text-cyan-400 border border-cyan-500/40">LOW RISK</span>;
     }

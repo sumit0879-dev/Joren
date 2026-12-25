@@ -54,9 +54,7 @@ export const isJoren = () => {
     typeof window !== 'undefined' &&
     ('__JOREN__' in window ||
       '__TAURI_INTERNALS__' in window ||
-      window.location.protocol === 'joren:' ||
-      window.location.protocol === 'http:' ||
-      window.location.protocol === 'https:')
+      window.location.protocol === 'joren:')
   );
 };
 
@@ -84,11 +82,12 @@ export async function invoke<T = any>(
 
       if (!res.ok) {
         let errDetail = '';
+        const rawText = await res.text();
         try {
-          const errJson = await res.json();
+          const errJson = JSON.parse(rawText);
           errDetail = errJson.error || JSON.stringify(errJson);
         } catch {
-          errDetail = await res.text();
+          errDetail = rawText;
         }
         throw new Error(`Command '${cmd}' failed (${res.status}): ${errDetail || res.statusText}`);
       }
@@ -271,28 +270,25 @@ export async function getAllSettings(): Promise<Record<string, string>> {
 }
 
 export async function saveSetting(key: string, value: string): Promise<void> {
+  if (!isTauri()) {
+    const current = getStoredJson<Record<string, string>>('joren_settings', {});
+    current[key] = value;
+    setStoredJson('joren_settings', current);
+    return;
+  }
+  await invoke('save_setting', { key, value });
   const current = getStoredJson<Record<string, string>>('joren_settings', {});
   current[key] = value;
   setStoredJson('joren_settings', current);
-
-  if (isTauri()) {
-    try {
-      await invoke('save_setting', { key, value });
-    } catch (e) {
-      console.warn('save_setting invoke failed:', e);
-    }
-  }
 }
 
 export async function syncSettings(settings: Record<string, string>): Promise<void> {
-  setStoredJson('joren_settings', settings);
-  if (isTauri()) {
-    try {
-      await invoke('sync_settings', { settings });
-    } catch (e) {
-      console.warn('sync_settings invoke failed:', e);
-    }
+  if (!isTauri()) {
+    setStoredJson('joren_settings', settings);
+    return;
   }
+  await invoke('sync_settings', { settings });
+  setStoredJson('joren_settings', settings);
 }
 
 // --- Sessions & History ---
@@ -315,47 +311,52 @@ export async function getAllSessions(): Promise<Session[]> {
 }
 
 export async function createSession(sessionId: string, title: string): Promise<void> {
+  if (!isTauri()) {
+    const list = getStoredJson<Session[]>('joren_sessions', []);
+    if (!list.find((s) => s.id === sessionId)) {
+      setStoredJson('joren_sessions', [{ id: sessionId, title }, ...list]);
+    }
+    return;
+  }
+  await invoke('create_session', { sessionId, title });
   const list = getStoredJson<Session[]>('joren_sessions', []);
   if (!list.find((s) => s.id === sessionId)) {
     setStoredJson('joren_sessions', [{ id: sessionId, title }, ...list]);
   }
-  if (isTauri()) {
-    try {
-      await invoke('create_session', { sessionId, title });
-    } catch (e) {
-      console.warn('create_session invoke error:', e);
-    }
-  }
 }
 
 export async function renameSession(sessionId: string, newTitle: string): Promise<void> {
+  if (!isTauri()) {
+    const list = getStoredJson<Session[]>('joren_sessions', []);
+    setStoredJson(
+      'joren_sessions',
+      list.map((s) => (s.id === sessionId ? { ...s, title: newTitle } : s))
+    );
+    return;
+  }
+  await invoke('rename_session', { sessionId, newTitle });
   const list = getStoredJson<Session[]>('joren_sessions', []);
   setStoredJson(
     'joren_sessions',
     list.map((s) => (s.id === sessionId ? { ...s, title: newTitle } : s))
   );
-  if (isTauri()) {
-    try {
-      await invoke('rename_session', { sessionId, newTitle });
-    } catch (e) {
-      console.warn('rename_session invoke error:', e);
-    }
-  }
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {
+  if (!isTauri()) {
+    const list = getStoredJson<Session[]>('joren_sessions', []);
+    setStoredJson(
+      'joren_sessions',
+      list.filter((s) => s.id !== sessionId)
+    );
+    return;
+  }
+  await invoke('delete_session', { sessionId });
   const list = getStoredJson<Session[]>('joren_sessions', []);
   setStoredJson(
     'joren_sessions',
     list.filter((s) => s.id !== sessionId)
   );
-  if (isTauri()) {
-    try {
-      await invoke('delete_session', { sessionId });
-    } catch (e) {
-      console.warn('delete_session invoke error:', e);
-    }
-  }
 }
 
 export async function getSessionMessages(sessionId: string): Promise<Message[]> {
@@ -601,21 +602,21 @@ export async function getPersonalNotes(): Promise<Note[]> {
 }
 
 export async function savePersonalNote(content: string): Promise<void> {
-  setStoredJson('joren_notes', [{ id: '1', content }]);
-  if (isTauri()) {
-    try {
-      await invoke('save_personal_note', { content });
-    } catch {}
+  if (!isTauri()) {
+    setStoredJson('joren_notes', [{ id: '1', content }]);
+    return;
   }
+  await invoke('save_personal_note', { content });
+  setStoredJson('joren_notes', [{ id: '1', content }]);
 }
 
 export async function deletePersonalNote(noteId: string): Promise<void> {
-  setStoredJson('joren_notes', []);
-  if (isTauri()) {
-    try {
-      await invoke('delete_personal_note', { noteId });
-    } catch {}
+  if (!isTauri()) {
+    setStoredJson('joren_notes', []);
+    return;
   }
+  await invoke('delete_personal_note', { noteId });
+  setStoredJson('joren_notes', []);
 }
 
 // --- Custom Apps ---
@@ -635,27 +636,33 @@ export async function getCustomApps(): Promise<CustomApp[]> {
 }
 
 export async function addCustomApp(name: string, path: string, keywords: string): Promise<void> {
+  if (!isTauri()) {
+    const current = getStoredJson<CustomApp[]>('joren_custom_apps', []);
+    current.push({ id: Date.now(), name, path, keywords });
+    setStoredJson('joren_custom_apps', current);
+    return;
+  }
+  await invoke('add_custom_app', { name, path, keywords });
   const current = getStoredJson<CustomApp[]>('joren_custom_apps', []);
   current.push({ id: Date.now(), name, path, keywords });
   setStoredJson('joren_custom_apps', current);
-  if (isTauri()) {
-    try {
-      await invoke('add_custom_app', { name, path, keywords });
-    } catch {}
-  }
 }
 
 export async function deleteCustomApp(appId: number): Promise<void> {
+  if (!isTauri()) {
+    const current = getStoredJson<CustomApp[]>('joren_custom_apps', []);
+    setStoredJson(
+      'joren_custom_apps',
+      current.filter((a) => a.id !== appId)
+    );
+    return;
+  }
+  await invoke('delete_custom_app', { appId });
   const current = getStoredJson<CustomApp[]>('joren_custom_apps', []);
   setStoredJson(
     'joren_custom_apps',
     current.filter((a) => a.id !== appId)
   );
-  if (isTauri()) {
-    try {
-      await invoke('delete_custom_app', { appId });
-    } catch {}
-  }
 }
 
 export async function launchApp(path: string): Promise<void> {
@@ -779,13 +786,14 @@ export async function getMemories(): Promise<MemoryChunk[]> {
 }
 
 export async function deleteMemory(source: string): Promise<void> {
-  const current = getStoredJson<MemoryChunk[]>('edith_memory', []);
-  setStoredJson('edith_memory', current.filter((c) => c.source !== source));
-  if (isTauri()) {
-    try {
-      await invoke('delete_memory_cmd', { source });
-    } catch {}
+  if (!isTauri()) {
+    const current = getStoredJson<MemoryChunk[]>('joren_memory', []);
+    setStoredJson('joren_memory', current.filter((c) => c.source !== source));
+    return;
   }
+  await invoke('delete_memory_cmd', { source });
+  const current = getStoredJson<MemoryChunk[]>('joren_memory', []);
+  setStoredJson('joren_memory', current.filter((c) => c.source !== source));
 }
 
 // --- Custom Providers & Models Fetching ---
@@ -800,7 +808,9 @@ export async function fetchCustomModels(baseUrl: string, apiKey?: string): Promi
       const headers: Record<string, string> = {};
 
       if (isGemini) {
-        url = trimmedKey ? `https://generativelanguage.googleapis.com/v1beta/models?key=${trimmedKey}` : 'https://generativelanguage.googleapis.com/v1beta/models';
+        url = trimmedKey
+          ? `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(trimmedKey)}`
+          : 'https://generativelanguage.googleapis.com/v1beta/models';
       } else {
         if (!url.endsWith('/models')) {
           url = url + '/models';

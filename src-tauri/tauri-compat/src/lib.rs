@@ -59,16 +59,32 @@ pub trait Manager {
 
 type EventCallback = Box<dyn Fn(&str, &str) + Send + Sync>;
 
+struct StateStore {
+    active: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    /// Replaced state values are kept alive here for the lifetime of `AppHandle`
+    /// so previously returned `State<'_, T>` references remain valid.
+    retired: Vec<Box<dyn Any + Send + Sync>>,
+}
+
+impl Default for StateStore {
+    fn default() -> Self {
+        Self {
+            active: HashMap::new(),
+            retired: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppHandle {
-    states: Arc<RwLock<HashMap<TypeId, Box<dyn Any + Send + Sync>>>>,
+    states: Arc<RwLock<StateStore>>,
     event_dispatcher: Arc<RwLock<Option<EventCallback>>>,
 }
 
 impl Default for AppHandle {
     fn default() -> Self {
         Self {
-            states: Arc::new(RwLock::new(HashMap::new())),
+            states: Arc::new(RwLock::new(StateStore::default())),
             event_dispatcher: Arc::new(RwLock::new(None)),
         }
     }
@@ -85,21 +101,22 @@ impl AppHandle {
     }
 
     pub fn manage<T: 'static + Send + Sync>(&self, state: T) {
-        let mut states = self.states.write().unwrap();
-        states.insert(TypeId::of::<T>(), Box::new(state));
+        let mut store = self.states.write().unwrap();
+        if let Some(old) = store.active.insert(TypeId::of::<T>(), Box::new(state)) {
+            store.retired.push(old);
+        }
     }
 
     pub fn try_state<T: 'static + Send + Sync>(&self) -> Option<State<'_, T>> {
-        let states = self.states.read().unwrap();
-        if let Some(boxed) = states.get(&TypeId::of::<T>()) {
-            let ptr = boxed.as_ref() as *const (dyn Any + Send + Sync);
-            unsafe {
-                let concrete = &*(ptr as *const T);
-                Some(State(concrete))
-            }
-        } else {
-            None
-        }
+        let store = self.states.read().unwrap();
+        let boxed = store.active.get(&TypeId::of::<T>())?;
+        let ptr: *const T = boxed.downcast_ref::<T>()?;
+        // SAFETY: `T` lives inside a heap-allocated `Box` whose address is stable
+        // across `HashMap` resizes. Replacing `T` via `manage` moves the old `Box`
+        // into `store.retired` rather than dropping it, so `ptr` remains valid for
+        // the lifetime of the `Arc` backing `self`. The returned `State<'_, T>`
+        // cannot outlive `&self`.
+        unsafe { Some(State(&*ptr)) }
     }
 
     pub fn state<T: 'static + Send + Sync>(&self) -> State<'_, T> {

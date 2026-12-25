@@ -205,6 +205,7 @@ pub fn migrate_and_init_db(target_db_path: &PathBuf, legacy_candidate_dirs: &[Pa
 
 pub fn init_db_in_memory() -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
@@ -337,6 +338,35 @@ pub fn init_db_in_memory() -> Result<Connection> {
             updated_at INTEGER NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS browser_privacy_allowlist (
+            id TEXT PRIMARY KEY,
+            domain TEXT NOT NULL,
+            profile_id TEXT NOT NULL DEFAULT 'global',
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_privacy_allowlist_domain ON browser_privacy_allowlist(domain);
+
+        CREATE TABLE IF NOT EXISTS browser_privacy_rules (
+            id TEXT PRIMARY KEY,
+            pattern TEXT NOT NULL,
+            rule_type TEXT NOT NULL,
+            action TEXT NOT NULL,
+            category TEXT NOT NULL,
+            profile_id TEXT NOT NULL DEFAULT 'global',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_privacy_rules_profile ON browser_privacy_rules(profile_id);
+
+        CREATE TABLE IF NOT EXISTS browser_privacy_sources (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            version TEXT NOT NULL,
+            rule_count INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS browser_tab_groups (
             id TEXT PRIMARY KEY,
             profile_id TEXT NOT NULL,
@@ -355,6 +385,20 @@ pub fn init_db_in_memory() -> Result<Connection> {
     Ok(conn)
 }
 
+pub fn open_secondary_conn(db_path: &PathBuf) -> Result<Connection> {
+    let conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA cache_size = -64000;
+        PRAGMA temp_store = MEMORY;
+    ",
+    )?;
+    Ok(conn)
+}
+
 pub fn init_db_at(db_path: &PathBuf) -> Result<Connection> {
     // Create the parent directory if it doesn't exist
     if let Some(parent) = db_path.parent() {
@@ -363,25 +407,34 @@ pub fn init_db_at(db_path: &PathBuf) -> Result<Connection> {
         }
     }
 
-    // Task 1.1: Database backup before applying migrations if file exists
-    if db_path.exists() {
+    let existed_non_empty = db_path
+        .metadata()
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
+
+    let conn = Connection::open(&db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+
+    // Task 1.1: WAL-safe atomic SQLite backup before applying migrations if DB exists
+    if existed_non_empty {
         if let Some(parent) = db_path.parent() {
             let backups_dir = parent.join("backups");
             let _ = fs::create_dir_all(&backups_dir);
-            let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+            let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
             let backup_path = backups_dir.join(format!("joren.db.backup.{}.bak", timestamp));
-            match fs::copy(db_path, &backup_path) {
-                Ok(bytes) => {
-                    println!("[BACKUP] Created verified database backup at {:?} ({} bytes)", backup_path, bytes);
+            let backup_str = backup_path.to_string_lossy().to_string();
+            match conn.execute("VACUUM INTO ?1", params![backup_str]) {
+                Ok(_) => {
+                    let bytes = fs::metadata(&backup_path).map(|m| m.len()).unwrap_or(0);
+                    println!("[BACKUP] Created verified SQLite backup at {:?} ({} bytes)", backup_path, bytes);
                 }
                 Err(e) => {
-                    eprintln!("[BACKUP] Warning: failed to create database backup: {}", e);
+                    eprintln!("[BACKUP] Warning: VACUUM INTO backup failed: {}", e);
                 }
             }
         }
     }
 
-    let conn = Connection::open(&db_path)?;
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
@@ -522,6 +575,35 @@ pub fn init_db_at(db_path: &PathBuf) -> Result<Connection> {
             updated_at INTEGER NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS browser_privacy_allowlist (
+            id TEXT PRIMARY KEY,
+            domain TEXT NOT NULL,
+            profile_id TEXT NOT NULL DEFAULT 'global',
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_privacy_allowlist_domain ON browser_privacy_allowlist(domain);
+
+        CREATE TABLE IF NOT EXISTS browser_privacy_rules (
+            id TEXT PRIMARY KEY,
+            pattern TEXT NOT NULL,
+            rule_type TEXT NOT NULL,
+            action TEXT NOT NULL,
+            category TEXT NOT NULL,
+            profile_id TEXT NOT NULL DEFAULT 'global',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_privacy_rules_profile ON browser_privacy_rules(profile_id);
+
+        CREATE TABLE IF NOT EXISTS browser_privacy_sources (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            version TEXT NOT NULL,
+            rule_count INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
         INSERT OR IGNORE INTO browser_privacy_settings (profile_id, enabled, block_ads, block_trackers, send_dnt, send_gpc, created_at, updated_at)
         VALUES ('global', 1, 1, 1, 1, 1, 1700000000000, 1700000000000);
 
@@ -600,26 +682,7 @@ pub fn init_db_at(db_path: &PathBuf) -> Result<Connection> {
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN idempotency_key TEXT;", []);
     }
 
-    // Safe startup deduplication: remove duplicate rows sharing the same idempotency_key
-    // or consecutive identical fallback rows saved within the same turn/timestamp.
-    let _ = conn.execute(
-        "DELETE FROM messages WHERE idempotency_key IS NOT NULL AND id NOT IN (
-            SELECT MIN(id) FROM messages WHERE idempotency_key IS NOT NULL GROUP BY session_id, idempotency_key
-        );",
-        [],
-    );
-    let _ = conn.execute(
-        "DELETE FROM messages WHERE id IN (
-            SELECT m2.id FROM messages m1
-            JOIN messages m2 ON m2.session_id = m1.session_id
-             AND m2.role = m1.role
-             AND m2.text = m1.text
-             AND COALESCE(m2.time, '') = COALESCE(m1.time, '')
-             AND m2.id = (SELECT MIN(m3.id) FROM messages m3 WHERE m3.session_id = m1.session_id AND m3.id > m1.id)
-        );",
-        [],
-    );
-
+    // Non-destructive startup duplicate audit (never delete user messages automatically)
     let _ = conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_idempotency ON messages(session_id, idempotency_key);",
         [],
@@ -747,7 +810,12 @@ pub fn save_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
                 if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
                     let cred_key = format!("custom_provider_key_{}", id);
                     if let Some(api_key) = item.get("apiKey").and_then(|v| v.as_str()) {
-                        if !api_key.is_empty() && api_key != "[PROTECTED_BY_DPAPI]" {
+                        if api_key.is_empty() {
+                            conn.execute(
+                                "DELETE FROM settings WHERE key = ?1",
+                                rusqlite::params![cred_key],
+                            )?;
+                        } else if api_key != "[PROTECTED_BY_DPAPI]" {
                             let protected = crate::security::CredentialVault::protect(api_key)
                                 .map_err(|e| {
                                     rusqlite::Error::ToSqlConversionFailure(Box::new(
@@ -919,10 +987,8 @@ pub fn get_personal_notes(conn: &Connection) -> Result<Vec<Note>> {
 
 pub fn save_personal_note(conn: &Connection, content: &str) -> Result<()> {
     let timestamp = chrono::Local::now().to_rfc3339();
-    // SEC-08 Hardening: Non-destructive deterministic upsert semantics
     conn.execute(
-        "INSERT INTO personal_notes (id, content, timestamp) VALUES (1, ?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET content = excluded.content, timestamp = excluded.timestamp",
+        "INSERT INTO personal_notes (content, timestamp) VALUES (?1, ?2)",
         params![content, timestamp],
     )?;
     Ok(())

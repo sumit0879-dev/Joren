@@ -106,13 +106,35 @@ fn resolve_vision_provider(
     let active_prov = requested_provider
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| settings_map.get("activeProvider").cloned())
+        .or_else(|| {
+            settings_map
+                .get("selectedProvider")
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+        })
+        .or_else(|| {
+            settings_map
+                .get("activeProvider")
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+        })
         .unwrap_or_else(|| "gemini".to_string());
 
     let active_model = requested_model
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| settings_map.get("model").cloned())
+        .or_else(|| {
+            settings_map
+                .get("selectedModel")
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+        })
+        .or_else(|| {
+            settings_map
+                .get("model")
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+        })
         .unwrap_or_else(|| "gemini-2.5-flash".to_string());
 
     let is_vision_capable = active_prov == "gemini"
@@ -145,11 +167,45 @@ fn resolve_vision_provider(
 }
 
 fn scale_coord(val: i32, max_dim: i32, normalized: bool) -> i32 {
+    let safe_max = max_dim.max(1);
     if normalized {
-        ((val.clamp(0, 1000) as f64 / 1000.0) * max_dim.max(1) as f64).round() as i32
+        ((val.clamp(0, 1000) as f64 / 1000.0) * safe_max as f64)
+            .round()
+            .clamp(0.0, (safe_max - 1) as f64) as i32
     } else {
-        val
+        val.clamp(0, safe_max - 1)
     }
+}
+
+fn normalize_hotkey_token(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "control" | "ctrl" | "lctrl" | "rctrl" => "ctrl".to_string(),
+        "alt" | "option" | "lalt" | "ralt" => "alt".to_string(),
+        "shift" | "lshift" | "rshift" => "shift".to_string(),
+        "meta" | "super" | "command" | "cmd" | "win" | "windows" | "lwin" | "rwin" => {
+            "win".to_string()
+        }
+        "delete" | "del" => "del".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn is_blocked_vision_hotkey(keys: &[String]) -> Option<String> {
+    let mut norm: Vec<String> = keys
+        .iter()
+        .map(|k| normalize_hotkey_token(k))
+        .filter(|k| !k.is_empty())
+        .collect();
+    norm.sort();
+    norm.dedup();
+    let has = |t: &str| norm.iter().any(|k| k == t);
+    if has("ctrl") && has("alt") && has("del") {
+        return Some(norm.join("+"));
+    }
+    if has("win") && (has("r") || has("l")) {
+        return Some(norm.join("+"));
+    }
+    None
 }
 
 struct ControlReleaseGuard {
@@ -409,18 +465,10 @@ pub async fn run_vision_task(
             }
             "hotkey" => {
                 if let Some(ref keys) = plan.keys {
-                    let joined = keys
-                        .iter()
-                        .map(|k| k.to_lowercase())
-                        .collect::<Vec<_>>()
-                        .join("+");
-                    if joined.contains("ctrl+alt+del")
-                        || joined.contains("win+r")
-                        || joined.contains("win+l")
-                    {
+                    if let Some(blocked) = is_blocked_vision_hotkey(keys) {
                         return Err(ToolExecutionError::DomainError(format!(
                             "Blocked unsafe hotkey '{}' in autonomous vision loop.",
-                            joined
+                            blocked
                         )));
                     }
                     platform

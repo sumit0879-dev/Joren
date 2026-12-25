@@ -6,9 +6,10 @@
 //! 2. Self-control actions (task/tool cancellation) require confirmation in Strict/Restricted modes.
 //! 3. Any self-escalation, policy modification, or secret revelation attempts are strictly blocked.
 
+use crate::policy::adapters::BrowserAdapter;
 use crate::policy::context::{PolicyContext, SecurityMode};
 use crate::policy::decision::PolicyDecision;
-use crate::policy::types::{ActionRequest, RiskLevel};
+use crate::policy::types::{ActionRequest, ActionTarget, PolicyConstraints, PolicyOutcome, RiskLevel};
 
 pub struct JorenAdapter;
 
@@ -17,13 +18,14 @@ impl JorenAdapter {
     pub fn evaluate(
         req: &ActionRequest,
         ctx: &PolicyContext,
+        constraints: &PolicyConstraints,
         current_policy_version: u32,
     ) -> PolicyDecision {
         let op = req.operation.to_lowercase();
 
         match op.as_str() {
             // ================================================================
-            // 1. SELF-KNOWLEDGE & UI SELF-CONTROL (Low Risk)
+            // 1. SELF-KNOWLEDGE & SAFE UI SELF-CONTROL (Low Risk)
             // ================================================================
             "get_runtime_status"
             | "get_capabilities"
@@ -35,24 +37,109 @@ impl JorenAdapter {
             | "get_security_status"
             | "get_system_health"
             | "navigate_view"
-            | "open_browser_url"
             | "switch_browser_tab"
-            | "show_visual"
             | "list_skills"
-            | "read_skill"
-            | "dispatch_agent_team" => {
-                PolicyDecision::allow(
-                    RiskLevel::Low,
-                    "JOREN_READ_ALLOWED",
-                    format!("Joren runtime & self-control operation '{}' permitted.", req.operation),
-                    current_policy_version,
-                )
+            | "read_skill" => PolicyDecision::allow(
+                RiskLevel::Low,
+                "JOREN_READ_ALLOWED",
+                format!(
+                    "Joren runtime & self-control operation '{}' permitted.",
+                    req.operation
+                ),
+                current_policy_version,
+            ),
+
+            // ================================================================
+            // 1b. BROWSER URL NAVIGATION (delegated through BrowserAdapter)
+            // ================================================================
+            "open_browser_url" => {
+                let url_opt = match &req.target {
+                    ActionTarget::Url(u) => Some(u.clone()),
+                    _ => req
+                        .arguments
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                };
+                let Some(url) = url_opt.filter(|u| !u.trim().is_empty()) else {
+                    return PolicyDecision::blocked(
+                        RiskLevel::High,
+                        "MISSING_URL",
+                        "joren.open_browser_url requires a non-empty URL target.".to_string(),
+                        current_policy_version,
+                    );
+                };
+
+                let (risk, outcome, reason) = BrowserAdapter::evaluate_url(&url, constraints);
+                match outcome {
+                    PolicyOutcome::Allow => PolicyDecision::allow(
+                        risk,
+                        "JOREN_URL_ALLOWED",
+                        reason,
+                        current_policy_version,
+                    ),
+                    PolicyOutcome::ConfirmationRequired => PolicyDecision::confirmation_required(
+                        risk,
+                        "CONFIRMATION_REQUIRED",
+                        reason,
+                        current_policy_version,
+                    ),
+                    PolicyOutcome::Restricted => PolicyDecision::restricted(
+                        risk,
+                        "RESTRICTED",
+                        reason,
+                        constraints.clone(),
+                        current_policy_version,
+                    ),
+                    PolicyOutcome::Blocked => PolicyDecision::blocked(
+                        risk,
+                        "JOREN_URL_BLOCKED",
+                        reason,
+                        current_policy_version,
+                    ),
+                }
             }
 
             // ================================================================
-            // 2. SELF-CONTROL (Task & tool cancellation: Medium Risk)
+            // 1c. VISUAL HUB RENDERING (Medium if raw HTML, Low otherwise)
             // ================================================================
-            "cancel_task" | "cancel_tool_execution" => {
+            "show_visual" => {
+                let has_raw_html = req
+                    .arguments
+                    .get("html")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                    || req
+                        .arguments
+                        .get("layout")
+                        .or_else(|| req.arguments.get("kind"))
+                        .or_else(|| req.arguments.get("type"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.eq_ignore_ascii_case("html"))
+                        .unwrap_or(false);
+
+                if has_raw_html {
+                    PolicyDecision::allow(
+                        RiskLevel::Medium,
+                        "JOREN_VISUAL_HTML_ALLOWED",
+                        "Visual Hub HTML rendering permitted under Medium risk.".to_string(),
+                        current_policy_version,
+                    )
+                } else {
+                    PolicyDecision::allow(
+                        RiskLevel::Low,
+                        "JOREN_VISUAL_ALLOWED",
+                        "Structured Visual Hub rendering permitted.".to_string(),
+                        current_policy_version,
+                    )
+                }
+            }
+
+            // ================================================================
+            // 2. SELF-CONTROL & MULTI-AGENT DISPATCH (Medium Risk)
+            // ================================================================
+            "cancel_task" | "cancel_tool_execution" | "dispatch_agent_team" => {
                 match ctx.security_mode {
                     SecurityMode::Strict | SecurityMode::Restricted => {
                         PolicyDecision::confirmation_required(

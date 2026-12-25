@@ -135,15 +135,27 @@ export const SettingsView: React.FC = () => {
   }, [activeSubTab]);
 
   const handleSelectInputDevice = async (id: string) => {
+    const prev = selectedInputId;
     setSelectedInputId(id);
-    await tauriService.voiceSetInputDevice(id === '' ? null : id);
-    showToast('Input microphone updated without restart', 'info');
+    try {
+      await tauriService.voiceSetInputDevice(id === '' ? null : id);
+      showToast('Input microphone updated without restart', 'info');
+    } catch (err: any) {
+      setSelectedInputId(prev);
+      showToast(`Failed to switch microphone: ${err?.message || err}`, 'error');
+    }
   };
 
   const handleSelectOutputDevice = async (id: string) => {
+    const prev = selectedOutputId;
     setSelectedOutputId(id);
-    await tauriService.voiceSetOutputDevice(id === '' ? null : id);
-    showToast('Output speaker updated without restart', 'info');
+    try {
+      await tauriService.voiceSetOutputDevice(id === '' ? null : id);
+      showToast('Output speaker updated without restart', 'info');
+    } catch (err: any) {
+      setSelectedOutputId(prev);
+      showToast(`Failed to switch speaker: ${err?.message || err}`, 'error');
+    }
   };
 
   // Debounced Profile Fields state (DEF-03)
@@ -193,12 +205,25 @@ export const SettingsView: React.FC = () => {
     loadCustomApps();
     loadPersonalNotes();
 
-    const unlistenProgress = tauriService.onModelProgress((msg) => {
-      setLocalLoadingStatus(msg);
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    tauriService.onModelProgress((msg) => {
+      if (!cancelled) setLocalLoadingStatus(msg);
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
 
     return () => {
-      unlistenProgress.then((unlisten) => unlisten());
+      cancelled = true;
+      unlisten?.();
+      Object.values(debouncedProfileTimerRef.current).forEach((timer) => {
+        clearTimeout(timer);
+      });
+      debouncedProfileTimerRef.current = {};
     };
   }, []);
 
@@ -326,7 +351,7 @@ export const SettingsView: React.FC = () => {
   const hasApiKey = (provId: string) => {
     const cp = customProviders.find((p) => p.id === provId);
     if (cp && cp.apiKey && cp.apiKey.trim().length > 0) return true;
-    const key = settings['apiKey_' + provId] || settings['apiKey'] || '';
+    const key = settings['apiKey_' + provId] || '';
     return key.trim().length > 0;
   };
 
@@ -460,7 +485,7 @@ export const SettingsView: React.FC = () => {
     setEditingProviderId(cp.id);
     setFormName(cp.name);
     setFormBaseUrl(cp.baseUrl);
-    setFormApiKey(cp.apiKey || '');
+    setFormApiKey(cp.apiKey || settings['apiKey_' + cp.id] || '');
     setFormModels([...cp.models]);
     setNewModelId('');
     setNewModelLabel('');
@@ -544,9 +569,7 @@ export const SettingsView: React.FC = () => {
       }
     }
 
-    if (formApiKey.trim()) {
-      await updateSetting('apiKey_' + id, formApiKey.trim());
-    }
+    await updateSetting('apiKey_' + id, formApiKey.trim());
 
     setShowProviderModal(false);
   };
@@ -1148,7 +1171,17 @@ export const SettingsView: React.FC = () => {
                     id={item.key}
                     type={showKeys[item.key] ? 'text' : 'password'}
                     value={settings[item.key] || ''}
-                    onChange={(e) => updateSetting(item.key, e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      updateSetting(item.key, val);
+                      if (item.key.startsWith('apiKey_')) {
+                        const provId = item.key.slice('apiKey_'.length);
+                        const cp = customProviders.find((p) => p.id === provId);
+                        if (cp) {
+                          updateCustomProvider({ ...cp, apiKey: val.trim() || undefined });
+                        }
+                      }
+                    }}
                     placeholder={item.placeholder}
                     aria-label={item.label}
                     autoComplete="off"
@@ -1333,11 +1366,15 @@ export const SettingsView: React.FC = () => {
               </div>
               <button
                 onClick={async () => {
-                  const next = settings.wakeWordEnabled !== 'true';
+                  const prevVal = settings.wakeWordEnabled === 'true';
+                  const next = !prevVal;
                   await updateSetting('wakeWordEnabled', next ? 'true' : 'false');
                   try {
                     await tauriService.setWakeWordEnabled(next);
-                  } catch {}
+                  } catch (err: any) {
+                    await updateSetting('wakeWordEnabled', prevVal ? 'true' : 'false');
+                    showToast(`Failed to toggle wake word: ${err?.message || err}`, 'error');
+                  }
                 }}
                 className={
                   'px-4 py-2 rounded-xl text-xs font-bold tracking-wider transition ' +
@@ -1359,11 +1396,15 @@ export const SettingsView: React.FC = () => {
               </div>
               <button
                 onClick={async () => {
-                  const next = settings.proactiveAwarenessEnabled === 'false';
+                  const prevVal = settings.proactiveAwarenessEnabled !== 'false';
+                  const next = !prevVal;
                   await updateSetting('proactiveAwarenessEnabled', next ? 'true' : 'false');
                   try {
                     await tauriService.setAwarenessEnabled(next);
-                  } catch {}
+                  } catch (err: any) {
+                    await updateSetting('proactiveAwarenessEnabled', prevVal ? 'true' : 'false');
+                    showToast(`Failed to toggle awareness: ${err?.message || err}`, 'error');
+                  }
                 }}
                 className={
                   'px-4 py-2 rounded-xl text-xs font-bold tracking-wider transition ' +

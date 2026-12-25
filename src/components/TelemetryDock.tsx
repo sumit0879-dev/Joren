@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import * as tauriService from '../services/tauri';
 import { eventRouter } from '../events';
@@ -55,14 +55,34 @@ export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose })
     }
   }, []);
 
+  const lastFetchRef = useRef<number>(0);
+  const pendingFetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Event-driven reactive wakeup on runtime, task, voice, and security events (throttled)
+  const scheduleFetchTelemetry = useCallback(() => {
+    const now = Date.now();
+    const minIntervalMs = 1000;
+    const elapsed = now - lastFetchRef.current;
+    if (elapsed >= minIntervalMs) {
+      lastFetchRef.current = now;
+      fetchTelemetry();
+    } else if (!pendingFetchTimerRef.current) {
+      pendingFetchTimerRef.current = setTimeout(() => {
+        pendingFetchTimerRef.current = null;
+        lastFetchRef.current = Date.now();
+        fetchTelemetry();
+      }, minIntervalMs - elapsed);
+    }
+  }, [fetchTelemetry]);
+
   useEffect(() => {
+    lastFetchRef.current = Date.now();
     fetchTelemetry();
 
-    // Event-driven reactive wakeup on runtime, task, voice, and security events
     const unsub = eventRouter.onAny((envelope) => {
       const cat = envelope.payload?.category;
       if (cat === 'runtime' || cat === 'task' || cat === 'security_policy' || cat === 'voice') {
-        fetchTelemetry();
+        scheduleFetchTelemetry();
       }
     });
 
@@ -71,8 +91,12 @@ export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose })
     return () => {
       unsub();
       clearInterval(interval);
+      if (pendingFetchTimerRef.current) {
+        clearTimeout(pendingFetchTimerRef.current);
+        pendingFetchTimerRef.current = null;
+      }
     };
-  }, [fetchTelemetry]);
+  }, [fetchTelemetry, scheduleFetchTelemetry]);
 
   // Derived metrics
   const uptimeSeconds = runtimeStatus?.uptime_seconds ?? 0;
@@ -91,12 +115,13 @@ export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose })
   const activeTaskCount = activeTasks.length || (runtimeStatus?.active_task_count ?? 0);
   const activeExecutionCount = runtimeStatus?.active_execution_count ?? 0;
 
-  const ramPercent =
-    memoryUsageMb && memoryTotalMb && memoryTotalMb > 0
+  const ramPercent: number | null =
+    memoryUsageMb !== null && memoryTotalMb !== null && memoryTotalMb > 0
       ? Math.min(Math.round((memoryUsageMb / memoryTotalMb) * 100), 100)
-      : 24;
+      : null;
 
-  const getGaugeColor = (val: number) => {
+  const getGaugeColor = (val: number | null) => {
+    if (val === null) return 'bg-slate-600 text-slate-400';
     if (val >= 85) return 'bg-rose-500 shadow-red-glow text-rose-400';
     if (val >= 70) return 'bg-amber-400 shadow-amber-glow text-amber-400';
     return 'bg-cyan-400 shadow-cyan-glow-sm text-cyan-400';
@@ -111,12 +136,9 @@ export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose })
     }
   };
 
-  const handlePurgeMemory = () => {
-    if (typeof window !== 'undefined' && (window as any).gc) {
-      (window as any).gc();
-    }
+  const handleRefreshTelemetry = () => {
     fetchTelemetry();
-    showToast('Telemetry refreshed and memory reclaimed.', 'info');
+    showToast('Telemetry refreshed.', 'info');
   };
 
   return (
@@ -180,10 +202,12 @@ export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose })
             <div className="p-2 rounded-xl bg-white/[0.02] border border-white/5 text-xs font-mono space-y-1">
               <div className="flex justify-between items-center text-[10px]">
                 <span className="text-slate-500 uppercase">ACTIVE MODEL</span>
-                <span className="text-slate-400 uppercase">{settings.selectedProvider || 'groq'}</span>
+                <span className="text-slate-400 uppercase">
+                  {settings.aiMode === 'local' ? 'LOCAL' : (settings.selectedProvider || 'groq')}
+                </span>
               </div>
               <div className="text-cyan-300 font-semibold text-[11px] truncate">
-                {settings.selectedModel || 'llama-3.3-70b-versatile'}
+                {settings.aiMode === 'local' ? 'Local LLM' : (settings.selectedModel || 'llama-3.3-70b-versatile')}
               </div>
             </div>
 
@@ -213,18 +237,18 @@ export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose })
               <div className="flex justify-between items-center text-xs font-mono">
                 <span className="text-slate-400 text-[11px]">JS HEAP RESIDENT</span>
                 <span className={`font-bold ${getGaugeColor(ramPercent)}`}>
-                  {ramPercent}%
+                  {ramPercent !== null ? `${ramPercent}%` : 'N/A'}
                 </span>
               </div>
               <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden flex">
                 <div
                   className={`h-full rounded-full transition-all duration-500 ${getGaugeColor(ramPercent)}`}
-                  style={{ width: `${ramPercent}%` }}
+                  style={{ width: `${ramPercent ?? 0}%` }}
                 />
               </div>
               <div className="flex justify-between text-[9px] font-mono text-slate-500 pt-0.5">
-                <span>Used: {memoryUsageMb ? `${memoryUsageMb} MB` : 'Dynamic'}</span>
-                <span>Limit: {memoryTotalMb ? `${memoryTotalMb} MB` : 'V8 Managed'}</span>
+                <span>Used: {memoryUsageMb !== null ? `${memoryUsageMb} MB` : 'N/A'}</span>
+                <span>Limit: {memoryTotalMb !== null ? `${memoryTotalMb} MB` : 'N/A'}</span>
               </div>
             </div>
 
@@ -299,7 +323,7 @@ export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose })
                 </button>
 
                 <button
-                  onClick={handlePurgeMemory}
+                  onClick={handleRefreshTelemetry}
                   className="p-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-white/10 text-[11px] font-mono font-semibold flex items-center justify-center gap-1.5 transition active:scale-95"
                 >
                   <RefreshCw className="w-3 h-3 text-cyan-400" />
@@ -316,7 +340,8 @@ export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose })
         onClick={onClose}
         onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && onClose()}
         role="button"
-        tabIndex={0}
+        tabIndex={isOpen ? -1 : 0}
+        aria-hidden={isOpen}
         aria-label="Expand Telemetry Dock (Ctrl+B)"
         className={`flex flex-col items-center justify-between h-full py-4 w-12 cursor-pointer group outline-none focus-visible:ring-1 focus-visible:ring-cyan-400 transition-opacity duration-200 ${
           !isOpen ? 'opacity-100' : 'opacity-0 pointer-events-none absolute inset-0'
@@ -343,7 +368,7 @@ export const TelemetryDock: React.FC<TelemetryDockProps> = ({ isOpen, onClose })
                   ? 'bg-cyan-400 animate-pulse'
                   : 'bg-emerald-400'
               }`}
-              style={{ height: `${ramPercent}%` }}
+              style={{ height: `${ramPercent ?? 0}%` }}
             />
           </div>
           <span className="text-[8px] font-mono font-bold text-slate-500">M</span>

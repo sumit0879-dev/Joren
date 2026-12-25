@@ -398,20 +398,30 @@ async fn test_12_self_control_cancel_task_foreign_scope_confirmation() {
 async fn test_13_self_control_cancel_tool_execution() {
     let (_, router, _, _, _) = setup_edith_fixture().await;
 
-    // Register an active in-flight tool execution token
+    // Register an active in-flight tool execution token within the caller's scope
+    let mut corr = EventCorrelation::default();
+    corr.conversation_id = Some("session-cancel-test".to_string());
+    corr.turn_id = Some("turn-cancel-test".to_string());
+
     let exec_token = router
         .cancellation()
-        .register_execution("in-flight-exec-999", None, None, None)
+        .register_execution(
+            "in-flight-exec-999",
+            corr.turn_id.as_deref(),
+            None,
+            corr.conversation_id.as_deref(),
+        )
         .await;
     assert!(!exec_token.is_cancelled());
 
-    // Cancel via edith.cancel_tool_execution
-    let req = ToolRequest::simple(
+    // Cancel via edith.cancel_tool_execution from the same scope
+    let req = ToolRequest::new(
         "edith.cancel_tool_execution",
         json!({
             "execution_id": "in-flight-exec-999",
             "reason": "Operator requested stop"
         }),
+        corr,
     );
 
     let result = router.execute(req).await;

@@ -34,7 +34,7 @@ interface AppContextType {
   togglePlugin: (id: string) => Promise<void>;
   refreshPlugins: () => Promise<void>;
   refreshSessions: () => Promise<void>;
-  createSession: (title?: string) => Promise<string>;
+  createSession: (title?: string) => Promise<string | null>;
   deleteSession: (id: string) => Promise<void>;
   renameSession: (id: string, newTitle: string) => Promise<void>;
   toasts: Toast[];
@@ -86,6 +86,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isStandbyMode, setIsStandbyMode] = useState(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const recordingTokenRef = useRef<number>(0);
   const ttsAbortControllerRef = useRef<AbortController | null>(null);
 
   const toggleTelemetry = useCallback(() => {
@@ -318,7 +319,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  const createSession = async (title?: string) => {
+  const createSession = async (title?: string): Promise<string | null> => {
     await stopSpeaking();
     const newId = 'session_' + Date.now();
     const sessionTitle = title || ('Chat ' + (sessions.length + 1));
@@ -329,7 +330,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return newId;
     } catch (e: any) {
       showToast('Failed to create session: ' + (e.message || e), 'error');
-      return newId;
+      return null;
     }
   };
 
@@ -337,11 +338,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await stopSpeaking();
     try {
       await tauriService.deleteSession(id);
-      const remaining = sessions.filter((s) => s.id !== id);
-      setSessions(remaining);
-      if (activeSessionId === id) {
-        setActiveSessionId(remaining.length > 0 ? remaining[0].id : null);
-      }
+      let nextActive: string | null = null;
+      setSessions((prev) => {
+        const remaining = prev.filter((s) => s.id !== id);
+        nextActive = remaining.length > 0 ? remaining[0].id : null;
+        return remaining;
+      });
+      setActiveSessionId((prevActive) => (prevActive === id ? nextActive : prevActive));
       showToast('Session deleted', 'info');
     } catch (e: any) {
       showToast('Failed to delete session: ' + (e.message || e), 'error');
@@ -395,7 +398,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     try {
       setIsSpeaking(true);
-      await tauriService.ttsSpeak(trimmed, settings.ttsVoice || 'en-US-ChristopherNeural');
+      await tauriService.ttsSpeak(trimmed, settings.ttsVoice || 'hi-IN-SwaraNeural');
     } catch (e: any) {
       if (ttsAbortControllerRef.current === currentController) {
         console.error('TTS error:', e);
@@ -411,6 +414,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Stop active TTS and Speech Recording when switching sessions or application views
   useEffect(() => {
+    recordingTokenRef.current += 1;
     stopSpeaking();
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       try {
@@ -429,6 +433,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const toggleRecording = useCallback((onTranscript: (text: string) => void) => {
     if (isRecording) {
+      recordingTokenRef.current += 1;
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         try {
           mediaRecorderRef.current.stop();
@@ -452,9 +457,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Turn Interruption (Barge-in): Halt active speech output before opening microphone
     stopSpeaking();
 
+    const myToken = ++recordingTokenRef.current;
+
     navigator.mediaDevices
       .getUserMedia({ audio: true })
       .then((stream) => {
+        // Cancellation guard: if cancelled/switched while awaiting permission, stop tracks immediately
+        if (recordingTokenRef.current !== myToken) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         mediaStreamRef.current = stream;
         const mediaRecorder = new MediaRecorder(stream);
         const audioChunks: Blob[] = [];
@@ -466,6 +478,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
 
         mediaRecorder.onstart = () => {
+          if (recordingTokenRef.current !== myToken) {
+            try { mediaRecorder.stop(); } catch {}
+            return;
+          }
           setIsRecording(true);
           showToast('Listening... Speak now', 'info');
         };
@@ -473,11 +489,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         mediaRecorder.onstop = async () => {
           setIsRecording(false);
           mediaRecorderRef.current = null;
-          if (mediaStreamRef.current) {
-            mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+          stream.getTracks().forEach((t) => t.stop());
+          if (mediaStreamRef.current === stream) {
             mediaStreamRef.current = null;
           }
 
+          if (recordingTokenRef.current !== myToken) return;
           if (audioChunks.length === 0) return;
 
           try {
@@ -524,6 +541,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         mediaRecorder.onerror = (e) => {
           console.error('MediaRecorder error:', e);
+          stream.getTracks().forEach((t) => t.stop());
+          if (mediaStreamRef.current === stream) {
+            mediaStreamRef.current = null;
+          }
+          mediaRecorderRef.current = null;
           setIsRecording(false);
           showToast('Microphone recording error', 'error');
         };
@@ -532,6 +554,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         mediaRecorder.start();
       })
       .catch((err: any) => {
+        if (recordingTokenRef.current !== myToken) return;
         setIsRecording(false);
         console.error('Microphone access failed:', err);
         if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {

@@ -338,7 +338,10 @@ pub async fn plugin_media_player(query: String) -> String {
         .unwrap_or_else(|_| reqwest::Client::new());
     if let Ok(resp) = client.get(&url).send().await {
         if let Ok(html) = resp.text().await {
-            let re = regex::Regex::new(r"watch\?v=([a-zA-Z0-9_-]{11})").unwrap();
+            static YT_VIDEO_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let re = YT_VIDEO_RE.get_or_init(|| {
+                regex::Regex::new(r"watch\?v=([a-zA-Z0-9_-]{11})").unwrap()
+            });
             if let Some(caps) = re.captures(&html) {
                 if let Some(id) = caps.get(1) {
                     let video_url = format!("https://www.youtube.com/watch?v={}", id.as_str());
@@ -382,7 +385,10 @@ pub async fn take_screenshot() -> Result<String, String> {
 
 #[command]
 pub fn plugin_whatsapp(number: &str, message: &str) -> String {
-    let mut num = number.replace(" ", "").replace("+", "").replace("-", "");
+    let mut num: String = number.chars().filter(|c| c.is_ascii_digit()).collect();
+    if num.is_empty() {
+        return "Invalid WhatsApp phone number.".to_string();
+    }
     if num.len() == 10 {
         // Assume India by default if 10 digits
         num = format!("91{}", num);
@@ -390,7 +396,7 @@ pub fn plugin_whatsapp(number: &str, message: &str) -> String {
 
     let url = format!(
         "https://wa.me/{}?text={}",
-        num,
+        urlencoding::encode(&num),
         urlencoding::encode(message)
     );
 
@@ -403,9 +409,14 @@ pub fn plugin_whatsapp(number: &str, message: &str) -> String {
 
 #[command]
 pub fn plugin_gmail(email: &str, message: &str) -> String {
+    let trimmed_email = email.trim();
+    if trimmed_email.is_empty() || trimmed_email.contains('?') || trimmed_email.contains('&') || trimmed_email.contains('\r') || trimmed_email.contains('\n') {
+        return "Invalid email address.".to_string();
+    }
     let url = format!(
-        "mailto:{}?subject=Message from Joren AI&body={}",
-        email,
+        "mailto:{}?subject={}&body={}",
+        urlencoding::encode(trimmed_email),
+        urlencoding::encode("Message from Joren AI"),
         urlencoding::encode(message)
     );
 
@@ -413,5 +424,5 @@ pub fn plugin_gmail(email: &str, message: &str) -> String {
         return format!("Failed to open Mail client: {}", e);
     }
 
-    format!("Opening default Mail client to email {}", email)
+    format!("Opening default Mail client to email {}", trimmed_email)
 }

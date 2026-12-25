@@ -1,6 +1,52 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{watch, RwLock};
+
+const MAX_CANCELLED_SCOPES: usize = 1024;
+
+#[derive(Default)]
+struct BoundedScopeMap {
+    map: HashMap<String, ScopedCancellationToken>,
+    order: VecDeque<String>,
+}
+
+impl BoundedScopeMap {
+    fn get(&self, key: &str) -> Option<&ScopedCancellationToken> {
+        self.map.get(key)
+    }
+
+    fn cancel_and_record(&mut self, key: &str) -> ScopedCancellationToken {
+        if let Some(existing) = self.map.get(key) {
+            existing.cancel();
+            return existing.clone();
+        }
+        while self.map.len() >= MAX_CANCELLED_SCOPES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let token = ScopedCancellationToken::new();
+        token.cancel();
+        self.map.insert(key.to_string(), token.clone());
+        self.order.push_back(key.to_string());
+        token
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.map.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+}
+
+struct ExecutionEntry {
+    token: ScopedCancellationToken,
+    turn_id: Option<String>,
+    task_id: Option<String>,
+    session_id: Option<String>,
+}
 
 /// An asynchronous, lightweight cancellation token.
 #[derive(Clone)]
@@ -51,10 +97,10 @@ impl ScopedCancellationToken {
 /// Authoritative host registry coordinating scoped cancellation across executions, turns, and tasks.
 #[derive(Clone, Default)]
 pub struct CancellationRegistry {
-    executions: Arc<RwLock<HashMap<String, ScopedCancellationToken>>>,
-    turns: Arc<RwLock<HashMap<String, ScopedCancellationToken>>>,
-    tasks: Arc<RwLock<HashMap<String, ScopedCancellationToken>>>,
-    sessions: Arc<RwLock<HashMap<String, ScopedCancellationToken>>>,
+    executions: Arc<RwLock<HashMap<String, ExecutionEntry>>>,
+    turns: Arc<RwLock<BoundedScopeMap>>,
+    tasks: Arc<RwLock<BoundedScopeMap>>,
+    sessions: Arc<RwLock<BoundedScopeMap>>,
 }
 
 impl CancellationRegistry {
@@ -87,19 +133,23 @@ impl CancellationRegistry {
                 }
             }
         }
-        if let Some(t_id) = turn_id {
-            let lock = self.turns.read().await;
-            if let Some(t_token) = lock.get(t_id) {
-                if t_token.is_cancelled() {
-                    parent_already_cancelled = true;
+        if !parent_already_cancelled {
+            if let Some(t_id) = turn_id {
+                let lock = self.turns.read().await;
+                if let Some(t_token) = lock.get(t_id) {
+                    if t_token.is_cancelled() {
+                        parent_already_cancelled = true;
+                    }
                 }
             }
         }
-        if let Some(tsk_id) = task_id {
-            let lock = self.tasks.read().await;
-            if let Some(tsk_token) = lock.get(tsk_id) {
-                if t_token_cancelled(tsk_token) {
-                    parent_already_cancelled = true;
+        if !parent_already_cancelled {
+            if let Some(tsk_id) = task_id {
+                let lock = self.tasks.read().await;
+                if let Some(tsk_token) = lock.get(tsk_id) {
+                    if tsk_token.is_cancelled() {
+                        parent_already_cancelled = true;
+                    }
                 }
             }
         }
@@ -108,9 +158,17 @@ impl CancellationRegistry {
             exec_token.cancel();
         }
 
-        // Store execution token
+        // Store execution token along with parent scope metadata for cascading cancellation & ownership checks
         let mut lock = self.executions.write().await;
-        lock.insert(execution_id.to_string(), exec_token.clone());
+        lock.insert(
+            execution_id.to_string(),
+            ExecutionEntry {
+                token: exec_token.clone(),
+                turn_id: turn_id.map(|s| s.to_string()),
+                task_id: task_id.map(|s| s.to_string()),
+                session_id: session_id.map(|s| s.to_string()),
+            },
+        );
 
         exec_token
     }
@@ -118,48 +176,93 @@ impl CancellationRegistry {
     /// Cancels a specific tool execution without affecting other concurrent tools.
     pub async fn cancel_execution(&self, execution_id: &str) -> bool {
         let lock = self.executions.read().await;
-        if let Some(token) = lock.get(execution_id) {
-            token.cancel();
+        if let Some(entry) = lock.get(execution_id) {
+            entry.token.cancel();
             true
         } else {
             false
         }
     }
 
-    /// Cancels a conversation turn, cascading cancellation to linked tool executions.
+    /// Cancels a conversation turn, cascading cancellation to all linked running tool executions.
     pub async fn cancel_turn(&self, turn_id: &str) -> bool {
-        let mut lock = self.turns.write().await;
-        let token = lock
-            .entry(turn_id.to_string())
-            .or_insert_with(ScopedCancellationToken::new);
-        token.cancel();
+        {
+            let mut lock = self.turns.write().await;
+            lock.cancel_and_record(turn_id);
+        }
+        let lock = self.executions.read().await;
+        for entry in lock.values() {
+            if entry.turn_id.as_deref() == Some(turn_id) {
+                entry.token.cancel();
+            }
+        }
         true
     }
 
-    /// Cancels a background task, cascading cancellation to linked tool executions.
+    /// Cancels a background task, cascading cancellation to all linked running tool executions.
     pub async fn cancel_task(&self, task_id: &str) -> bool {
-        let mut lock = self.tasks.write().await;
-        let token = lock
-            .entry(task_id.to_string())
-            .or_insert_with(ScopedCancellationToken::new);
-        token.cancel();
+        {
+            let mut lock = self.tasks.write().await;
+            lock.cancel_and_record(task_id);
+        }
+        let lock = self.executions.read().await;
+        for entry in lock.values() {
+            if entry.task_id.as_deref() == Some(task_id) {
+                entry.token.cancel();
+            }
+        }
         true
     }
 
-    /// Cancels a session, cascading cancellation to linked tool executions.
+    /// Cancels a session, cascading cancellation to all linked running tool executions.
     pub async fn cancel_session(&self, session_id: &str) -> bool {
-        let mut lock = self.sessions.write().await;
-        let token = lock
-            .entry(session_id.to_string())
-            .or_insert_with(ScopedCancellationToken::new);
-        token.cancel();
+        {
+            let mut lock = self.sessions.write().await;
+            lock.cancel_and_record(session_id);
+        }
+        let lock = self.executions.read().await;
+        for entry in lock.values() {
+            if entry.session_id.as_deref() == Some(session_id) {
+                entry.token.cancel();
+            }
+        }
         true
+    }
+
+    /// Returns `(session_id, turn_id, task_id)` for an active execution if registered.
+    pub async fn execution_scope(
+        &self,
+        execution_id: &str,
+    ) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        let lock = self.executions.read().await;
+        lock.get(execution_id).map(|entry| {
+            (
+                entry.session_id.clone(),
+                entry.turn_id.clone(),
+                entry.task_id.clone(),
+            )
+        })
     }
 
     /// Cleans up completed execution token to prevent memory growth.
     pub async fn cleanup_execution(&self, execution_id: &str) {
         let mut lock = self.executions.write().await;
         lock.remove(execution_id);
+    }
+
+    /// Removes a finished turn cancellation record.
+    pub async fn cleanup_turn(&self, turn_id: &str) {
+        self.turns.write().await.remove(turn_id);
+    }
+
+    /// Removes a finished task cancellation record.
+    pub async fn cleanup_task(&self, task_id: &str) {
+        self.tasks.write().await.remove(task_id);
+    }
+
+    /// Removes a finished session cancellation record.
+    pub async fn cleanup_session(&self, session_id: &str) {
+        self.sessions.write().await.remove(session_id);
     }
 
     /// Returns the number of currently active in-flight executions.
@@ -179,8 +282,4 @@ impl CancellationRegistry {
         let lock = self.executions.read().await;
         lock.contains_key(execution_id)
     }
-}
-
-fn t_token_cancelled(token: &ScopedCancellationToken) -> bool {
-    token.is_cancelled()
 }

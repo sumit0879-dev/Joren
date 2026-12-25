@@ -177,19 +177,44 @@ pub struct CloudSTTAdapter {
     #[allow(dead_code)]
     endpoint_url: String,
     api_key: std::sync::RwLock<Option<String>>,
+    client: reqwest::Client,
 }
 
 impl CloudSTTAdapter {
     pub fn new(provider_id: impl Into<String>, endpoint_url: impl Into<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             provider_id: provider_id.into(),
             endpoint_url: endpoint_url.into(),
             api_key: std::sync::RwLock::new(None),
+            client,
         }
     }
 
     pub fn set_api_key(&self, key: Option<String>) {
-        *self.api_key.write().unwrap() = key;
+        *self.api_key.write().unwrap_or_else(|e| e.into_inner()) = key;
+    }
+}
+
+fn strip_crlf(s: &str) -> String {
+    s.chars().filter(|&c| c != '\r' && c != '\n').collect()
+}
+
+fn sanitize_error_body(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(200)
+        .collect();
+    cleaned.trim().to_string()
+}
+
+async fn wait_stt_cancelled(token: &CancellationToken) {
+    while !token.is_cancelled() {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
 
@@ -213,7 +238,12 @@ impl STTAdapter for CloudSTTAdapter {
                 return Err(VoiceError::EmptyTranscript);
             }
 
-            let key = match self.api_key.read().unwrap().clone() {
+            let key = match self
+                .api_key
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
                 Some(k) if !k.trim().is_empty() => k,
                 _ => {
                     return Err(VoiceError::ProviderUnavailable(format!(
@@ -246,13 +276,14 @@ impl STTAdapter for CloudSTTAdapter {
                 "https://api.groq.com/openai/v1/audio/transcriptions".to_string()
             };
 
-            let model_name = options.model.clone().unwrap_or_else(|| {
+            let raw_model_name = options.model.clone().unwrap_or_else(|| {
                 if self.provider_id == "openai" {
                     "whisper-1".to_string()
                 } else {
                     "whisper-large-v3".to_string()
                 }
             });
+            let model_name = strip_crlf(&raw_model_name);
 
             // Construct multipart/form-data payload with boundary
             let boundary = format!("----WebKitFormBoundary{}", uuid::Uuid::new_v4().simple());
@@ -272,11 +303,18 @@ impl STTAdapter for CloudSTTAdapter {
             body.extend_from_slice(b"\r\n");
 
             // Part 3: language (if provided and not empty)
-            if !options.language.trim().is_empty() {
-                let lang = options.language.split('-').next().unwrap_or(&options.language);
+            let lang_clean = strip_crlf(
+                options
+                    .language
+                    .split('-')
+                    .next()
+                    .unwrap_or(&options.language)
+                    .trim(),
+            );
+            if !lang_clean.is_empty() {
                 body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
                 body.extend_from_slice(b"Content-Disposition: form-data; name=\"language\"\r\n\r\n");
-                body.extend_from_slice(lang.as_bytes());
+                body.extend_from_slice(lang_clean.as_bytes());
                 body.extend_from_slice(b"\r\n");
             }
 
@@ -288,29 +326,42 @@ impl STTAdapter for CloudSTTAdapter {
             // End boundary
             body.extend_from_slice(format!("--{}--\r\n", boundary).as_bytes());
 
-            let client = reqwest::Client::new();
-            let res = client
+            let req_fut = self
+                .client
                 .post(&endpoint)
                 .header("Authorization", format!("Bearer {}", key))
                 .header("Content-Type", format!("multipart/form-data; boundary={}", boundary))
                 .body(body)
-                .send()
-                .await
-                .map_err(|e| VoiceError::STTUnavailable(e.to_string()))?;
+                .send();
+
+            let res = tokio::select! {
+                _ = wait_stt_cancelled(cancellation) => {
+                    return Err(VoiceError::Cancelled("Cloud STT cancelled during request".to_string()));
+                }
+                r = req_fut => r.map_err(|e| VoiceError::STTUnavailable(e.to_string()))?,
+            };
 
             if !res.status().is_success() {
                 let status = res.status();
-                let err_text = res.text().await.unwrap_or_else(|_| "Unknown error".to_string());
+                let err_text = tokio::select! {
+                    _ = wait_stt_cancelled(cancellation) => {
+                        return Err(VoiceError::Cancelled("Cloud STT cancelled".to_string()));
+                    }
+                    t = res.text() => t.unwrap_or_else(|_| "Unknown error".to_string()),
+                };
                 return Err(VoiceError::STTUnavailable(format!(
                     "STT provider returned HTTP {}: {}",
-                    status, err_text
+                    status,
+                    sanitize_error_body(&err_text)
                 )));
             }
 
-            let resp_json: serde_json::Value = res
-                .json()
-                .await
-                .map_err(|e| VoiceError::STTUnavailable(format!("Failed to parse STT response JSON: {}", e)))?;
+            let resp_json: serde_json::Value = tokio::select! {
+                _ = wait_stt_cancelled(cancellation) => {
+                    return Err(VoiceError::Cancelled("Cloud STT cancelled during response read".to_string()));
+                }
+                j = res.json() => j.map_err(|e| VoiceError::STTUnavailable(format!("Failed to parse STT response JSON: {}", e)))?,
+            };
 
             let text = resp_json
                 .get("text")

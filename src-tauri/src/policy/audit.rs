@@ -100,7 +100,111 @@ fn is_sensitive_key(key: &str) -> bool {
     SENSITIVE_KEYS.iter().any(|k| lower.contains(k))
 }
 
-/// Recursively traverses a JSON value and redacts sensitive keys.
+fn is_token_delimiter(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '&' | ',' | ';' | ')' | ']' | '}')
+}
+
+fn redact_after_prefix_loop(
+    input: &str,
+    prefix: &str,
+    case_insensitive: bool,
+    keep_prefix: bool,
+    allow_preceding_alnum: bool,
+    allow_preceding_underscore: bool,
+) -> String {
+    let mut result = String::with_capacity(input.len());
+    let prefix_cmp = if case_insensitive {
+        prefix.to_ascii_lowercase()
+    } else {
+        prefix.to_string()
+    };
+    let lower = if case_insensitive {
+        input.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let haystack = if case_insensitive {
+        lower.as_str()
+    } else {
+        input
+    };
+    let mut cursor = 0usize;
+
+    while cursor < input.len() {
+        let Some(rel_pos) = haystack[cursor..].find(&prefix_cmp) else {
+            result.push_str(&input[cursor..]);
+            break;
+        };
+        let pos = cursor + rel_pos;
+
+        // Boundary check so words like "task-", "risk-", "monkey=" are not false-positived
+        let prev_char = input[..pos].chars().next_back();
+        let boundary_ok = match prev_char {
+            None => true,
+            Some(c) if c == '_' => allow_preceding_underscore,
+            Some(c) if c.is_ascii_alphanumeric() => allow_preceding_alnum,
+            Some(_) => true,
+        };
+
+        let after_prefix = pos + prefix_cmp.len();
+        if !boundary_ok || after_prefix > input.len() || !input.is_char_boundary(pos) || !input.is_char_boundary(after_prefix) {
+            result.push_str(&input[cursor..after_prefix.min(input.len())]);
+            cursor = after_prefix.min(input.len());
+            continue;
+        }
+
+        // Skip already-redacted placeholders
+        if input[after_prefix..].starts_with("[REDACTED]") {
+            let skip_end = after_prefix + "[REDACTED]".len();
+            result.push_str(&input[cursor..skip_end]);
+            cursor = skip_end;
+            continue;
+        }
+
+        let token_end = input[after_prefix..]
+            .find(is_token_delimiter)
+            .map(|p| after_prefix + p)
+            .unwrap_or(input.len());
+
+        result.push_str(&input[cursor..pos]);
+        if keep_prefix {
+            result.push_str(&input[pos..after_prefix]);
+        } else {
+            result.push_str(prefix);
+        }
+        result.push_str("[REDACTED]");
+        cursor = token_end;
+    }
+
+    result
+}
+
+/// Redacts API keys, bearer tokens, and secret query/assignment values from free-form text.
+/// Handles repeated occurrences across the entire string without false-positiving on
+/// common words like "task-", "risk-", or "monkey=".
+pub fn redact_sensitive_text(text: &str) -> String {
+    let mut result = text.to_string();
+
+    // 1. Authorization bearer tokens (keep "Bearer " label, redact the following token)
+    result = redact_after_prefix_loop(&result, "Bearer ", true, true, false, false);
+
+    // 2. Well-known API key prefixes (bounded so e.g. "task-" or "risk-" don't match "sk-")
+    for prefix in ["gsk_", "hf_", "sk-proj-", "sk-ant-", "xai-", "sk-", "AIza", "tvly-"] {
+        result = redact_after_prefix_loop(&result, prefix, false, true, false, false);
+    }
+
+    // 3. Key/value assignments such as api_key=..., token=..., password=...
+    for kv in ["api_key=", "apikey=", "access_token=", "refresh_token=", "token=", "password="] {
+        result = redact_after_prefix_loop(&result, kv, true, true, false, true);
+    }
+
+    // 4. Bare query parameter key=... (disallow preceding alphanumeric/underscore so monkey= is safe)
+    result = redact_after_prefix_loop(&result, "key=", true, true, false, false);
+
+    result
+}
+
+/// Recursively traverses a JSON value and redacts sensitive keys and secret-bearing string values.
 pub fn sanitize_value(val: &serde_json::Value) -> serde_json::Value {
     match val {
         serde_json::Value::Object(map) => {
@@ -121,6 +225,7 @@ pub fn sanitize_value(val: &serde_json::Value) -> serde_json::Value {
             let sanitized_arr: Vec<serde_json::Value> = arr.iter().map(sanitize_value).collect();
             serde_json::Value::Array(sanitized_arr)
         }
+        serde_json::Value::String(s) => serde_json::Value::String(redact_sensitive_text(s)),
         _ => val.clone(),
     }
 }

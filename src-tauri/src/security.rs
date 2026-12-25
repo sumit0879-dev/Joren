@@ -130,10 +130,10 @@ impl CommandPolicy {
                     return Err("cargo requires a subcommand.".to_string());
                 }
                 let sub = &args[0];
-                if sub == "--version" || sub == "-V" || sub == "check" {
+                if sub == "--version" || sub == "-V" {
                     Ok(("medium", false))
-                } else if sub == "build" || sub == "test" || sub == "run" || sub == "clippy" {
-                    Ok(("high", true)) // Mutating / code-executing operations require SEC-02 approval
+                } else if sub == "check" || sub == "build" || sub == "test" || sub == "run" || sub == "clippy" {
+                    Ok(("high", true)) // Mutating / build.rs-executing operations require SEC-02 approval
                 } else {
                     Err(format!("cargo subcommand '{}' is restricted.", sub))
                 }
@@ -168,16 +168,31 @@ impl CommandPolicy {
                 if args.is_empty() {
                     return Err("git requires a subcommand.".to_string());
                 }
+                // Reject dangerous git configuration / execution override flags
+                for arg in args {
+                    if arg == "-c"
+                        || arg.starts_with("-c=")
+                        || arg == "--exec-path"
+                        || arg.starts_with("--exec-path=")
+                        || arg == "--ext-diff"
+                        || arg == "--config-env"
+                        || arg.starts_with("--config-env=")
+                        || arg == "-C"
+                        || arg.starts_with("-C")
+                    {
+                        return Err(format!(
+                            "Security Policy Violation: git flag '{}' is prohibited.",
+                            arg
+                        ));
+                    }
+                }
                 let sub = &args[0];
-                if sub == "status" || sub == "diff" || sub == "branch" || sub == "--version" {
-                    Ok(("medium", false))
-                } else if sub == "log" {
+                if sub == "status" || sub == "diff" || sub == "branch" || sub == "--version" || sub == "log" {
                     Ok(("medium", false))
                 } else {
                     Ok(("high", true)) // Mutating git operations require SEC-02 approval
                 }
             }
-            "dir" => Ok(("low", false)),
             _ => Err(format!(
                 "Program '{}' is not in the approved execution policy catalog.",
                 program
@@ -416,12 +431,15 @@ impl ProposalEngine {
             ));
         }
 
-        // Atomically transition status to Consumed before dispatching
+        // Atomically transition status to Consumed and release store lock before executing
         proposal.status = ProposalStatus::Consumed;
-
-        // Execute stored immutable command
+        let program = proposal.program.clone();
+        let args = proposal.args.clone();
         let dir = PathBuf::from(&proposal.working_dir);
-        CommandPolicy::execute(&proposal.program, &proposal.args, Some(&dir))
+        drop(store);
+
+        // Execute stored immutable command without holding global proposal lock
+        CommandPolicy::execute(&program, &args, Some(&dir))
     }
 }
 

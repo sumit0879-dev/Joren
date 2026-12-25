@@ -25,15 +25,25 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+const PENDING_APPROVAL_TTL_MS: u64 = 300_000;
+const MAX_HISTORY_MESSAGES: usize = 60;
+
+async fn wait_for_cancel(token: &CancellationToken) {
+    while !token.is_cancelled() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 #[derive(Clone)]
 struct PendingToolContinuation {
     session_id: String,
     turn_id: TurnId,
-    stream_id: StreamId,
     call: crate::ai::ToolCall,
+    unanswered_calls: Vec<(String, String)>,
     loop_messages: Vec<ChatMessage>,
     model_selection: ModelSelection,
     credentials: Option<String>,
+    created_at_ms: u64,
 }
 
 /// Central conversational runtime coordinating turns, context assembly, and streaming execution.
@@ -96,6 +106,12 @@ impl ConversationCore {
         self.registry.clone()
     }
 
+    async fn prune_expired_approvals(&self) {
+        let cutoff = now_ms().saturating_sub(PENDING_APPROVAL_TTL_MS);
+        let mut pa = self.pending_approvals.write().await;
+        pa.retain(|_, cont| cont.created_at_ms >= cutoff);
+    }
+
     /// Registers a new conversational turn, generates an authoritative TurnId,
     /// persists the user prompt, and prepares the turn state machine.
     pub async fn submit_turn(
@@ -147,14 +163,19 @@ impl ConversationCore {
                 .map_err(|e| ConversationError::Internal(e.to_string()))?;
             let timestamp = current_timestamp_str();
             let user_key = format!("turn_{}_user", req.client_turn_id.as_deref().unwrap_or(turn_id.as_str()));
-            let _ = crate::db::save_session_message_idempotent(
+            if let Err(e) = crate::db::save_session_message_idempotent(
                 &conn,
                 &req.session_id,
                 "user",
                 &trimmed_msg,
                 &timestamp,
                 Some(&user_key),
-            );
+            ) {
+                eprintln!(
+                    "[ConversationCore] Failed to persist user message for session '{}': {}",
+                    req.session_id, e
+                );
+            }
         }
 
         {
@@ -211,14 +232,16 @@ impl ConversationCore {
             )
         };
 
-        // Load conversation history from SQLite if available
+        // Load bounded conversation history from SQLite if available
         let history_messages = if let Some(ref db_conn) = self.db_conn {
             let conn = db_conn
                 .lock()
                 .map_err(|e| ConversationError::Internal(e.to_string()))?;
             let db_msgs = crate::db::get_session_messages(&conn, &session_id).unwrap_or_default();
+            let start = db_msgs.len().saturating_sub(MAX_HISTORY_MESSAGES);
             db_msgs
                 .into_iter()
+                .skip(start)
                 .map(|m| ChatMessage {
                     role: m.role,
                     content: m.text,
@@ -330,46 +353,61 @@ impl ConversationCore {
                 let correlation_clone = correlation.clone();
                 let token_clone = cancellation_token.clone();
                 let seq_clone = seq.clone();
-                let accumulated = Arc::new(std::sync::Mutex::new(String::new()));
-                let acc_clone = accumulated.clone();
 
-                let stream_future = streamer
-                    .stream(
-                        &req,
-                        &credentials,
-                        Box::new(move |chunk| {
-                            if token_clone.is_cancelled() {
-                                return;
-                            }
-                            if !chunk.text.is_empty() {
-                                if let Ok(mut text) = acc_clone.lock() {
-                                    text.push_str(&chunk.text);
-                                }
-                                let n = seq_clone
-                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                                    + 1;
-                                let _ = emitter_clone.emit_stream_chunk(
-                                    &correlation_clone,
-                                    chunk.text,
-                                    n,
-                                    false,
-                                );
-                            }
-                        }),
-                    );
+                let stream_future = streamer.stream(
+                    &req,
+                    &credentials,
+                    Box::new(move |chunk| {
+                        if token_clone.is_cancelled() {
+                            return;
+                        }
+                        if !chunk.text.is_empty() {
+                            let n = seq_clone
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                + 1;
+                            let _ = emitter_clone.emit_stream_chunk(
+                                &correlation_clone,
+                                chunk.text,
+                                n,
+                                false,
+                            );
+                        }
+                    }),
+                );
 
-                let stream_res = match tokio::time::timeout(std::time::Duration::from_secs(60), stream_future).await {
-                    Ok(res) => res,
-                    Err(_) => {
-                        let err_str = "Generation request timed out after 60 seconds".to_string();
-                        let _ = self
-                            .emitter
-                            .emit_stream_failed(&correlation, &err_str, None);
+                let stream_res = tokio::select! {
+                    _ = wait_for_cancel(&cancellation_token) => {
                         let mut turn = turn_arc.write().await;
-                        turn.status = TurnStatus::Failed;
-                        turn.completed_at_ms = Some(now_ms());
-                        turn.error = Some(err_str.clone());
-                        return Err(ConversationError::Timeout(err_str));
+                        if turn.status != TurnStatus::Cancelled {
+                            turn.status = TurnStatus::Cancelled;
+                            turn.completed_at_ms = Some(now_ms());
+                            turn.error = Some("Turn cancelled by operator".to_string());
+                            let _ = self.emitter.emit_stream_cancelled(
+                                &correlation,
+                                Some("Turn cancelled by operator".to_string()),
+                            );
+                        }
+                        return Err(ConversationError::Cancellation(
+                            "Turn cancelled by operator".to_string(),
+                        ));
+                    }
+                    res = tokio::time::timeout(std::time::Duration::from_secs(60), stream_future) => {
+                        match res {
+                            Ok(inner) => inner,
+                            Err(_) => {
+                                let err_str = "Generation request timed out after 60 seconds".to_string();
+                                let _ = self
+                                    .emitter
+                                    .emit_stream_failed(&correlation, &err_str, None);
+                                let mut turn = turn_arc.write().await;
+                                if turn.status != TurnStatus::Cancelled {
+                                    turn.status = TurnStatus::Failed;
+                                    turn.completed_at_ms = Some(now_ms());
+                                    turn.error = Some(err_str.clone());
+                                }
+                                return Err(ConversationError::Timeout(err_str));
+                            }
+                        }
                     }
                 };
 
@@ -397,30 +435,51 @@ impl ConversationCore {
                             .emitter
                             .emit_stream_failed(&correlation, &err_str, None);
                         let mut turn = turn_arc.write().await;
-                        turn.status = TurnStatus::Failed;
-                        turn.completed_at_ms = Some(now_ms());
-                        turn.error = Some(err_str);
+                        if turn.status != TurnStatus::Cancelled {
+                            turn.status = TurnStatus::Failed;
+                            turn.completed_at_ms = Some(now_ms());
+                            turn.error = Some(err_str);
+                        }
                         return Err(ConversationError::from(e));
                     }
                 }
             } else if let Some(gen) = adapter.as_text_generation() {
-                let gen_res = match tokio::time::timeout(
-                    std::time::Duration::from_secs(60),
-                    gen.generate(&req, &credentials),
-                )
-                .await
-                {
-                    Ok(res) => res,
-                    Err(_) => {
-                        let err_str = "Generation request timed out after 60 seconds".to_string();
-                        let _ = self
-                            .emitter
-                            .emit_stream_failed(&correlation, &err_str, None);
+                let gen_res = tokio::select! {
+                    _ = wait_for_cancel(&cancellation_token) => {
                         let mut turn = turn_arc.write().await;
-                        turn.status = TurnStatus::Failed;
-                        turn.completed_at_ms = Some(now_ms());
-                        turn.error = Some(err_str.clone());
-                        return Err(ConversationError::Timeout(err_str));
+                        if turn.status != TurnStatus::Cancelled {
+                            turn.status = TurnStatus::Cancelled;
+                            turn.completed_at_ms = Some(now_ms());
+                            turn.error = Some("Turn cancelled by operator".to_string());
+                            let _ = self.emitter.emit_stream_cancelled(
+                                &correlation,
+                                Some("Turn cancelled by operator".to_string()),
+                            );
+                        }
+                        return Err(ConversationError::Cancellation(
+                            "Turn cancelled by operator".to_string(),
+                        ));
+                    }
+                    res = tokio::time::timeout(
+                        std::time::Duration::from_secs(60),
+                        gen.generate(&req, &credentials),
+                    ) => {
+                        match res {
+                            Ok(inner) => inner,
+                            Err(_) => {
+                                let err_str = "Generation request timed out after 60 seconds".to_string();
+                                let _ = self
+                                    .emitter
+                                    .emit_stream_failed(&correlation, &err_str, None);
+                                let mut turn = turn_arc.write().await;
+                                if turn.status != TurnStatus::Cancelled {
+                                    turn.status = TurnStatus::Failed;
+                                    turn.completed_at_ms = Some(now_ms());
+                                    turn.error = Some(err_str.clone());
+                                }
+                                return Err(ConversationError::Timeout(err_str));
+                            }
+                        }
                     }
                 };
 
@@ -454,9 +513,11 @@ impl ConversationCore {
                             .emitter
                             .emit_stream_failed(&correlation, &err_str, None);
                         let mut turn = turn_arc.write().await;
-                        turn.status = TurnStatus::Failed;
-                        turn.completed_at_ms = Some(now_ms());
-                        turn.error = Some(err_str);
+                        if turn.status != TurnStatus::Cancelled {
+                            turn.status = TurnStatus::Failed;
+                            turn.completed_at_ms = Some(now_ms());
+                            turn.error = Some(err_str);
+                        }
                         return Err(ConversationError::from(e));
                     }
                 }
@@ -485,8 +546,14 @@ impl ConversationCore {
                     ));
 
                     // Execute each requested tool through the Universal Tool Runtime
-                    let mut approval_required_info: Option<(String, String, Option<String>, crate::ai::ToolCall)> = None;
-                    for call in tool_calls {
+                    let mut approval_required_info: Option<(
+                        String,
+                        String,
+                        Option<String>,
+                        crate::ai::ToolCall,
+                        Vec<(String, String)>,
+                    )> = None;
+                    for (call_idx, call) in tool_calls.iter().enumerate() {
                         if cancellation_token.is_cancelled() {
                             break;
                         }
@@ -512,11 +579,17 @@ impl ConversationCore {
                                 .to_string()
                             }
                             ToolStatus::ApprovalRequired => {
+                                let remaining: Vec<(String, String)> = tool_calls
+                                    .iter()
+                                    .skip(call_idx + 1)
+                                    .map(|c| (c.id.clone(), c.name.clone()))
+                                    .collect();
                                 approval_required_info = Some((
                                     call.name.clone(),
                                     tool_result.approval_id.clone().unwrap_or_default(),
                                     tool_result.error.clone(),
                                     call.clone(),
+                                    remaining,
                                 ));
                                 json!({
                                     "status": "approval_required",
@@ -544,7 +617,8 @@ impl ConversationCore {
 
                         if approval_required_info.is_some() {
                             // Do not push unresolved approval placeholder into pending continuation messages;
-                            // resume_after_approval will push the real execution result.
+                            // resume_after_approval will push the real execution result plus skipped markers
+                            // for any sibling parallel tool calls.
                             break;
                         }
 
@@ -555,7 +629,10 @@ impl ConversationCore {
                         ));
                     }
 
-                    if let Some((tool_name, approval_id, reason, pending_call)) = approval_required_info {
+                    if let Some((tool_name, approval_id, reason, pending_call, unanswered_calls)) =
+                        approval_required_info
+                    {
+                        self.prune_expired_approvals().await;
                         // Store suspended continuation so ApprovalModal Approve can execute & finish turn
                         if !approval_id.is_empty() {
                             let mut pa = self.pending_approvals.write().await;
@@ -564,11 +641,12 @@ impl ConversationCore {
                                 PendingToolContinuation {
                                     session_id: session_id.clone(),
                                     turn_id: turn_id.clone(),
-                                    stream_id: stream_id.clone(),
                                     call: pending_call,
+                                    unanswered_calls,
                                     loop_messages: loop_messages.clone(),
                                     model_selection: model_selection.clone(),
                                     credentials: credentials.clone(),
+                                    created_at_ms: now_ms(),
                                 },
                             );
                         }
@@ -598,33 +676,52 @@ impl ConversationCore {
             break;
         }
 
+        // Transition: Streaming -> Completed (never overwrite Cancelled or emit stream_finished after cancel)
+        {
+            let mut turn = turn_arc.write().await;
+            if turn.status == TurnStatus::Cancelled || cancellation_token.is_cancelled() {
+                if turn.status != TurnStatus::Cancelled {
+                    turn.status = TurnStatus::Cancelled;
+                    turn.completed_at_ms = Some(now_ms());
+                    turn.error = Some("Turn cancelled by operator".to_string());
+                    let _ = self.emitter.emit_stream_cancelled(
+                        &correlation,
+                        Some("Turn cancelled by operator".to_string()),
+                    );
+                }
+                return Err(ConversationError::Cancellation(
+                    "Turn cancelled by operator".to_string(),
+                ));
+            }
+            turn.status = TurnStatus::Completed;
+            turn.completed_at_ms = Some(now_ms());
+            turn.final_response = Some(final_text.clone());
+        }
+
         let _ = self.emitter.emit_stream_finished(
             &correlation,
             None,
             Some("stop".to_string()),
         );
 
-        // Transition: Streaming -> Completed
-        {
-            let mut turn = turn_arc.write().await;
-            turn.status = TurnStatus::Completed;
-            turn.completed_at_ms = Some(now_ms());
-            turn.final_response = Some(final_text.clone());
-        }
-
         // Persist assistant response to SQLite
         if let Some(ref db_conn) = self.db_conn {
             if let Ok(conn) = db_conn.lock() {
                 let timestamp = current_timestamp_str();
                 let assistant_key = format!("turn_{}_assistant", turn_id.as_str());
-                let _ = crate::db::save_session_message_idempotent(
+                if let Err(e) = crate::db::save_session_message_idempotent(
                     &conn,
                     &session_id,
                     "assistant",
                     &final_text,
                     &timestamp,
                     Some(&assistant_key),
-                );
+                ) {
+                    eprintln!(
+                        "[ConversationCore] Failed to persist assistant message for session '{}': {}",
+                        session_id, e
+                    );
+                }
             }
         }
 
@@ -637,6 +734,7 @@ impl ConversationCore {
         approval_id: &str,
         approved: bool,
     ) -> Result<Option<String>, ConversationError> {
+        self.prune_expired_approvals().await;
         let pending = {
             let mut pa = self.pending_approvals.write().await;
             pa.remove(approval_id)
@@ -645,10 +743,13 @@ impl ConversationCore {
             return Ok(None);
         };
 
+        // Allocate a fresh StreamId for the post-approval continuation so we never emit
+        // onto the already-closed stream from execute_turn.
+        let continuation_stream_id = StreamId::new();
         let correlation = EventCorrelation::for_stream(
             Some(cont.session_id.clone()),
             Some(cont.turn_id.to_string()),
-            Some(cont.stream_id.to_string()),
+            Some(continuation_stream_id.to_string()),
         );
 
         if !approved {
@@ -659,14 +760,19 @@ impl ConversationCore {
             if let Some(ref db_conn) = self.db_conn {
                 if let Ok(conn) = db_conn.lock() {
                     let key = format!("turn_{}_approval_denied_{}", cont.turn_id.as_str(), approval_id);
-                    let _ = crate::db::save_session_message_idempotent(
+                    if let Err(e) = crate::db::save_session_message_idempotent(
                         &conn,
                         &cont.session_id,
                         "assistant",
                         &msg,
                         &current_timestamp_str(),
                         Some(&key),
-                    );
+                    ) {
+                        eprintln!(
+                            "[ConversationCore] Failed to persist approval-denied message: {}",
+                            e
+                        );
+                    }
                 }
             }
             return Ok(Some(msg));
@@ -686,8 +792,20 @@ impl ConversationCore {
         let tool_result = router.execute(tool_req).await;
         let result_payload = match &tool_result.status {
             ToolStatus::Completed => json!({ "status": "success", "data": tool_result.data }).to_string(),
-            ToolStatus::Blocked => json!({ "status": "blocked", "error": tool_result.error }).to_string(),
-            _ => json!({ "status": "error", "error": tool_result.error }).to_string(),
+            ToolStatus::Blocked => {
+                eprintln!(
+                    "[ConversationCore] Approved tool '{}' was blocked: {:?}",
+                    cont.call.name, tool_result.error
+                );
+                json!({ "status": "blocked", "error": tool_result.error }).to_string()
+            }
+            _ => {
+                eprintln!(
+                    "[ConversationCore] Approved tool '{}' failed with status {:?}: {:?}",
+                    cont.call.name, tool_result.status, tool_result.error
+                );
+                json!({ "status": "error", "error": tool_result.error }).to_string()
+            }
         };
 
         let mut follow_messages = cont.loop_messages;
@@ -696,6 +814,18 @@ impl ConversationCore {
             cont.call.name.clone(),
             result_payload.clone(),
         ));
+        for (sibling_id, sibling_name) in cont.unanswered_calls {
+            let skipped_payload = json!({
+                "status": "skipped",
+                "reason": "Parallel tool call was skipped while awaiting operator approval for an earlier call."
+            })
+            .to_string();
+            follow_messages.push(ChatMessage::tool_result(
+                sibling_id,
+                sibling_name,
+                skipped_payload,
+            ));
+        }
 
         let adapter = {
             let reg = self.registry.read().await;
@@ -723,10 +853,21 @@ impl ConversationCore {
         let summary_text = if let Some(gen) = adapter.as_text_generation() {
             match gen.generate(&req, &cont.credentials).await {
                 Ok(resp) if !resp.text.trim().is_empty() => resp.text,
-                _ => format!(
+                Ok(_) => format!(
                     "Approved & executed `{}`: {}",
                     cont.call.name, result_payload
                 ),
+                Err(e) => {
+                    eprintln!(
+                        "[ConversationCore] Post-approval summary generation failed for '{}': {}",
+                        cont.call.name,
+                        crate::ai::errors::sanitize_error_message(&e.to_string())
+                    );
+                    format!(
+                        "Approved & executed `{}`: {}",
+                        cont.call.name, result_payload
+                    )
+                }
             }
         } else {
             format!(
@@ -738,17 +879,25 @@ impl ConversationCore {
         if let Some(ref db_conn) = self.db_conn {
             if let Ok(conn) = db_conn.lock() {
                 let key = format!("turn_{}_approval_ok_{}", cont.turn_id.as_str(), approval_id);
-                let _ = crate::db::save_session_message_idempotent(
+                if let Err(e) = crate::db::save_session_message_idempotent(
                     &conn,
                     &cont.session_id,
                     "assistant",
                     &summary_text,
                     &current_timestamp_str(),
                     Some(&key),
-                );
+                ) {
+                    eprintln!(
+                        "[ConversationCore] Failed to persist post-approval message: {}",
+                        e
+                    );
+                }
             }
         }
 
+        let _ = self
+            .emitter
+            .emit_stream_started(&correlation, &cont.model_selection.model_id);
         let _ = self
             .emitter
             .emit_stream_chunk(&correlation, format!("\n\n{}", summary_text), 1, true);
@@ -794,6 +943,14 @@ impl ConversationCore {
             Some(turn.turn_id.to_string()),
             Some(turn.stream_id.to_string()),
         );
+        drop(turn);
+
+        // Immediately drop any suspended approval continuations (and retained credentials) for this turn
+        {
+            let mut pa = self.pending_approvals.write().await;
+            pa.retain(|_, cont| cont.turn_id != *turn_id);
+        }
+
         let _ = self.emitter.emit_stream_cancelled(&correlation, reason);
 
         Ok(())
@@ -904,14 +1061,19 @@ impl ConversationCore {
                 if let Ok(conn) = db_conn.lock() {
                     let timestamp = current_timestamp_str();
                     let v_user_key = format!("voice_{}_user", turn_id.as_str());
-                    let _ = crate::db::save_session_message_idempotent(
+                    if let Err(e) = crate::db::save_session_message_idempotent(
                         &conn,
                         &session_id,
                         "user",
                         &user_text,
                         &timestamp,
                         Some(&v_user_key),
-                    );
+                    ) {
+                        eprintln!(
+                            "[ConversationCore] Failed to persist realtime user transcript: {}",
+                            e
+                        );
+                    }
                 }
             }
         }
@@ -922,14 +1084,19 @@ impl ConversationCore {
                 if let Ok(conn) = db_conn.lock() {
                     let timestamp = current_timestamp_str();
                     let v_ast_key = format!("voice_{}_assistant", turn_id.as_str());
-                    let _ = crate::db::save_session_message_idempotent(
+                    if let Err(e) = crate::db::save_session_message_idempotent(
                         &conn,
                         &session_id,
                         "assistant",
                         &assistant_text,
                         &timestamp,
                         Some(&v_ast_key),
+                    ) {
+                        eprintln!(
+                            "[ConversationCore] Failed to persist realtime assistant response: {}",
+                            e
                         );
+                    }
                 }
             }
         }

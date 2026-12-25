@@ -50,7 +50,7 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
     isRecording,
   } = useApp();
   const [timeStr, setTimeStr] = useState('');
-  const [latency, setLatency] = useState(14);
+  const [latency, setLatency] = useState<number | null>(null);
   const [waveformBars, setWaveformBars] = useState<number[]>([30, 60, 45, 80, 50, 90, 40, 70, 35]);
   const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
   const [computerControl, setComputerControl] = useState<ComputerControlInfo | null>(null);
@@ -58,18 +58,28 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
   const modelMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    let cancelled = false;
     let unsubCtrl: (() => void) | undefined;
     let unsubStep: (() => void) | undefined;
     onComputerControlUpdated((info) => {
+      if (cancelled) return;
       setComputerControl(info);
       if (info.control_state === 'USER_CONTROLLED') {
         setVisionStep(null);
       }
-    }).then((u) => { unsubCtrl = u; });
+    }).then((u) => {
+      if (cancelled) u();
+      else unsubCtrl = u;
+    });
     onVisionStepUpdated((step) => {
+      if (cancelled) return;
       setVisionStep(step);
-    }).then((u) => { unsubStep = u; });
+    }).then((u) => {
+      if (cancelled) u();
+      else unsubStep = u;
+    });
     return () => {
+      cancelled = true;
       unsubCtrl?.();
       unsubStep?.();
     };
@@ -91,17 +101,17 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
             y: Math.round(rect.top),
             width: Math.round(rect.width),
             height: Math.round(rect.height),
-          }]);
+          }], 'topbar');
         }
       };
       updateClip();
       const t = setTimeout(updateClip, 50);
       return () => {
         clearTimeout(t);
-        browserController.setClippingRegion([]);
+        browserController.setClippingRegion([], 'topbar');
       };
     } else {
-      browserController.setClippingRegion([]);
+      browserController.setClippingRegion([], 'topbar');
     }
   }, [isModelMenuOpen, activeTab]);
 
@@ -273,10 +283,14 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
             </span>
             <button
               type="button"
-              onClick={() => {
-                pauseAiComputerControl('User clicked Emergency Stop in HUD');
-                releaseAiComputerControl();
-                showToast('AI desktop control stopped', 'info');
+              onClick={async () => {
+                try {
+                  await pauseAiComputerControl('User clicked Emergency Stop in HUD');
+                  await releaseAiComputerControl();
+                  showToast('AI desktop control stopped', 'info');
+                } catch (err: any) {
+                  showToast(`Failed to stop AI desktop control: ${err?.message || err}`, 'error');
+                }
               }}
               className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold text-[10px] cursor-pointer"
               title="Emergency Stop AI Desktop Control"
@@ -289,9 +303,9 @@ export const TopHudBar: React.FC<TopHudBarProps> = ({
         {/* Host Info */}
         <div className="hidden lg:flex items-center gap-1.5 text-[11px] font-mono text-slate-400 bg-white/[0.02] px-2.5 py-1 rounded-lg border border-white/5">
           <Wifi className="w-3 h-3 text-cyan-400" />
-          <span>localhost:1420</span>
+          <span>IPC</span>
           <span className="text-slate-600">·</span>
-          <span className="text-emerald-400">{latency}ms</span>
+          <span className="text-emerald-400">{latency !== null ? `${latency}ms` : '—'}</span>
         </div>
 
         {/* Interactive Quick Model Selector Pill & Dropdown */}

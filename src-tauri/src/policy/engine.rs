@@ -101,10 +101,51 @@ impl PolicyEngine {
                         // Strictly consume approval to prevent replay attacks
                         if let Err(consume_err) = self.approvals.consume_approval(approval_id).await
                         {
+                            let reason = format!("Approval consumption failure: {}", consume_err);
+                            let record = AuditRecord::new(
+                                ctx.session_id.clone(),
+                                ctx.turn_id.clone(),
+                                ctx.task_id.clone(),
+                                req,
+                                RiskLevel::High,
+                                PolicyOutcome::Blocked,
+                                reason.clone(),
+                                Some(approval_id.clone()),
+                                current_policy_version,
+                            );
+                            self.audit_trail.record(record).await;
+
+                            if let Some(ref emitter) = self.emitter {
+                                let corr = EventCorrelation {
+                                    conversation_id: ctx
+                                        .conversation_id
+                                        .clone()
+                                        .or_else(|| ctx.session_id.clone()),
+                                    turn_id: ctx.turn_id.clone(),
+                                    task_id: ctx.task_id.clone(),
+                                    stream_id: None,
+                                    tool_execution_id: None,
+                                    voice_session_id: None,
+                                };
+                                let _ = emitter.emit_payload(
+                                    corr,
+                                    EdithPayload::SecurityPolicy(
+                                        SecurityPolicyPayload::PolicyEvaluated {
+                                            action_domain: req.domain.clone(),
+                                            action_operation: req.operation.clone(),
+                                            risk_level: format!("{:?}", RiskLevel::High),
+                                            outcome: format!("{:?}", PolicyOutcome::Blocked),
+                                            reason: reason.clone(),
+                                            approval_id: Some(approval_id.clone()),
+                                        },
+                                    ),
+                                );
+                            }
+
                             return PolicyDecision::blocked(
                                 RiskLevel::High,
                                 "APPROVAL_CONSUMPTION_FAILURE",
-                                format!("Approval consumption failure: {}", consume_err),
+                                reason,
                                 current_policy_version,
                             );
                         }
@@ -154,31 +195,80 @@ impl PolicyEngine {
                     }
                 }
             } else {
+                let reason = format!("Approval ID '{}' not found or expired.", approval_id);
+                let record = AuditRecord::new(
+                    ctx.session_id.clone(),
+                    ctx.turn_id.clone(),
+                    ctx.task_id.clone(),
+                    req,
+                    RiskLevel::High,
+                    PolicyOutcome::Blocked,
+                    reason.clone(),
+                    Some(approval_id.clone()),
+                    current_policy_version,
+                );
+                self.audit_trail.record(record).await;
+
+                if let Some(ref emitter) = self.emitter {
+                    let corr = EventCorrelation {
+                        conversation_id: ctx
+                            .conversation_id
+                            .clone()
+                            .or_else(|| ctx.session_id.clone()),
+                        turn_id: ctx.turn_id.clone(),
+                        task_id: ctx.task_id.clone(),
+                        stream_id: None,
+                        tool_execution_id: None,
+                        voice_session_id: None,
+                    };
+                    let _ = emitter.emit_payload(
+                        corr,
+                        EdithPayload::SecurityPolicy(SecurityPolicyPayload::PolicyEvaluated {
+                            action_domain: req.domain.clone(),
+                            action_operation: req.operation.clone(),
+                            risk_level: format!("{:?}", RiskLevel::High),
+                            outcome: format!("{:?}", PolicyOutcome::Blocked),
+                            reason: reason.clone(),
+                            approval_id: Some(approval_id.clone()),
+                        }),
+                    );
+                }
+
                 return PolicyDecision::blocked(
                     RiskLevel::High,
                     "APPROVAL_NOT_FOUND",
-                    format!("Approval ID '{}' not found or expired.", approval_id),
+                    reason,
                     current_policy_version,
                 );
             }
         }
 
         // 2. Domain-Specific Policy Assessment
+        let outcome_code = |o: PolicyOutcome| -> String {
+            match o {
+                PolicyOutcome::Allow => "POLICY_ALLOW".to_string(),
+                PolicyOutcome::ConfirmationRequired => "CONFIRMATION_REQUIRED".to_string(),
+                PolicyOutcome::Restricted => "RESTRICTED".to_string(),
+                PolicyOutcome::Blocked => "POLICY_BLOCKED".to_string(),
+            }
+        };
+
         let domain_lower = req.domain.trim().to_lowercase();
         let (risk_level, outcome, policy_code, reason) = if domain_lower == "system"
             || domain_lower == "command"
             || domain_lower == "terminal"
         {
             let (r, o, msg) = CommandAdapter::evaluate(req, ctx, &constraints);
-            (r, o, "POLICY_ALLOW".to_string(), msg)
+            (r, o, outcome_code(o), msg)
         } else if domain_lower == "browser" {
             let (r, o, msg) = BrowserAdapter::evaluate(req, ctx, &constraints);
-            (r, o, "POLICY_ALLOW".to_string(), msg)
+            (r, o, outcome_code(o), msg)
         } else if domain_lower == "computer" {
             let (r, o, msg) = ComputerAdapter::evaluate(req, ctx, &constraints);
-            (r, o, "POLICY_ALLOW".to_string(), msg)
+            (r, o, outcome_code(o), msg)
         } else if domain_lower == "joren" {
-            let decision = JorenAdapter::evaluate(req, ctx, current_policy_version);
+            let decision =
+                JorenAdapter::evaluate(req, ctx, &constraints, current_policy_version);
             (
                 decision.risk_level,
                 decision.outcome,
@@ -193,8 +283,7 @@ impl PolicyEngine {
                 decision.policy_code,
                 decision.reason,
             )
-        } else {
-            // General external actions evaluation
+        } else if domain_lower == "application" {
             if !constraints.allow_external_services {
                 (
                     RiskLevel::High,
@@ -204,10 +293,30 @@ impl PolicyEngine {
                 )
             } else {
                 (
-                    RiskLevel::Medium,
+                    RiskLevel::Low,
                     PolicyOutcome::Allow,
                     "POLICY_ALLOW".to_string(),
-                    "Standard operation evaluated under general policy constraints.".to_string(),
+                    "Application domain action allowed under active policy constraints.".to_string(),
+                )
+            }
+        } else {
+            // Unknown domain: fail-closed
+            if !constraints.allow_external_services {
+                (
+                    RiskLevel::High,
+                    PolicyOutcome::Blocked,
+                    "EXTERNAL_SERVICES_DISABLED".to_string(),
+                    "External services are disabled in policy configuration.".to_string(),
+                )
+            } else {
+                (
+                    RiskLevel::High,
+                    PolicyOutcome::ConfirmationRequired,
+                    "UNKNOWN_DOMAIN".to_string(),
+                    format!(
+                        "Unknown action domain '{}' requires explicit operator confirmation.",
+                        req.domain
+                    ),
                 )
             }
         };
@@ -217,10 +326,15 @@ impl PolicyEngine {
             PolicyOutcome::Allow => (
                 PolicyDecision::allow(
                     risk_level,
-                    if policy_code.is_empty() || policy_code == "POLICY_BLOCKED" {
-                        "POLICY_ALLOW"
-                    } else {
+                    if policy_code == "POLICY_ALLOW"
+                        || (!policy_code.is_empty()
+                            && policy_code != "POLICY_BLOCKED"
+                            && policy_code != "CONFIRMATION_REQUIRED"
+                            && policy_code != "RESTRICTED")
+                    {
                         &policy_code
+                    } else {
+                        "POLICY_ALLOW"
                     },
                     reason.clone(),
                     current_policy_version,
@@ -293,7 +407,7 @@ impl PolicyEngine {
             PolicyOutcome::Blocked => (
                 PolicyDecision::blocked(
                     risk_level,
-                    if policy_code.is_empty() {
+                    if policy_code.is_empty() || policy_code == "POLICY_ALLOW" {
                         "POLICY_BLOCKED"
                     } else {
                         &policy_code

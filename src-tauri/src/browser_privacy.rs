@@ -59,6 +59,62 @@ pub struct BrowserContentPolicyEngine {
     tab_stats: Mutex<HashMap<String, TabPrivacyStats>>,
 }
 
+/// Matches a glob pattern supporting `*` (0 or more chars) and `?` (single char).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+
+    pi == p.len()
+}
+
+/// Extracts and normalizes a hostname from a raw domain or URL input.
+fn normalize_allowlist_domain(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Domain cannot be empty".to_string());
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{}", trimmed)
+    };
+    let parsed =
+        Url::parse(&candidate).map_err(|e| format!("Invalid domain '{}': {}", raw, e))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("Invalid domain '{}': missing hostname", raw))?
+        .trim_matches('.')
+        .to_lowercase();
+    if host.is_empty() || host.contains(' ') {
+        return Err(format!("Invalid domain '{}'", raw));
+    }
+    Ok(host)
+}
+
 impl BrowserContentPolicyEngine {
     pub fn new() -> Self {
         let mut ad_domains = HashSet::new();
@@ -160,10 +216,20 @@ impl BrowserContentPolicyEngine {
     ) -> PolicyDecision {
         let pid = profile_id.unwrap_or("global");
 
-        // 1. Check if privacy protection is enabled
+        // 1. Check if privacy protection is enabled (fail closed on DB error)
         let settings = match crate::db::get_browser_privacy_settings(conn, pid) {
             Ok(s) => s,
-            Err(_) => return PolicyDecision::Allow,
+            Err(e) => {
+                eprintln!(
+                    "[browser_privacy] Failed to load privacy settings for '{}': {}",
+                    pid, e
+                );
+                return PolicyDecision::Block {
+                    reason: "Blocked due to privacy policy database error (fail-closed)."
+                        .to_string(),
+                    category: "POLICY_ERROR".to_string(),
+                };
+            }
         };
 
         if !settings.enabled {
@@ -172,7 +238,16 @@ impl BrowserContentPolicyEngine {
 
         let parsed_target = match Url::parse(target_url) {
             Ok(u) => u,
-            Err(_) => return PolicyDecision::Allow,
+            Err(e) => {
+                eprintln!(
+                    "[browser_privacy] Malformed target URL '{}': {}",
+                    target_url, e
+                );
+                return PolicyDecision::Block {
+                    reason: format!("Blocked malformed URL: '{}'", target_url),
+                    category: "MALFORMED_URL".to_string(),
+                };
+            }
         };
 
         let target_host = match parsed_target.host_str() {
@@ -216,12 +291,13 @@ impl BrowserContentPolicyEngine {
                     continue;
                 }
                 let pattern = rule.pattern.to_lowercase();
+                let target_url_lower = target_url.to_lowercase();
                 let matches = match rule.rule_type.as_str() {
                     "DOMAIN" => {
                         target_host == pattern || target_host.ends_with(&format!(".{}", pattern))
                     }
-                    "WILDCARD" => target_url.to_lowercase().contains(&pattern),
-                    "KEYWORD" => target_url.to_lowercase().contains(&pattern),
+                    "WILDCARD" => wildcard_match(&pattern, &target_url_lower),
+                    "KEYWORD" => target_url_lower.contains(&pattern),
                     _ => target_host.contains(&pattern),
                 };
 
@@ -265,17 +341,19 @@ impl BrowserContentPolicyEngine {
             };
         }
 
-        // 6. Check path patterns
-        let path = parsed_target.path().to_lowercase();
-        for pat in &self.builtin_path_patterns {
-            if path.contains(pat) {
-                if let Some(tid) = tab_id {
-                    self.record_blocked_request(tid, "TRACKER");
+        // 6. Check path patterns (only when ad or tracker blocking is enabled)
+        if settings.block_ads || settings.block_trackers {
+            let path = parsed_target.path().to_lowercase();
+            for pat in &self.builtin_path_patterns {
+                if path.contains(pat) {
+                    if let Some(tid) = tab_id {
+                        self.record_blocked_request(tid, "TRACKER");
+                    }
+                    return PolicyDecision::Block {
+                        reason: format!("Blocked known tracker script path: '{}'", pat),
+                        category: "TRACKER".to_string(),
+                    };
                 }
-                return PolicyDecision::Block {
-                    reason: format!("Blocked known tracker script path: '{}'", pat),
-                    category: "TRACKER".to_string(),
-                };
             }
         }
 
@@ -283,7 +361,7 @@ impl BrowserContentPolicyEngine {
     }
 
     pub fn record_blocked_request(&self, tab_id: &str, category: &str) {
-        let mut stats = self.tab_stats.lock().unwrap();
+        let mut stats = self.tab_stats.lock().unwrap_or_else(|e| e.into_inner());
         let entry = stats
             .entry(tab_id.to_string())
             .or_insert_with(|| TabPrivacyStats {
@@ -304,7 +382,7 @@ impl BrowserContentPolicyEngine {
     }
 
     pub fn set_tab_allowlisted(&self, tab_id: &str, origin: String, is_allowlisted: bool) {
-        let mut stats = self.tab_stats.lock().unwrap();
+        let mut stats = self.tab_stats.lock().unwrap_or_else(|e| e.into_inner());
         let entry = stats
             .entry(tab_id.to_string())
             .or_insert_with(|| TabPrivacyStats {
@@ -320,7 +398,7 @@ impl BrowserContentPolicyEngine {
     }
 
     pub fn get_tab_stats(&self, tab_id: &str) -> TabPrivacyStats {
-        let stats = self.tab_stats.lock().unwrap();
+        let stats = self.tab_stats.lock().unwrap_or_else(|e| e.into_inner());
         stats
             .get(tab_id)
             .cloned()
@@ -335,7 +413,7 @@ impl BrowserContentPolicyEngine {
     }
 
     pub fn reset_tab_stats(&self, tab_id: &str) {
-        let mut stats = self.tab_stats.lock().unwrap();
+        let mut stats = self.tab_stats.lock().unwrap_or_else(|e| e.into_inner());
         stats.remove(tab_id);
     }
 }
@@ -487,10 +565,7 @@ pub async fn browser_privacy_allowlist_domain(
     db_state: State<'_, DbState>,
 ) -> Result<bool, String> {
     let pid = profile_id.unwrap_or_else(|| "global".to_string());
-    let clean = domain.trim().to_lowercase();
-    if clean.is_empty() {
-        return Err("Domain cannot be empty".to_string());
-    }
+    let clean = normalize_allowlist_domain(&domain)?;
 
     let conn = db_state.conn.lock().map_err(|e| e.to_string())?;
     crate::db::add_browser_privacy_allowlist(&conn, &clean, &pid).map_err(|e| e.to_string())?;

@@ -355,9 +355,28 @@ pub async fn run_autonomous_browser_loop(
     db_state: State<'_, DbState>,
     agent_mgr: State<'_, BrowserAgentManager>,
 ) -> Result<BrowserTaskResult, String> {
-    // Step 12: Single Active Task Enforcement
+    let task_id = format!("task_{}", current_timestamp_ms());
+    let max_steps = max_steps_opt.unwrap_or(20).clamp(1, 20);
+    let timeout_ms = timeout_ms_opt.unwrap_or(120_000).clamp(5_000, 120_000);
+    let start_instant = Instant::now();
+
+    // Step 12: Atomic Single Active Task Claim (prevents TOCTOU race between concurrent runs)
+    let mut current_task = BrowserTaskState {
+        task_id: task_id.clone(),
+        goal: goal.clone(),
+        status: BrowserTaskStatus::Planning,
+        current_tab_id: "tab_a".to_string(),
+        step_count: 0,
+        max_steps,
+        started_at: current_timestamp_ms(),
+        timeout_ms,
+        last_observation: None,
+        last_action: None,
+        last_error: None,
+    };
+
     {
-        let active = agent_mgr.active_task.lock().map_err(|e| e.to_string())?;
+        let mut active = agent_mgr.active_task.lock().map_err(|e| e.to_string())?;
         if let Some(task) = active.as_ref() {
             if task.status == BrowserTaskStatus::Planning
                 || task.status == BrowserTaskStatus::Running
@@ -365,12 +384,8 @@ pub async fn run_autonomous_browser_loop(
                 return Err("TASK_ALREADY_RUNNING: An autonomous browser task is already running. Please cancel or wait for it to complete.".to_string());
             }
         }
+        *active = Some(current_task.clone());
     }
-
-    let task_id = format!("task_{}", current_timestamp_ms());
-    let max_steps = max_steps_opt.unwrap_or(20).clamp(1, 20);
-    let timeout_ms = timeout_ms_opt.unwrap_or(120_000).clamp(5_000, 120_000);
-    let start_instant = Instant::now();
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
@@ -408,19 +423,7 @@ pub async fn run_autonomous_browser_loop(
         Err(_) => "tab_a".to_string(),
     };
 
-    let mut current_task = BrowserTaskState {
-        task_id: task_id.clone(),
-        goal: goal.clone(),
-        status: BrowserTaskStatus::Planning,
-        current_tab_id: initial_tab_id.clone(),
-        step_count: 0,
-        max_steps,
-        started_at: current_timestamp_ms(),
-        timeout_ms,
-        last_observation: None,
-        last_action: None,
-        last_error: None,
-    };
+    current_task.current_tab_id = initial_tab_id.clone();
 
     {
         let mut active = agent_mgr.active_task.lock().map_err(|e| e.to_string())?;
@@ -471,6 +474,16 @@ pub async fn run_autonomous_browser_loop(
         let err_msg = "API Key is missing for selected provider.".to_string();
         current_task.status = BrowserTaskStatus::Failed;
         current_task.last_error = Some(err_msg.clone());
+        {
+            let mut active = agent_mgr
+                .active_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *active = Some(current_task.clone());
+        }
+        if let Some(ref rt) = task_runtime {
+            let _ = rt.fail_task(&task_id_obj, err_msg.clone()).await;
+        }
         let _ = app.emit(
             "browser-agent-status",
             json!({
@@ -503,6 +516,16 @@ pub async fn run_autonomous_browser_loop(
             let err_msg = e.to_string();
             current_task.status = BrowserTaskStatus::Failed;
             current_task.last_error = Some(err_msg.clone());
+            {
+                let mut active = agent_mgr
+                    .active_task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *active = Some(current_task.clone());
+            }
+            if let Some(ref rt) = task_runtime {
+                let _ = rt.fail_task(&task_id_obj, err_msg.clone()).await;
+            }
             let _ = app.emit(
                 "browser-agent-status",
                 json!({
@@ -859,19 +882,29 @@ Output ONLY ONE tool call per turn. Wait for the tool result before taking the n
                     match res.status {
                         ToolStatus::Completed => Ok((true, res.data, None, None, res.duration_ms)),
                         ToolStatus::ApprovalRequired => {
-                            let policy_code = "REQUIRE_APPROVAL".to_string();
                             let msg = "REQUIRE_APPROVAL: Action requires operator confirmation. Execution paused.".to_string();
                             current_task.status = BrowserTaskStatus::Waiting;
+                            current_task.last_error = Some(msg.clone());
+                            {
+                                let mut active = agent_mgr
+                                    .active_task
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                *active = Some(current_task.clone());
+                            }
+                            final_status = BrowserTaskStatus::Waiting;
+                            final_summary = msg.clone();
+                            final_error = Some("REQUIRE_APPROVAL".to_string());
                             let _ = app.emit(
                                 "browser-agent-status",
                                 json!({
                                     "task_id": task_id,
                                     "status": "Waiting",
                                     "step": step_count,
-                                    "message": msg.clone()
+                                    "message": msg
                                 }),
                             );
-                            Ok((false, None, Some(msg), Some(policy_code), res.duration_ms))
+                            break;
                         }
                         ToolStatus::Blocked => {
                             let err_msg = res.error.map(|e| e.to_string()).unwrap_or_else(|| {
@@ -1037,6 +1070,9 @@ Output ONLY ONE tool call per turn. Wait for the tool result before taking the n
                     )
                     .await;
             }
+            BrowserTaskStatus::Waiting => {
+                // Execution paused waiting for operator approval; do not mark task failed.
+            }
             _ => {
                 let err = final_error
                     .clone()
@@ -1099,8 +1135,15 @@ pub async fn browser_agent_cancel_task(
     task_id: String,
     agent_mgr: State<'_, BrowserAgentManager>,
 ) -> Result<bool, String> {
+    let matches_active = {
+        let active = agent_mgr.active_task.lock().map_err(|e| e.to_string())?;
+        active
+            .as_ref()
+            .map(|t| t.task_id == task_id)
+            .unwrap_or(false)
+    };
     let mut cancelled = false;
-    {
+    if matches_active {
         let flags = agent_mgr
             .cancellation_flags
             .lock()
@@ -1110,14 +1153,15 @@ pub async fn browser_agent_cancel_task(
             cancelled = true;
         }
     }
-    if let Some(rt) = app.try_state::<TaskRuntime>() {
-        let _ = rt
-            .cancel_task(
-                &TaskId::from_string(&task_id),
-                Some("Operator cancelled task via browser_agent_cancel_task".to_string()),
-            )
-            .await;
-        cancelled = true;
+    if cancelled {
+        if let Some(rt) = app.try_state::<TaskRuntime>() {
+            let _ = rt
+                .cancel_task(
+                    &TaskId::from_string(&task_id),
+                    Some("Operator cancelled task via browser_agent_cancel_task".to_string()),
+                )
+                .await;
+        }
     }
     Ok(cancelled)
 }

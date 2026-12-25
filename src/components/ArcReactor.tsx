@@ -28,6 +28,7 @@ export const ArcReactor: React.FC<ArcReactorProps> = ({
   const [activeRms, setActiveRms] = useState<number>(0);
   const [voiceDirection, setVoiceDirection] = useState<'input' | 'output' | 'idle'>('idle');
   const [isSpeechActive, setIsSpeechActive] = useState<boolean>(false);
+  const [isCoreHovered, setIsCoreHovered] = useState<boolean>(false);
   const lastPacketTimeRef = useRef<number>(Date.now());
 
   // Animate waves during active speech synthesis if raw DSP bands are absent
@@ -158,7 +159,22 @@ export const ArcReactor: React.FC<ArcReactorProps> = ({
     return (
       <div
         onClick={onTriggerMic}
-        className={`relative flex items-center justify-center cursor-pointer group ${className}`}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onTriggerMic?.();
+          }
+        }}
+        role="button"
+        tabIndex={0}
+        aria-label={
+          effectiveStatus === 'listening'
+            ? 'Joren is Listening'
+            : effectiveStatus === 'speaking'
+            ? 'Joren is Speaking'
+            : 'Activate voice assistant Joren'
+        }
+        className={`relative flex items-center justify-center cursor-pointer group rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${className}`}
         style={{ width: 44, height: 44 }}
         title={
           effectiveStatus === 'listening'
@@ -318,13 +334,21 @@ export const ArcReactor: React.FC<ArcReactorProps> = ({
       {/* Center Core: Interactive Arc Reactor Button with Real-time Energy Modulation */}
       <div
         onClick={onTriggerMic}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onTriggerMic?.();
+          }
+        }}
+        onMouseEnter={() => setIsCoreHovered(true)}
+        onMouseLeave={() => setIsCoreHovered(false)}
         role="button"
         tabIndex={0}
         aria-label="Activate Voice Assistant Joren"
-        className={`relative z-10 w-28 h-28 rounded-full bg-gradient-to-tr ${colors.core} flex flex-col items-center justify-center cursor-pointer transition-all duration-100 transform hover:scale-105 active:scale-95 group focus:outline-none focus:ring-2 focus:ring-cyan-400 focus:ring-offset-4 focus:ring-offset-[#030712]`}
+        className={`relative z-10 w-28 h-28 rounded-full bg-gradient-to-tr ${colors.core} flex flex-col items-center justify-center cursor-pointer transition-all duration-100 active:scale-95 group focus:outline-none focus:ring-2 focus:ring-cyan-400 focus:ring-offset-4 focus:ring-offset-[#030712]`}
         style={{
           boxShadow: colors.shadow,
-          transform: `scale(${rmsScale})`,
+          transform: `scale(${isCoreHovered ? rmsScale * 1.05 : rmsScale})`,
         }}
       >
         {/* Core Tech Segment Overlay */}

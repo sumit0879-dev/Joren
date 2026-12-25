@@ -277,7 +277,7 @@ pub fn get_joren_definitions() -> Vec<ToolDefinition> {
                     "data": { "type": ["object", "array", "string"], "description": "Structured JSON payload for chart/table/cards/mermaid" }
                 }
             }),
-            true,
+            false,
             5000,
         ),
         // 16. joren.list_skills (Discover SKILL.md playbooks)
@@ -539,6 +539,15 @@ impl DomainExecutor for JorenDomainExecutor {
 
                     let mut authorized = false;
 
+                    if let Some(ref caller_turn) = correlation.turn_id {
+                        if target_task.correlation.turn_id.as_deref() == Some(caller_turn) {
+                            authorized = true;
+                        }
+                        if target_task.owner == TaskOwner::Turn(caller_turn.clone()) {
+                            authorized = true;
+                        }
+                    }
+
                     if let Some(ref caller_task) = correlation.task_id {
                         if caller_task == task_id_str {
                             authorized = true;
@@ -553,15 +562,11 @@ impl DomainExecutor for JorenDomainExecutor {
                         }
                     }
 
-                    if target_task.owner == TaskOwner::System
-                        || target_task.owner == TaskOwner::User
-                    {
-                        if !authorized {
-                            return Err(ToolExecutionError::DomainError(format!(
-                                "Authorization Violation: Task '{}' belongs to {:?} and cannot be cancelled from an unrelated scope.",
-                                task_id_str, target_task.owner
-                            )));
-                        }
+                    if !authorized {
+                        return Err(ToolExecutionError::DomainError(format!(
+                            "Authorization Violation: Task '{}' belongs to {:?} and cannot be cancelled from an unrelated scope.",
+                            task_id_str, target_task.owner
+                        )));
                     }
 
                     state
@@ -596,14 +601,35 @@ impl DomainExecutor for JorenDomainExecutor {
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
 
-                    if !state
+                    let scope = state
                         .tool_router()
                         .cancellation()
-                        .is_execution_active(exec_id)
+                        .execution_scope(exec_id)
                         .await
-                    {
+                        .ok_or_else(|| {
+                            ToolExecutionError::DomainError(format!(
+                                "Tool execution '{}' is not actively running or already completed.",
+                                exec_id
+                            ))
+                        })?;
+
+                    let (exec_session, exec_turn, exec_task) = scope;
+                    let authorized = correlation
+                        .conversation_id
+                        .as_deref()
+                        .is_some_and(|s| exec_session.as_deref() == Some(s))
+                        || correlation
+                            .turn_id
+                            .as_deref()
+                            .is_some_and(|t| exec_turn.as_deref() == Some(t))
+                        || correlation
+                            .task_id
+                            .as_deref()
+                            .is_some_and(|k| exec_task.as_deref() == Some(k));
+
+                    if !authorized {
                         return Err(ToolExecutionError::DomainError(format!(
-                            "Tool execution '{}' is not actively running or already completed.",
+                            "Authorization Violation: Tool execution '{}' belongs to a different session, turn, or task and cannot be cancelled.",
                             exec_id
                         )));
                     }
@@ -630,9 +656,12 @@ impl DomainExecutor for JorenDomainExecutor {
                             )
                         })?;
 
-                    if let Some(app) = state.app_handle() {
-                        let _ = app.emit("joren-navigate-view", json!({ "view": view }));
-                    }
+                    let app = state.app_handle().ok_or_else(|| {
+                        ToolExecutionError::ExecutorUnavailable(
+                            "Navigation requires an active desktop AppHandle.".to_string(),
+                        )
+                    })?;
+                    let _ = app.emit("joren-navigate-view", json!({ "view": view }));
 
                     if view == "browser" {
                         let _ = crate::cef::tabs::show_active(&json!({}));
@@ -653,27 +682,67 @@ impl DomainExecutor for JorenDomainExecutor {
                             ToolExecutionError::InvalidArguments(
                                 "Missing required argument 'url'.".to_string(),
                             )
-                        })?;
+                        })?
+                        .trim();
 
-                    let create_args = json!({
-                        "url": url,
-                        "activate": true
-                    });
-                    let tab_res = crate::cef::tabs::create_tab(&create_args).map_err(|e| {
+                    let url_lower = url.to_ascii_lowercase();
+                    if !(url_lower.starts_with("http://") || url_lower.starts_with("https://")) {
+                        return Err(ToolExecutionError::InvalidArguments(
+                            "Only 'http://' and 'https://' URLs are allowed.".to_string(),
+                        ));
+                    }
+
+                    let app = state.app_handle().ok_or_else(|| {
+                        ToolExecutionError::ExecutorUnavailable(
+                            "Opening a browser URL requires an active desktop AppHandle.".to_string(),
+                        )
+                    })?;
+
+                    let new_tab = args
+                        .get("new_tab")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+
+                    let tab_res = if new_tab {
+                        let create_args = json!({
+                            "url": url,
+                            "activate": true
+                        });
+                        crate::cef::tabs::create_tab(&create_args)
+                    } else {
+                        let active_tab_id = crate::cef::tabs::get_state()
+                            .ok()
+                            .and_then(|st| {
+                                st.get("active_tab_id")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string())
+                            });
+                        if let Some(tab_id) = active_tab_id {
+                            crate::cef::tabs::navigate_tab(&json!({
+                                "tab_id": tab_id,
+                                "url": url
+                            }))
+                        } else {
+                            crate::cef::tabs::create_tab(&json!({
+                                "url": url,
+                                "activate": true
+                            }))
+                        }
+                    }
+                    .map_err(|e| {
                         ToolExecutionError::DomainError(format!(
                             "Failed to open URL in browser: {}",
                             e
                         ))
                     })?;
 
-                    if let Some(app) = state.app_handle() {
-                        let _ = app.emit("joren-navigate-view", json!({ "view": "browser" }));
-                    }
+                    let _ = app.emit("joren-navigate-view", json!({ "view": "browser" }));
                     let _ = crate::cef::tabs::show_active(&json!({}));
 
                     Ok(json!({
                         "success": true,
                         "url": url,
+                        "new_tab": new_tab,
                         "tab": tab_res,
                         "message": format!("Successfully loaded '{}' in Joren Browser.", url)
                     }))
@@ -689,6 +758,12 @@ impl DomainExecutor for JorenDomainExecutor {
                             )
                         })?;
 
+                    let app = state.app_handle().ok_or_else(|| {
+                        ToolExecutionError::ExecutorUnavailable(
+                            "Switching browser tabs requires an active desktop AppHandle.".to_string(),
+                        )
+                    })?;
+
                     let switch_args = json!({ "tab_id": tab_id });
                     let res = crate::cef::tabs::switch_tab(&switch_args).map_err(|e| {
                         ToolExecutionError::DomainError(format!(
@@ -697,9 +772,7 @@ impl DomainExecutor for JorenDomainExecutor {
                         ))
                     })?;
 
-                    if let Some(app) = state.app_handle() {
-                        let _ = app.emit("joren-navigate-view", json!({ "view": "browser" }));
-                    }
+                    let _ = app.emit("joren-navigate-view", json!({ "view": "browser" }));
                     let _ = crate::cef::tabs::show_active(&json!({}));
 
                     Ok(json!({
@@ -719,6 +792,11 @@ impl DomainExecutor for JorenDomainExecutor {
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| ToolExecutionError::InvalidArguments("Missing 'title'.".to_string()))?;
                     let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("cards");
+                    let app = state.app_handle().ok_or_else(|| {
+                        ToolExecutionError::ExecutorUnavailable(
+                            "Visual Hub requires an active desktop AppHandle.".to_string(),
+                        )
+                    })?;
                     let payload = json!({
                         "id": format!("vis_{}", uuid::Uuid::new_v4()),
                         "title": title,
@@ -728,9 +806,7 @@ impl DomainExecutor for JorenDomainExecutor {
                         "data": args.get("data").cloned(),
                         "created_at": chrono::Utc::now().timestamp_millis(),
                     });
-                    if let Some(app) = state.app_handle() {
-                        let _ = app.emit("joren-visual-show", payload.clone());
-                    }
+                    let _ = app.emit("joren-visual-show", payload.clone());
                     Ok(json!({
                         "success": true,
                         "rendered": true,
@@ -752,7 +828,12 @@ impl DomainExecutor for JorenDomainExecutor {
                         .ok_or_else(|| ToolExecutionError::InvalidArguments("Missing 'id'.".to_string()))?;
                     let skill = crate::skills::get_skill(id)
                         .map_err(|e| ToolExecutionError::DomainError(e))?;
-                    Ok(serde_json::to_value(skill).unwrap())
+                    serde_json::to_value(skill).map_err(|e| {
+                        ToolExecutionError::DomainError(format!(
+                            "Failed to serialize skill '{}': {}",
+                            id, e
+                        ))
+                    })
                 }
 
                 "joren.dispatch_agent_team" => {

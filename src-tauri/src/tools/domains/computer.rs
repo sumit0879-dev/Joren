@@ -260,7 +260,7 @@ pub fn get_computer_definitions() -> Vec<ToolDefinition> {
                         "enum": ["up", "down", "left", "right"],
                         "description": "Scroll direction"
                     },
-                    "amount": { "type": "integer", "description": "Wheel notches (default 3)" },
+                    "amount": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Wheel notches (default 3)" },
                     "x": { "type": "integer", "description": "Optional X coordinate" },
                     "y": { "type": "integer", "description": "Optional Y coordinate" }
                 },
@@ -321,6 +321,46 @@ pub fn get_computer_definitions() -> Vec<ToolDefinition> {
             180000,
         ),
     ]
+}
+
+const MIN_SCREEN_COORD: i64 = -32_768;
+const MAX_SCREEN_COORD: i64 = 32_767;
+
+fn parse_coord(val: Option<&serde_json::Value>, name: &str) -> Result<i32, ToolExecutionError> {
+    let raw = val.and_then(|v| v.as_i64()).ok_or_else(|| {
+        ToolExecutionError::InvalidArguments(format!("Missing required integer '{}'.", name))
+    })?;
+    if !(MIN_SCREEN_COORD..=MAX_SCREEN_COORD).contains(&raw) {
+        return Err(ToolExecutionError::InvalidArguments(format!(
+            "Coordinate '{}' value {} is out of bounds [{}, {}].",
+            name, raw, MIN_SCREEN_COORD, MAX_SCREEN_COORD
+        )));
+    }
+    Ok(raw as i32)
+}
+
+fn parse_optional_coord(
+    val: Option<&serde_json::Value>,
+    name: &str,
+) -> Result<Option<i32>, ToolExecutionError> {
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v.as_i64().ok_or_else(|| {
+                ToolExecutionError::InvalidArguments(format!(
+                    "Coordinate '{}' must be an integer.",
+                    name
+                ))
+            })?;
+            if !(MIN_SCREEN_COORD..=MAX_SCREEN_COORD).contains(&raw) {
+                return Err(ToolExecutionError::InvalidArguments(format!(
+                    "Coordinate '{}' value {} is out of bounds [{}, {}].",
+                    name, raw, MIN_SCREEN_COORD, MAX_SCREEN_COORD
+                )));
+            }
+            Ok(Some(raw as i32))
+        }
+    }
 }
 
 /// Authoritative execution adapter for the Computer Control domain.
@@ -494,28 +534,55 @@ impl DomainExecutor for ComputerDomainExecutor {
                                 )
                             })?;
 
-                    // Execute through central AppLauncherPolicy with database connection if available
-                    let conn_guard = if let Some(ref app) = self.app {
-                        if let Some(db_state) = app.try_state::<crate::db::DbState>() {
-                            Some(db_state)
-                        } else {
-                            None
-                        }
+                    // Snapshot custom apps and release DB mutex BEFORE calling open::that/launching
+                    let trimmed = app_name.trim();
+                    if trimmed.is_empty() {
+                        return Err(ToolExecutionError::InvalidArguments(
+                            "Target application path or name cannot be empty.".to_string(),
+                        ));
+                    }
+
+                    let lower = trimmed.to_lowercase();
+                    let launch_target = if lower.starts_with("http://")
+                        || lower.starts_with("https://")
+                        || lower.starts_with("mailto:")
+                    {
+                        Some(("URL", trimmed.to_string(), trimmed.to_string()))
+                    } else if let Some(builtin) = crate::plugins::BUILTIN_APPS.iter().find(|a| {
+                        a.name.eq_ignore_ascii_case(trimmed) || a.path.eq_ignore_ascii_case(trimmed)
+                    }) {
+                        Some(("built-in app", builtin.name.to_string(), builtin.path.to_string()))
                     } else {
-                        None
+                        let custom_apps = if let Some(ref app) = self.app {
+                            if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+                                let conn = db_state
+                                    .conn
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                crate::db::get_custom_apps(&conn).unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        custom_apps
+                            .into_iter()
+                            .find(|a| {
+                                a.name.eq_ignore_ascii_case(trimmed)
+                                    || a.path.eq_ignore_ascii_case(trimmed)
+                            })
+                            .map(|a| ("custom app", a.name, a.path))
                     };
 
-                    let res = if let Some(state) = conn_guard {
-                        let conn = state
-                            .conn
-                            .lock()
-                            .map_err(|e| ToolExecutionError::DomainError(e.to_string()))?;
-                        crate::security::AppLauncherPolicy::validate_and_launch(
-                            app_name,
-                            Some(&conn),
-                        )
-                    } else {
-                        crate::security::AppLauncherPolicy::validate_and_launch(app_name, None)
+                    let res = match launch_target {
+                        Some((kind, label, path)) => open::that(&path)
+                            .map(|_| format!("Successfully launched {}: {}", kind, label))
+                            .map_err(|e| format!("Failed to launch {}: {}", label, e)),
+                        None => Err(format!(
+                            "Security Policy Violation: '{}' is not a registered built-in or custom application. Arbitrary application launch is prohibited.",
+                            trimmed
+                        )),
                     };
 
                     match res {
@@ -534,10 +601,17 @@ impl DomainExecutor for ComputerDomainExecutor {
                             "Missing required field 'title'.".to_string(),
                         )
                     })?;
+                    let process_name = args.get("process_name").and_then(|v| v.as_str());
 
-                    let closed = self.platform.close_window(title).map_err(|e| {
-                        ToolExecutionError::DomainError(format!("Failed to close window: {}", e))
-                    })?;
+                    let closed = self
+                        .platform
+                        .close_window(title, process_name)
+                        .map_err(|e| {
+                            ToolExecutionError::DomainError(format!(
+                                "Failed to close window: {}",
+                                e
+                            ))
+                        })?;
 
                     if !closed {
                         return Err(ToolExecutionError::DomainError(format!(
@@ -553,16 +627,8 @@ impl DomainExecutor for ComputerDomainExecutor {
                 }
 
                 "move_cursor" => {
-                    let x = args.get("x").and_then(|v| v.as_i64()).ok_or_else(|| {
-                        ToolExecutionError::InvalidArguments(
-                            "Missing required integer 'x'.".to_string(),
-                        )
-                    })? as i32;
-                    let y = args.get("y").and_then(|v| v.as_i64()).ok_or_else(|| {
-                        ToolExecutionError::InvalidArguments(
-                            "Missing required integer 'y'.".to_string(),
-                        )
-                    })? as i32;
+                    let x = parse_coord(args.get("x"), "x")?;
+                    let y = parse_coord(args.get("y"), "y")?;
 
                     self.platform.move_cursor(x, y).map_err(|e| {
                         ToolExecutionError::DomainError(format!("Failed to move cursor: {}", e))
@@ -579,8 +645,8 @@ impl DomainExecutor for ComputerDomainExecutor {
                         .get("button")
                         .and_then(|v| v.as_str())
                         .unwrap_or("left");
-                    let x = args.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
-                    let y = args.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+                    let x = parse_optional_coord(args.get("x"), "x")?;
+                    let y = parse_optional_coord(args.get("y"), "y")?;
 
                     self.platform.click(button, x, y).map_err(|e| {
                         ToolExecutionError::DomainError(format!("Mouse click failed: {}", e))
@@ -594,8 +660,8 @@ impl DomainExecutor for ComputerDomainExecutor {
                 }
 
                 "double_click" => {
-                    let x = args.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
-                    let y = args.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+                    let x = parse_optional_coord(args.get("x"), "x")?;
+                    let y = parse_optional_coord(args.get("y"), "y")?;
 
                     self.platform.double_click(x, y).map_err(|e| {
                         ToolExecutionError::DomainError(format!("Double click failed: {}", e))
@@ -608,8 +674,8 @@ impl DomainExecutor for ComputerDomainExecutor {
                 }
 
                 "right_click" => {
-                    let x = args.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
-                    let y = args.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+                    let x = parse_optional_coord(args.get("x"), "x")?;
+                    let y = parse_optional_coord(args.get("y"), "y")?;
 
                     self.platform.right_click(x, y).map_err(|e| {
                         ToolExecutionError::DomainError(format!("Right click failed: {}", e))
@@ -689,9 +755,16 @@ impl DomainExecutor for ComputerDomainExecutor {
                         .get("direction")
                         .and_then(|v| v.as_str())
                         .unwrap_or("down");
-                    let amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
-                    let x = args.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
-                    let y = args.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+                    let raw_amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(3);
+                    if !(1..=50).contains(&raw_amount) {
+                        return Err(ToolExecutionError::InvalidArguments(format!(
+                            "Scroll amount {} is out of allowed range [1, 50].",
+                            raw_amount
+                        )));
+                    }
+                    let amount = raw_amount as i32;
+                    let x = parse_optional_coord(args.get("x"), "x")?;
+                    let y = parse_optional_coord(args.get("y"), "y")?;
 
                     self.platform
                         .scroll(direction, amount, x, y)
@@ -705,18 +778,10 @@ impl DomainExecutor for ComputerDomainExecutor {
                 }
 
                 "drag" => {
-                    let sx = args.get("start_x").and_then(|v| v.as_i64()).ok_or_else(|| {
-                        ToolExecutionError::InvalidArguments("Missing required 'start_x'.".to_string())
-                    })? as i32;
-                    let sy = args.get("start_y").and_then(|v| v.as_i64()).ok_or_else(|| {
-                        ToolExecutionError::InvalidArguments("Missing required 'start_y'.".to_string())
-                    })? as i32;
-                    let ex = args.get("end_x").and_then(|v| v.as_i64()).ok_or_else(|| {
-                        ToolExecutionError::InvalidArguments("Missing required 'end_x'.".to_string())
-                    })? as i32;
-                    let ey = args.get("end_y").and_then(|v| v.as_i64()).ok_or_else(|| {
-                        ToolExecutionError::InvalidArguments("Missing required 'end_y'.".to_string())
-                    })? as i32;
+                    let sx = parse_coord(args.get("start_x"), "start_x")?;
+                    let sy = parse_coord(args.get("start_y"), "start_y")?;
+                    let ex = parse_coord(args.get("end_x"), "end_x")?;
+                    let ey = parse_coord(args.get("end_y"), "end_y")?;
 
                     self.platform
                         .drag(sx, sy, ex, ey)

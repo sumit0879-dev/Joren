@@ -1003,12 +1003,69 @@ async fn execute_browser_tool_internal(
             .get("url")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        let action_title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         let action_element_id = args
             .get("element_id")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let action_text = args
+        let action_element_tag = args
+            .get("element_tag")
+            .or_else(|| args.get("tag"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let action_element_role = args
+            .get("element_role")
+            .or_else(|| args.get("role"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let action_element_text = args
+            .get("element_text")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let action_aria_label = args
+            .get("element_aria_label")
+            .or_else(|| args.get("aria_label"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let action_href = args
+            .get("element_href")
+            .or_else(|| args.get("href"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let action_input_type = args
+            .get("input_type")
+            .or_else(|| args.get("type"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let action_placeholder = args
+            .get("placeholder")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let action_text_to_type = args
             .get("text")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let action_is_password = args
+            .get("is_password")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || action_input_type
+                .as_deref()
+                .map(|t| t.trim().eq_ignore_ascii_case("password"))
+                .unwrap_or(false);
+        let action_form_action = args
+            .get("form_action")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let action_form_method = args
+            .get("form_method")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let action_parent_region = args
+            .get("parent_region")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
@@ -1016,20 +1073,20 @@ async fn execute_browser_tool_internal(
             tool_name: tool_name.to_string(),
             tab_id: target_tab_id.clone(),
             url: action_url,
-            title: None,
-            element_id: action_element_id.clone(),
-            element_tag: None,
-            element_role: None,
-            element_text: action_text.clone(),
-            element_aria_label: None,
-            element_href: None,
-            input_type: None,
-            placeholder: None,
-            text_to_type: action_text,
-            is_password: false,
-            form_action: None,
-            form_method: None,
-            parent_region: None,
+            title: action_title,
+            element_id: action_element_id,
+            element_tag: action_element_tag,
+            element_role: action_element_role,
+            element_text: action_element_text,
+            element_aria_label: action_aria_label,
+            element_href: action_href,
+            input_type: action_input_type,
+            placeholder: action_placeholder,
+            text_to_type: action_text_to_type,
+            is_password: action_is_password,
+            form_action: action_form_action,
+            form_method: action_form_method,
+            parent_region: action_parent_region,
         };
 
         let assessment = BrowserRiskEngine::assess_risk(&risk_ctx);
@@ -1779,7 +1836,8 @@ async fn execute_browser_tool_internal(
             let folder_id = args.get("folder_id").and_then(|v| v.as_str());
 
             let url_trimmed = url.trim();
-            if !url_trimmed.starts_with("http://") && !url_trimmed.starts_with("https://") {
+            let url_lower = url_trimmed.to_lowercase();
+            if !url_lower.starts_with("http://") && !url_lower.starts_with("https://") {
                 return Ok(BrowserToolExecutionResult {
                     success: false,
                     tool_name: tool_name.to_string(),
@@ -2679,12 +2737,16 @@ async fn execute_browser_tool_internal(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| {
+                    static NEXT_TAB_SEQ: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    let seq = NEXT_TAB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     format!(
-                        "tab_{}",
+                        "tab_{}_{}",
                         std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
-                            .as_millis()
+                            .as_millis(),
+                        seq
                     )
                 });
 

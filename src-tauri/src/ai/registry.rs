@@ -147,11 +147,45 @@ impl ProviderRegistry {
 
     /// Parses custom provider definitions from settings JSON and dynamically registers adapters.
     pub fn load_custom_providers(&mut self, custom_providers_json: &str) {
-        if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(custom_providers_json) {
-            for cp in list {
-                if let Some(adapter) = OpenAICompatibleAdapter::from_json_value(&cp) {
-                    self.register(Arc::new(adapter));
+        const BUILTIN_IDS: &[&str] = &[
+            "groq",
+            "gemini",
+            "openai",
+            "together",
+            "openrouter",
+            "deepseek",
+            "cerebras",
+            "sambanova",
+            "mistral",
+            "huggingface",
+            "local",
+        ];
+
+        if custom_providers_json.trim().is_empty() {
+            return;
+        }
+
+        match serde_json::from_str::<Vec<serde_json::Value>>(custom_providers_json) {
+            Ok(list) => {
+                for cp in list {
+                    if let Some(adapter) = OpenAICompatibleAdapter::from_json_value(&cp) {
+                        let id_lower = adapter.id().to_ascii_lowercase();
+                        if BUILTIN_IDS.contains(&id_lower.as_str()) {
+                            eprintln!(
+                                "[ProviderRegistry] Ignoring custom provider '{}' because it conflicts with a built-in provider ID.",
+                                adapter.id()
+                            );
+                            continue;
+                        }
+                        self.register(Arc::new(adapter));
+                    }
                 }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[ProviderRegistry] Failed to parse customProviders JSON: {}",
+                    e
+                );
             }
         }
     }

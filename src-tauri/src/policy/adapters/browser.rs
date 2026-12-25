@@ -6,7 +6,198 @@ use crate::policy::types::{
 /// Evaluates browser automation actions and DOM interaction proposals.
 pub struct BrowserAdapter;
 
+fn sanitize_url_for_scheme_check(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn is_safe_data_uri(normalized: &str) -> bool {
+    const SAFE_DATA_PREFIXES: &[&str] = &[
+        "data:image/png",
+        "data:image/jpeg",
+        "data:image/jpg",
+        "data:image/gif",
+        "data:image/webp",
+        "data:image/bmp",
+        "data:text/plain",
+    ];
+    SAFE_DATA_PREFIXES.iter().any(|prefix| {
+        normalized.strip_prefix(prefix).map_or(false, |rest| {
+            rest.is_empty() || rest.starts_with(';') || rest.starts_with(',')
+        })
+    })
+}
+
+fn extract_url_host(normalized_http_url: &str) -> Option<String> {
+    let without_scheme = normalized_http_url
+        .strip_prefix("https://")
+        .or_else(|| normalized_http_url.strip_prefix("http://"))?;
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.is_empty() {
+        return None;
+    }
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        // IPv6 literal
+        rest.split(']').next()?.to_string()
+    } else {
+        host_port
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_string()
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+    let mut p = pattern.trim().to_lowercase();
+    if let Some(rest) = p.strip_prefix("https://").or_else(|| p.strip_prefix("http://")) {
+        p = rest.split(['/', '?', '#']).next().unwrap_or("").to_string();
+    }
+    let p = p
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim_end_matches('.');
+    if p.is_empty() {
+        return false;
+    }
+    host == p || host.ends_with(&format!(".{}", p))
+}
+
 impl BrowserAdapter {
+    /// Evaluates a navigation URL against scheme, network, and domain policy constraints.
+    pub fn evaluate_url(
+        target_url: &str,
+        constraints: &PolicyConstraints,
+    ) -> (RiskLevel, PolicyOutcome, String) {
+        let lower_url = sanitize_url_for_scheme_check(target_url);
+
+        // Prohibit dangerous URI schemes (after stripping control chars and whitespace)
+        if lower_url.starts_with("javascript:") {
+            return (
+                RiskLevel::Critical,
+                PolicyOutcome::Blocked,
+                "Arbitrary JavaScript execution via javascript: URL scheme is strictly prohibited."
+                    .to_string(),
+            );
+        }
+
+        if lower_url.starts_with("file:") {
+            return (
+                RiskLevel::Critical,
+                PolicyOutcome::Blocked,
+                "Local filesystem navigation via file: URL scheme is strictly prohibited."
+                    .to_string(),
+            );
+        }
+
+        if lower_url.starts_with("vbscript:") {
+            return (
+                RiskLevel::Critical,
+                PolicyOutcome::Blocked,
+                "Unsafe script execution URI scheme (vbscript:) is prohibited.".to_string(),
+            );
+        }
+
+        if lower_url.starts_with("data:") {
+            if !is_safe_data_uri(&lower_url) {
+                return (
+                    RiskLevel::Critical,
+                    PolicyOutcome::Blocked,
+                    "Unsafe data: URI MIME type is prohibited (blocks HTML, SVG, XHTML, JS, XML, etc.).".to_string(),
+                );
+            }
+            return (
+                RiskLevel::Low,
+                PolicyOutcome::Allow,
+                "Safe static data: URI permitted.".to_string(),
+            );
+        }
+
+        // Check external native protocol handlers
+        if !lower_url.starts_with("http://")
+            && !lower_url.starts_with("https://")
+            && !lower_url.starts_with("about:")
+            && lower_url.contains(':')
+        {
+            return (
+                RiskLevel::High,
+                PolicyOutcome::Blocked,
+                format!(
+                    "External native protocol '{}' is blocked from autonomous execution.",
+                    lower_url.split(':').next().unwrap_or("")
+                ),
+            );
+        }
+
+        if lower_url.starts_with("http://") || lower_url.starts_with("https://") {
+            // Network constraint check
+            if !constraints.allow_network_access {
+                return (
+                    RiskLevel::High,
+                    PolicyOutcome::Blocked,
+                    "Network access is disabled in current policy constraints.".to_string(),
+                );
+            }
+
+            let Some(host) = extract_url_host(&lower_url) else {
+                return (
+                    RiskLevel::High,
+                    PolicyOutcome::Blocked,
+                    "Malformed HTTP/HTTPS URL: missing valid host.".to_string(),
+                );
+            };
+
+            if constraints
+                .blocked_domains
+                .iter()
+                .any(|d| host_matches_pattern(&host, d))
+            {
+                return (
+                    RiskLevel::High,
+                    PolicyOutcome::Blocked,
+                    format!("Domain '{}' is blocked by policy constraints.", host),
+                );
+            }
+
+            if !constraints.allowed_domains.is_empty()
+                && !constraints
+                    .allowed_domains
+                    .iter()
+                    .any(|d| host_matches_pattern(&host, d))
+            {
+                return (
+                    RiskLevel::High,
+                    PolicyOutcome::Blocked,
+                    format!(
+                        "Domain '{}' is not in the allowed_domains policy list.",
+                        host
+                    ),
+                );
+            }
+        }
+
+        (
+            RiskLevel::Low,
+            PolicyOutcome::Allow,
+            "Standard HTTP/HTTPS navigation approved.".to_string(),
+        )
+    }
+
     pub fn evaluate(
         req: &ActionRequest,
         _ctx: &PolicyContext,
@@ -31,64 +222,7 @@ impl BrowserAdapter {
             };
 
             if let Some(target_url) = url_str {
-                let lower_url = target_url.trim().to_lowercase();
-
-                // Prohibit dangerous URI schemes
-                if lower_url.starts_with("javascript:") {
-                    return (
-                        RiskLevel::Critical,
-                        PolicyOutcome::Blocked,
-                        "Arbitrary JavaScript execution via javascript: URL scheme is strictly prohibited.".to_string(),
-                    );
-                }
-
-                if lower_url.starts_with("file:") {
-                    return (
-                        RiskLevel::Critical,
-                        PolicyOutcome::Blocked,
-                        "Local filesystem navigation via file: URL scheme is strictly prohibited."
-                            .to_string(),
-                    );
-                }
-
-                if lower_url.starts_with("data:text/html") || lower_url.starts_with("vbscript:") {
-                    return (
-                        RiskLevel::Critical,
-                        PolicyOutcome::Blocked,
-                        "Unsafe data: or script execution URI scheme is prohibited.".to_string(),
-                    );
-                }
-
-                // Check external native protocol handlers
-                if !lower_url.starts_with("http://")
-                    && !lower_url.starts_with("https://")
-                    && !lower_url.starts_with("about:")
-                    && lower_url.contains(':')
-                {
-                    return (
-                        RiskLevel::High,
-                        PolicyOutcome::Blocked,
-                        format!(
-                            "External native protocol '{}' is blocked from autonomous execution.",
-                            lower_url.split(':').next().unwrap_or("")
-                        ),
-                    );
-                }
-
-                // Network constraint check
-                if !constraints.allow_network_access {
-                    return (
-                        RiskLevel::High,
-                        PolicyOutcome::Blocked,
-                        "Network access is disabled in current policy constraints.".to_string(),
-                    );
-                }
-
-                return (
-                    RiskLevel::Low,
-                    PolicyOutcome::Allow,
-                    "Standard HTTP/HTTPS navigation approved.".to_string(),
-                );
+                return Self::evaluate_url(&target_url, constraints);
             } else if op == "new_tab" || op == "browser_new_tab" {
                 return (
                     RiskLevel::Low,
@@ -129,8 +263,6 @@ impl BrowserAdapter {
                 | "hover"
                 | "scroll_into_view"
                 | "highlight"
-                | "get_cookies"
-                | "get_storage"
                 | "emulate_device"
                 | "emulate_media"
                 | "set_offline"
@@ -138,15 +270,16 @@ impl BrowserAdapter {
             return (
                 RiskLevel::Low,
                 PolicyOutcome::Allow,
-                "Passive observation, storage query, or standard navigation action permitted."
-                    .to_string(),
+                "Passive observation or standard navigation action permitted.".to_string(),
             );
         }
 
-        // 2b. Destructive or Sensitive Storage & Download Operations
+        // 2b. Destructive or Sensitive Storage, Cookie & Download Operations
         if matches!(
             op.as_str(),
-            "history_delete"
+            "get_cookies"
+                | "get_storage"
+                | "history_delete"
                 | "history_clear"
                 | "bookmark_remove"
                 | "download_cancel"
@@ -163,7 +296,7 @@ impl BrowserAdapter {
                 RiskLevel::High,
                 PolicyOutcome::ConfirmationRequired,
                 format!(
-                    "High consequence browser operation '{}' requires explicit operator confirmation.",
+                    "Sensitive or high-consequence browser operation '{}' requires explicit operator confirmation.",
                     op
                 ),
             );
@@ -302,11 +435,14 @@ impl BrowserAdapter {
             );
         }
 
-        // Default browser action fallback
+        // Default browser action fallback (fail-closed)
         (
-            RiskLevel::Medium,
-            PolicyOutcome::Allow,
-            "Browser operation evaluated under standard policies.".to_string(),
+            RiskLevel::High,
+            PolicyOutcome::ConfirmationRequired,
+            format!(
+                "Unknown browser operation '{}' requires explicit operator confirmation.",
+                op
+            ),
         )
     }
 }

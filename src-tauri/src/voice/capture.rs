@@ -231,13 +231,13 @@ struct ActiveCapture {
 }
 
 /// Native hardware audio capture driver using `cpal`.
+/// Never falls back to synthetic audio; returns explicit `VoiceError` on hardware or stream failure.
 pub struct NativeCpalCaptureDriver {
     state: Arc<RwLock<CaptureState>>,
     current_device_id: Arc<RwLock<Option<String>>>,
     current_device_name: Arc<RwLock<Option<String>>>,
     device_provider: Arc<dyn super::devices::AudioDeviceProvider>,
     active_capture: Arc<std::sync::Mutex<Option<ActiveCapture>>>,
-    mock_fallback: MockAudioCaptureDriver,
 }
 
 impl NativeCpalCaptureDriver {
@@ -252,7 +252,6 @@ impl NativeCpalCaptureDriver {
             current_device_name: Arc::new(RwLock::new(None)),
             device_provider,
             active_capture: Arc::new(std::sync::Mutex::new(None)),
-            mock_fallback: MockAudioCaptureDriver::new(),
         }
     }
 }
@@ -264,18 +263,21 @@ impl Default for NativeCpalCaptureDriver {
 }
 
 impl AudioCaptureDriver for NativeCpalCaptureDriver {
-    fn start_capture(&self, session_id: &VoiceSessionId) -> Result<(), VoiceError> {
-        let mut st = self.state.write().unwrap();
+    fn start_capture(&self, _session_id: &VoiceSessionId) -> Result<(), VoiceError> {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         if *st == CaptureState::Recording {
             return Err(VoiceError::CaptureConflict(
                 "Native audio capture is already active".to_string(),
             ));
         }
-        *st = CaptureState::Recording;
 
-        // Attempt to initialize real hardware input stream via CPAL
+        // Initialize real hardware input stream via CPAL (never emit synthetic fallback audio)
         let host = rodio::cpal::default_host();
-        let target_device_id = self.current_device_id.read().unwrap().clone();
+        let target_device_id = self
+            .current_device_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
         let device = if let Some(ref target_id) = target_device_id {
             let mut found = None;
@@ -296,25 +298,26 @@ impl AudioCaptureDriver for NativeCpalCaptureDriver {
         }
         .or_else(|| host.default_input_device());
 
-        let device = match device {
-            Some(dev) => dev,
-            None => {
-                eprintln!("[NativeCpalCaptureDriver] No hardware input device found, using fallback");
-                return self.mock_fallback.start_capture(session_id);
-            }
-        };
+        let device = device.ok_or_else(|| {
+            VoiceError::MicrophoneUnavailable(
+                "No hardware microphone input device detected.".to_string(),
+            )
+        })?;
 
-        let default_config = match device.default_input_config() {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                eprintln!("[NativeCpalCaptureDriver] Failed to get default input config: {}, using fallback", e);
-                return self.mock_fallback.start_capture(session_id);
-            }
-        };
+        let default_config = device.default_input_config().map_err(|e| {
+            VoiceError::MicrophoneUnavailable(format!(
+                "Failed to query default microphone input config: {}",
+                e
+            ))
+        })?;
 
         let sample_rate = default_config.sample_rate();
         let channels = default_config.channels();
         let sample_format = default_config.sample_format();
+        let max_samples = (sample_rate as usize)
+            .saturating_mul(channels as usize)
+            .saturating_mul(super::audio::MAX_CAPTURE_DURATION_MS as usize)
+            / 1000;
 
         let buffer = Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
         let buffer_clone = buffer.clone();
@@ -328,7 +331,48 @@ impl AudioCaptureDriver for NativeCpalCaptureDriver {
                 &default_config.into(),
                 move |data: &[f32], _: &rodio::cpal::InputCallbackInfo| {
                     if let Ok(mut lock) = buffer_clone.lock() {
-                        lock.extend_from_slice(data);
+                        let remaining = max_samples.saturating_sub(lock.len());
+                        if remaining == 0 {
+                            return;
+                        }
+                        let take = data.len().min(remaining);
+                        for &s in &data[..take] {
+                            lock.push(s.clamp(-1.0, 1.0));
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::F64 => device.build_input_stream(
+                &default_config.into(),
+                move |data: &[f64], _: &rodio::cpal::InputCallbackInfo| {
+                    if let Ok(mut lock) = buffer_clone.lock() {
+                        let remaining = max_samples.saturating_sub(lock.len());
+                        if remaining == 0 {
+                            return;
+                        }
+                        let take = data.len().min(remaining);
+                        for &s in &data[..take] {
+                            lock.push((s as f32).clamp(-1.0, 1.0));
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::I32 => device.build_input_stream(
+                &default_config.into(),
+                move |data: &[i32], _: &rodio::cpal::InputCallbackInfo| {
+                    if let Ok(mut lock) = buffer_clone.lock() {
+                        let remaining = max_samples.saturating_sub(lock.len());
+                        if remaining == 0 {
+                            return;
+                        }
+                        let take = data.len().min(remaining);
+                        for &s in &data[..take] {
+                            lock.push((s as f32 / 2_147_483_648.0).clamp(-1.0, 1.0));
+                        }
                     }
                 },
                 err_fn,
@@ -338,13 +382,13 @@ impl AudioCaptureDriver for NativeCpalCaptureDriver {
                 &default_config.into(),
                 move |data: &[i16], _: &rodio::cpal::InputCallbackInfo| {
                     if let Ok(mut lock) = buffer_clone.lock() {
-                        for &s in data {
-                            let norm = if s >= 0 {
-                                s as f32 / i16::MAX as f32
-                            } else {
-                                -(s as f32 / i16::MIN as f32)
-                            };
-                            lock.push(norm.clamp(-1.0, 1.0));
+                        let remaining = max_samples.saturating_sub(lock.len());
+                        if remaining == 0 {
+                            return;
+                        }
+                        let take = data.len().min(remaining);
+                        for &s in &data[..take] {
+                            lock.push((s as f32 / 32768.0).clamp(-1.0, 1.0));
                         }
                     }
                 },
@@ -355,76 +399,133 @@ impl AudioCaptureDriver for NativeCpalCaptureDriver {
                 &default_config.into(),
                 move |data: &[u16], _: &rodio::cpal::InputCallbackInfo| {
                     if let Ok(mut lock) = buffer_clone.lock() {
-                        for &s in data {
-                            let f = (s as f32 - 32768.0) / 32768.0;
-                            lock.push(f.clamp(-1.0, 1.0));
+                        let remaining = max_samples.saturating_sub(lock.len());
+                        if remaining == 0 {
+                            return;
+                        }
+                        let take = data.len().min(remaining);
+                        for &s in &data[..take] {
+                            lock.push(((s as f32 - 32768.0) / 32768.0).clamp(-1.0, 1.0));
                         }
                     }
                 },
                 err_fn,
                 None,
             ),
-            _ => {
-                eprintln!("[NativeCpalCaptureDriver] Unsupported sample format {:?}, using fallback", sample_format);
-                return self.mock_fallback.start_capture(session_id);
+            SampleFormat::I8 => device.build_input_stream(
+                &default_config.into(),
+                move |data: &[i8], _: &rodio::cpal::InputCallbackInfo| {
+                    if let Ok(mut lock) = buffer_clone.lock() {
+                        let remaining = max_samples.saturating_sub(lock.len());
+                        if remaining == 0 {
+                            return;
+                        }
+                        let take = data.len().min(remaining);
+                        for &s in &data[..take] {
+                            lock.push((s as f32 / 128.0).clamp(-1.0, 1.0));
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::U8 => device.build_input_stream(
+                &default_config.into(),
+                move |data: &[u8], _: &rodio::cpal::InputCallbackInfo| {
+                    if let Ok(mut lock) = buffer_clone.lock() {
+                        let remaining = max_samples.saturating_sub(lock.len());
+                        if remaining == 0 {
+                            return;
+                        }
+                        let take = data.len().min(remaining);
+                        for &s in &data[..take] {
+                            lock.push(((s as f32 - 128.0) / 128.0).clamp(-1.0, 1.0));
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            other => {
+                return Err(VoiceError::MicrophoneUnavailable(format!(
+                    "Unsupported microphone sample format: {:?}",
+                    other
+                )));
             }
         };
 
-        let stream = match stream_result {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[NativeCpalCaptureDriver] Failed to build input stream: {}, using fallback", e);
-                return self.mock_fallback.start_capture(session_id);
-            }
-        };
+        let stream = stream_result.map_err(|e| {
+            VoiceError::MicrophoneUnavailable(format!(
+                "Failed to build microphone input stream: {}",
+                e
+            ))
+        })?;
 
-        if let Err(e) = stream.play() {
-            eprintln!("[NativeCpalCaptureDriver] Failed to play input stream: {}, using fallback", e);
-            return self.mock_fallback.start_capture(session_id);
-        }
+        stream.play().map_err(|e| {
+            VoiceError::MicrophoneUnavailable(format!(
+                "Failed to start microphone input stream: {}",
+                e
+            ))
+        })?;
 
-        let mut lock = self.active_capture.lock().unwrap();
+        let mut lock = self
+            .active_capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *lock = Some(ActiveCapture {
             _stream: stream,
             sample_rate,
             channels,
             buffer,
         });
+        *st = CaptureState::Recording;
 
         Ok(())
     }
 
     fn stop_capture(&self) -> Result<AudioBuffer, VoiceError> {
-        let mut st = self.state.write().unwrap();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         *st = CaptureState::Idle;
 
         let active = {
-            let mut lock = self.active_capture.lock().unwrap();
+            let mut lock = self
+                .active_capture
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             lock.take()
         };
 
-        if let Some(active) = active {
-            let samples = active.buffer.lock().unwrap().clone();
-            if !samples.is_empty() {
-                return Ok(AudioBuffer::new(active.sample_rate, active.channels, samples));
-            }
+        let active = active.ok_or_else(|| {
+            VoiceError::MicrophoneUnavailable("No active microphone capture stream.".to_string())
+        })?;
+
+        let samples = {
+            let mut buf_lock = active.buffer.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *buf_lock)
+        };
+        if samples.is_empty() {
+            return Err(VoiceError::MicrophoneUnavailable(
+                "Microphone capture produced 0 audio samples.".to_string(),
+            ));
         }
 
-        self.mock_fallback.stop_capture()
+        Ok(AudioBuffer::new(active.sample_rate, active.channels, samples))
     }
 
     fn cancel_capture(&self) -> Result<(), VoiceError> {
-        let mut st = self.state.write().unwrap();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         *st = CaptureState::Idle;
 
-        let mut lock = self.active_capture.lock().unwrap();
+        let mut lock = self
+            .active_capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *lock = None;
-
-        self.mock_fallback.cancel_capture()
+        Ok(())
     }
 
     fn state(&self) -> CaptureState {
-        *self.state.read().unwrap()
+        *self.state.read().unwrap_or_else(|e| e.into_inner())
     }
 
     fn owner(&self) -> CaptureOwner {
@@ -442,16 +543,28 @@ impl AudioCaptureDriver for NativeCpalCaptureDriver {
             None
         };
 
-        *self.current_device_id.write().unwrap() = device_id;
-        *self.current_device_name.write().unwrap() = name;
+        *self
+            .current_device_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = device_id;
+        *self
+            .current_device_name
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = name;
         Ok(())
     }
 
     fn current_device_id(&self) -> Option<String> {
-        self.current_device_id.read().unwrap().clone()
+        self.current_device_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn current_device_name(&self) -> Option<String> {
-        self.current_device_name.read().unwrap().clone()
+        self.current_device_name
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }

@@ -65,8 +65,53 @@ import type {
   BrowserTabGroup,
 } from '../types';
 
+const sanitizeReaderHtml = (rawHtml: string): string => {
+  if (!rawHtml || typeof DOMParser === 'undefined') return '';
+  const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+  const blockedTags = [
+    'script',
+    'style',
+    'iframe',
+    'object',
+    'embed',
+    'svg',
+    'math',
+    'link',
+    'meta',
+    'base',
+    'form',
+    'input',
+    'button',
+    'textarea',
+    'select',
+    'noscript',
+    'template',
+  ];
+  for (const tag of blockedTags) {
+    doc.querySelectorAll(tag).forEach((el) => el.remove());
+  }
+  const urlAttrs = ['href', 'src', 'xlink:href', 'formaction', 'action'];
+  const dangerousScheme = /^(javascript|vbscript|data):/i;
+  doc.querySelectorAll('*').forEach((el) => {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on') || name === 'srcdoc') {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (urlAttrs.includes(name)) {
+        const cleaned = attr.value.replace(/[\x00-\x20\x7f]+/g, '');
+        if (dangerousScheme.test(cleaned)) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    }
+  });
+  return doc.body.innerHTML;
+};
+
 export const BrowserView: React.FC = () => {
-  const { isTelemetryOpen } = useApp();
+  const { isTelemetryOpen, showToast } = useApp();
   const [browserState, setBrowserState] = useState<BrowserMultiStateInfo>({
     tabs: [],
     active_tab_id: null,
@@ -99,6 +144,9 @@ export const BrowserView: React.FC = () => {
   const [isFetchingProfiles, setIsFetchingProfiles] = useState(false);
 
   const [privacyStatus, setPrivacyStatus] = useState<PrivacyStatus | null>(null);
+  const [newProfileName, setNewProfileName] = useState('');
+  const [newAllowlistDomain, setNewAllowlistDomain] = useState('');
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
 
   // Utilities: Find in Page, Reader Mode, Zoom, Save
   const [showFindHud, setShowFindHud] = useState(false);
@@ -134,7 +182,9 @@ export const BrowserView: React.FC = () => {
   const [isTabSearchOpen, setIsTabSearchOpen] = useState(false);
   const [showBookmarksBar, setShowBookmarksBar] = useState(true);
   const downloadsDrawerRef = useRef<HTMLDivElement>(null);
+  const downloadsBtnRef = useRef<HTMLButtonElement>(null);
   const overflowMenuRef = useRef<HTMLDivElement>(null);
+  const overflowBtnRef = useRef<HTMLButtonElement>(null);
   const tabSearchRef = useRef<HTMLDivElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
 
@@ -148,13 +198,28 @@ export const BrowserView: React.FC = () => {
   // Click-outside listener for floating drawers
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (downloadsDrawerRef.current && !downloadsDrawerRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        isDownloadsDrawerOpen &&
+        downloadsDrawerRef.current &&
+        !downloadsDrawerRef.current.contains(target) &&
+        !downloadsBtnRef.current?.contains(target)
+      ) {
         setIsDownloadsDrawerOpen(false);
       }
-      if (overflowMenuRef.current && !overflowMenuRef.current.contains(e.target as Node)) {
+      if (
+        isOverflowMenuOpen &&
+        overflowMenuRef.current &&
+        !overflowMenuRef.current.contains(target) &&
+        !overflowBtnRef.current?.contains(target)
+      ) {
         setIsOverflowMenuOpen(false);
       }
-      if (tabSearchRef.current && !tabSearchRef.current.contains(e.target as Node)) {
+      if (
+        isTabSearchOpen &&
+        tabSearchRef.current &&
+        !tabSearchRef.current.contains(target)
+      ) {
         setIsTabSearchOpen(false);
       }
     };
@@ -200,7 +265,7 @@ export const BrowserView: React.FC = () => {
       const r = tabSearchRef.current.getBoundingClientRect();
       cutouts.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
     }
-    browserController.setClippingRegion(cutouts);
+    browserController.setClippingRegion(cutouts, 'browser');
   }, [isDownloadsDrawerOpen, isOverflowMenuOpen, isTabSearchOpen, contextMenu]);
 
   const activeProfileName = useMemo(() => {
@@ -224,7 +289,9 @@ export const BrowserView: React.FC = () => {
   const isBookmarksPage = activeTab?.url === 'joren://bookmarks' || activeTab?.url === 'edith://bookmarks';
   const isDownloadsPage = activeTab?.url === 'joren://downloads' || activeTab?.url === 'edith://downloads';
   const isSettingsPage = activeTab?.url === 'joren://settings' || activeTab?.url === 'edith://settings';
-  const isInternalPage = isNewTab || isHistoryPage || isBookmarksPage || isDownloadsPage || isSettingsPage;
+  const isProfilesPage = activeTab?.url === 'joren://profiles' || activeTab?.url === 'edith://profiles';
+  const isPrivacyPage = activeTab?.url === 'joren://privacy' || activeTab?.url === 'edith://privacy';
+  const isInternalPage = isNewTab || isHistoryPage || isBookmarksPage || isDownloadsPage || isSettingsPage || isProfilesPage || isPrivacyPage;
 
   // --- Data Fetching Callbacks ---
   const fetchHistory = useCallback(async (query?: string) => {
@@ -399,6 +466,7 @@ export const BrowserView: React.FC = () => {
     fetchBookmarks();
     fetchDownloads();
     fetchProfiles();
+    fetchPrivacyStatus();
     fetchTabGroups();
 
     // Initial tab creation if none exist
@@ -684,12 +752,15 @@ export const BrowserView: React.FC = () => {
 
   // --- Tier A & Tier B Native Menus (Zero Airspace Occlusion & Zero Webpage Shifting) ---
 
-  // 1. Tab Context Menu
-  // 1. Tab Context Menu
+  // 1. Tab Context Menu (clamped to viewport bounds)
   const handleTabContextMenu = useCallback((e: React.MouseEvent, tabId: string) => {
     e.preventDefault();
     e.stopPropagation();
-    setContextMenu({ x: e.clientX, y: e.clientY, tabId });
+    const menuW = 210;
+    const menuH = 260;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+    setContextMenu({ x, y, tabId });
   }, []);
 
   // 2. History Quick Handler: Open in a new tab without displacing active website
@@ -840,6 +911,12 @@ export const BrowserView: React.FC = () => {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        handleSavePageHtml();
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) {
         e.preventDefault();
         handleZoomIn();
@@ -874,7 +951,7 @@ export const BrowserView: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleCreateNewTab, handleReopenTab, handleCloseTab, browserState.tabs, browserState.active_tab_id, handleSwitchTab, handleNavigate, handleToggleBookmarkActiveTab, handleOpenFind, handlePrint, handleZoomIn, handleZoomOut, handleZoomReset]);
+  }, [handleCreateNewTab, handleReopenTab, handleCloseTab, browserState.tabs, browserState.active_tab_id, handleSwitchTab, handleNavigate, handleToggleBookmarkActiveTab, handleOpenFind, handlePrint, handleSavePageHtml, handleZoomIn, handleZoomOut, handleZoomReset]);
 
   // Omnibox Escape & Enter Handling
   const handleOmniboxKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -1140,6 +1217,7 @@ export const BrowserView: React.FC = () => {
           )}
 
           <button
+            ref={downloadsBtnRef}
             type="button"
             onClick={handleDownloadsMenu}
             className="relative w-8 h-8 rounded-full flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/[0.1] transition cursor-pointer"
@@ -1174,6 +1252,7 @@ export const BrowserView: React.FC = () => {
           </button>
 
           <button
+            ref={overflowBtnRef}
             type="button"
             onClick={handleOverflowMenu}
             className="w-8 h-8 rounded-full flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/[0.1] transition cursor-pointer"
@@ -1578,18 +1657,39 @@ export const BrowserView: React.FC = () => {
                   <History className="w-5 h-5 text-cyan-400" />
                   Browsing History ({historyList.length} items)
                 </div>
-                <button
-                  onClick={async () => {
-                    if (confirm('Clear all browsing history?')) {
-                      await browserController.clearHistory();
-                      fetchHistory();
-                    }
-                  }}
-                  className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-red-950/40 hover:bg-red-900/40 text-red-300 border border-red-500/30 text-xs transition"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Clear All History
-                </button>
+                {confirmClearHistory ? (
+                  <div className="flex items-center gap-1.5 text-xs">
+                    <span className="text-red-300">Clear all?</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await browserController.clearHistory();
+                        setConfirmClearHistory(false);
+                        fetchHistory();
+                        showToast('Browsing history cleared.', 'info');
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold transition"
+                    >
+                      Confirm
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearHistory(false)}
+                      className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-slate-300 transition"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearHistory(true)}
+                    className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-red-950/40 hover:bg-red-900/40 text-red-300 border border-red-500/30 text-xs transition"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Clear All History
+                  </button>
+                )}
               </div>
 
               {/* History Search */}
@@ -1871,11 +1971,9 @@ export const BrowserView: React.FC = () => {
                 <div className="flex items-center gap-2.5 mt-1">
                   <button
                     onClick={async () => {
-                      if (confirm('Clear all browsing history?')) {
-                        await browserController.clearHistory();
-                        fetchHistory();
-                        alert('History cleared.');
-                      }
+                      await browserController.clearHistory();
+                      fetchHistory();
+                      showToast('Browsing history cleared.', 'info');
                     }}
                     className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-200 border border-white/10 text-xs transition"
                   >
@@ -1885,7 +1983,7 @@ export const BrowserView: React.FC = () => {
                     onClick={async () => {
                       await browserController.clearDownloads();
                       fetchDownloads();
-                      alert('Download records cleared.');
+                      showToast('Download records cleared.', 'info');
                     }}
                     className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-200 border border-white/10 text-xs transition"
                   >
@@ -1900,6 +1998,292 @@ export const BrowserView: React.FC = () => {
                 <div>Engine: Chromium Embedded Framework (CEF 156) + Joren Core</div>
                 <div>Isolation: Active profile directory ({activeProfileName})</div>
               </div>
+            </div>
+          </div>
+        ) : isProfilesPage ? (
+          /* --- joren://profiles --- */
+          <div className="w-full h-full overflow-y-auto p-8 flex flex-col items-center animate-fadeIn z-20 font-mono">
+            <div className="max-w-3xl w-full flex flex-col gap-5">
+              <div className="flex items-center justify-between border-b border-white/10 pb-4">
+                <div className="flex items-center gap-2.5 text-lg font-bold text-blue-300">
+                  <Users className="w-5 h-5 text-blue-400" />
+                  Browser Profiles ({profilesList.length})
+                </div>
+                <button
+                  type="button"
+                  onClick={fetchProfiles}
+                  className="px-3 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 text-xs transition"
+                >
+                  Refresh
+                </button>
+              </div>
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const name = newProfileName.trim();
+                  if (!name) return;
+                  try {
+                    await browserController.createProfile(name, 'USER');
+                    setNewProfileName('');
+                    await fetchProfiles();
+                    showToast(`Profile "${name}" created.`, 'success');
+                  } catch (err: any) {
+                    showToast(`Failed to create profile: ${err?.message || err}`, 'error');
+                  }
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={newProfileName}
+                  onChange={(e) => setNewProfileName(e.target.value)}
+                  placeholder="New profile name (e.g. Work, Research)..."
+                  className="flex-1 bg-[#080e1c] border border-white/10 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500/50"
+                />
+                <button
+                  type="submit"
+                  disabled={!newProfileName.trim()}
+                  className="px-4 py-2 rounded-xl bg-blue-500 hover:bg-blue-400 text-slate-950 font-bold text-xs transition disabled:opacity-40 flex items-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Create Profile
+                </button>
+              </form>
+
+              {isFetchingProfiles && profilesList.length === 0 ? (
+                <div className="text-center py-10 text-slate-500 text-xs">Loading profiles...</div>
+              ) : profilesList.length === 0 ? (
+                <div className="text-center py-10 text-slate-500 text-xs">No profiles found.</div>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {profilesList.map((profile) => (
+                    <div
+                      key={profile.id}
+                      className={`p-3.5 rounded-xl border flex items-center justify-between gap-3 transition ${
+                        profile.is_active
+                          ? 'bg-blue-950/35 border-blue-500/50'
+                          : 'bg-black/40 border-white/5 hover:border-white/20'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-full bg-blue-500/15 border border-blue-500/30 flex items-center justify-center shrink-0">
+                          <User className="w-4 h-4 text-blue-300" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold text-white truncate">{profile.name}</span>
+                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/5 text-slate-300 uppercase">
+                              {profile.profile_type}
+                            </span>
+                            {profile.is_active && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-bold">
+                                ACTIVE
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-500 truncate mt-0.5">{profile.user_data_dir}</div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {!profile.is_active && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await browserController.switchProfile(profile.id);
+                                await fetchProfiles();
+                                showToast(`Switched to profile "${profile.name}".`, 'info');
+                              } catch (err: any) {
+                                showToast(`Failed to switch profile: ${err?.message || err}`, 'error');
+                              }
+                            }}
+                            className="px-3 py-1 rounded-lg bg-blue-500/20 hover:bg-blue-500/30 text-blue-200 border border-blue-500/30 text-[11px] font-semibold transition"
+                          >
+                            Switch
+                          </button>
+                        )}
+                        {!profile.is_default && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await browserController.deleteProfile(profile.id);
+                                await fetchProfiles();
+                                showToast(`Deleted profile "${profile.name}".`, 'info');
+                              } catch (err: any) {
+                                showToast(`Failed to delete profile: ${err?.message || err}`, 'error');
+                              }
+                            }}
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition"
+                            title="Delete profile"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : isPrivacyPage ? (
+          /* --- joren://privacy --- */
+          <div className="w-full h-full overflow-y-auto p-8 flex flex-col items-center animate-fadeIn z-20 font-mono">
+            <div className="max-w-3xl w-full flex flex-col gap-5">
+              <div className="flex items-center justify-between border-b border-white/10 pb-4">
+                <div className="flex items-center gap-2.5 text-lg font-bold text-emerald-300">
+                  <ShieldCheck className="w-5 h-5 text-emerald-400" />
+                  Privacy &amp; Content Blocking
+                </div>
+                <button
+                  type="button"
+                  onClick={() => fetchPrivacyStatus(activeTab?.id)}
+                  className="px-3 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 text-xs transition"
+                >
+                  Refresh
+                </button>
+              </div>
+
+              {!privacyStatus ? (
+                <div className="text-center py-10 text-slate-500 text-xs">Loading privacy status...</div>
+              ) : (
+                <>
+                  <div className="p-4 rounded-2xl bg-[#040813]/80 border border-white/10 flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-xs font-bold text-white">Shields &amp; Tracker Protection</div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        Blocks ads, known trackers, and sends privacy preference signals (DNT / GPC).
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const next = !privacyStatus.enabled;
+                          await browserController.togglePrivacyProtection(next);
+                          await fetchPrivacyStatus(activeTab?.id);
+                          showToast(`Privacy protection ${next ? 'enabled' : 'disabled'}.`, 'info');
+                        } catch (err: any) {
+                          showToast(`Failed to update privacy setting: ${err?.message || err}`, 'error');
+                        }
+                      }}
+                      className={`px-4 py-1.5 rounded-xl text-xs font-bold transition shrink-0 ${
+                        privacyStatus.enabled
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {privacyStatus.enabled ? 'ENABLED' : 'DISABLED'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                    <div className="p-3 rounded-xl bg-black/40 border border-white/5">
+                      <div className="text-[10px] text-slate-500 uppercase">Rules Loaded</div>
+                      <div className="text-base font-bold text-cyan-300 mt-1">{privacyStatus.total_rules_loaded}</div>
+                    </div>
+                    <div className="p-3 rounded-xl bg-black/40 border border-white/5">
+                      <div className="text-[10px] text-slate-500 uppercase">Block Ads</div>
+                      <div className={`text-sm font-bold mt-1 ${privacyStatus.block_ads ? 'text-emerald-400' : 'text-slate-500'}`}>
+                        {privacyStatus.block_ads ? 'ON' : 'OFF'}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-xl bg-black/40 border border-white/5">
+                      <div className="text-[10px] text-slate-500 uppercase">Block Trackers</div>
+                      <div className={`text-sm font-bold mt-1 ${privacyStatus.block_trackers ? 'text-emerald-400' : 'text-slate-500'}`}>
+                        {privacyStatus.block_trackers ? 'ON' : 'OFF'}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-xl bg-black/40 border border-white/5">
+                      <div className="text-[10px] text-slate-500 uppercase">DNT / GPC</div>
+                      <div className="text-sm font-bold text-slate-200 mt-1">
+                        {privacyStatus.send_dnt ? 'DNT' : '—'} / {privacyStatus.send_gpc ? 'GPC' : '—'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {privacyStatus.tab_stats && (
+                    <div className="p-4 rounded-2xl bg-[#040813]/80 border border-white/10 space-y-2 text-xs">
+                      <div className="font-bold text-slate-200">Current Tab Stats</div>
+                      <div className="text-[11px] text-slate-400">Origin: {privacyStatus.tab_stats.current_origin || 'N/A'}</div>
+                      <div className="flex items-center gap-4 text-[11px]">
+                        <span>Blocked total: <strong className="text-emerald-400">{privacyStatus.tab_stats.blocked_total}</strong></span>
+                        <span>Ads: <strong className="text-cyan-300">{privacyStatus.tab_stats.blocked_ads}</strong></span>
+                        <span>Trackers: <strong className="text-amber-300">{privacyStatus.tab_stats.blocked_trackers}</strong></span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="p-4 rounded-2xl bg-[#040813]/80 border border-white/10 space-y-3 text-xs">
+                    <div className="font-bold text-slate-200">
+                      Allowlisted Domains ({privacyStatus.allowlisted_domains.length})
+                    </div>
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const domain = newAllowlistDomain.trim();
+                        if (!domain) return;
+                        try {
+                          await browserController.allowlistDomain(domain);
+                          setNewAllowlistDomain('');
+                          await fetchPrivacyStatus(activeTab?.id);
+                          showToast(`Allowlisted "${domain}".`, 'success');
+                        } catch (err: any) {
+                          showToast(`Failed to allowlist domain: ${err?.message || err}`, 'error');
+                        }
+                      }}
+                      className="flex items-center gap-2"
+                    >
+                      <input
+                        type="text"
+                        value={newAllowlistDomain}
+                        onChange={(e) => setNewAllowlistDomain(e.target.value)}
+                        placeholder="example.com"
+                        className="flex-1 bg-black/50 border border-white/10 rounded-xl px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500/50"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!newAllowlistDomain.trim()}
+                        className="px-3.5 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 font-bold transition disabled:opacity-40"
+                      >
+                        Add
+                      </button>
+                    </form>
+                    {privacyStatus.allowlisted_domains.length === 0 ? (
+                      <div className="text-[11px] text-slate-500">No domains allowlisted.</div>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {privacyStatus.allowlisted_domains.map((domain) => (
+                          <span
+                            key={domain}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-[11px] text-slate-200"
+                          >
+                            <span>{domain}</span>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await browserController.removeAllowlistDomain(domain);
+                                  await fetchPrivacyStatus(activeTab?.id);
+                                  showToast(`Removed "${domain}" from allowlist.`, 'info');
+                                } catch (err: any) {
+                                  showToast(`Failed to remove domain: ${err?.message || err}`, 'error');
+                                }
+                              }}
+                              className="text-slate-400 hover:text-rose-400 transition"
+                              title="Remove from allowlist"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           </div>
         ) : null}
@@ -1983,13 +2367,25 @@ export const BrowserView: React.FC = () => {
         {/* Reader Mode Surface */}
         {activeTab?.is_reader_mode && !isInternalPage && (
           <div className={`absolute inset-0 z-30 overflow-y-auto flex flex-col transition-colors duration-200 ${
-            readerTheme === 'sepia' ? 'bg-[#f4ecd8] text-[#5b4636]' : readerTheme === 'onyx' ? 'bg-black text-[#e0e0e0]' : 'bg-[#0a0f1d] text-slate-100'
+            readerTheme === 'light'
+              ? 'bg-white text-slate-900'
+              : readerTheme === 'sepia'
+              ? 'bg-[#f4ecd8] text-[#5b4636]'
+              : readerTheme === 'onyx'
+              ? 'bg-black text-[#e0e0e0]'
+              : 'bg-[#0a0f1d] text-slate-100'
           }`}>
-            <div className="sticky top-0 z-10 px-6 py-2 border-b border-white/10 backdrop-blur-md flex items-center justify-between">
+            <div className={`sticky top-0 z-10 px-6 py-2 border-b backdrop-blur-md flex items-center justify-between ${
+              readerTheme === 'light' || readerTheme === 'sepia' ? 'border-black/10 bg-white/80' : 'border-white/10'
+            }`}>
               <span className="font-bold text-xs">Reader Mode</span>
               <button
                 onClick={() => handleToggleReaderMode(activeTab?.id)}
-                className="px-2 py-1 rounded bg-white/10 text-xs hover:bg-white/20"
+                className={`px-2 py-1 rounded text-xs ${
+                  readerTheme === 'light' || readerTheme === 'sepia'
+                    ? 'bg-black/10 hover:bg-black/20 text-slate-900'
+                    : 'bg-white/10 hover:bg-white/20'
+                }`}
               >
                 Exit
               </button>
@@ -1997,8 +2393,12 @@ export const BrowserView: React.FC = () => {
             <div className="max-w-2xl mx-auto px-6 py-10">
               <h1 className="text-2xl font-bold mb-4">{readerDocs[activeTab?.id || '']?.title}</h1>
               <div
-                dangerouslySetInnerHTML={{ __html: readerDocs[activeTab?.id || '']?.content_html || '' }}
-                className="prose prose-invert max-w-none text-sm leading-relaxed"
+                dangerouslySetInnerHTML={{
+                  __html: sanitizeReaderHtml(readerDocs[activeTab?.id || '']?.content_html || ''),
+                }}
+                className={`prose max-w-none text-sm leading-relaxed ${
+                  readerTheme === 'light' || readerTheme === 'sepia' ? 'prose-slate' : 'prose-invert'
+                }`}
               />
             </div>
           </div>

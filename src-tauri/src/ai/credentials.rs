@@ -1,5 +1,6 @@
 use super::errors::ProviderError;
 use std::collections::HashMap;
+use std::fmt;
 
 /// An abstract credential store interface for resolving provider API keys/tokens.
 /// Provider adapters MUST NOT know where credentials physically reside.
@@ -11,9 +12,20 @@ pub trait CredentialStore: Send + Sync {
 /// A credential store backed by E.D.I.T.H.'s settings key-value map and custom provider definitions.
 /// For Phase 1, this bridges existing SQLite settings storage behind the credential abstraction
 /// without exposing secrets to frontend layers or coupling adapters to storage formats.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SettingsCredentialStore {
     settings: HashMap<String, String>,
+}
+
+impl fmt::Debug for SettingsCredentialStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut keys: Vec<&String> = self.settings.keys().collect();
+        keys.sort();
+        f.debug_struct("SettingsCredentialStore")
+            .field("setting_count", &self.settings.len())
+            .field("keys", &keys)
+            .finish()
+    }
 }
 
 impl SettingsCredentialStore {
@@ -38,7 +50,7 @@ impl SettingsCredentialStore {
 
 impl CredentialStore for SettingsCredentialStore {
     fn get_credential(&self, provider_id: &str) -> Result<Option<String>, ProviderError> {
-        // 1. Direct setting key variations: apiKey_<id>, api_key_<id>, apiKey
+        // 1. Direct setting key variations: apiKey_<id>, api_key_<id>
         let direct_candidates = [
             format!("apiKey_{}", provider_id),
             format!("api_key_{}", provider_id),
@@ -71,15 +83,7 @@ impl CredentialStore for SettingsCredentialStore {
             }
         }
 
-        // 3. Fallback to generic "apiKey" if provider is default or matches
-        if let Some(val) = self.settings.get("apiKey") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_string()));
-            }
-        }
-
-        // 4. Environment variable fallback (optional for local/server setups)
+        // 3. Environment variable fallback (optional for local/server setups)
         let env_var = match provider_id {
             "groq" => "GROQ_API_KEY",
             "gemini" => "GEMINI_API_KEY",
@@ -128,5 +132,23 @@ mod tests {
 
         let key = store.get_credential("my_ollama").unwrap();
         assert_eq!(key, Some("custom_secret_key".to_string()));
+    }
+
+    #[test]
+    fn test_debug_redacts_secrets() {
+        let mut settings = HashMap::new();
+        settings.insert("apiKey_groq".to_string(), "gsk_super_secret_value".to_string());
+        let store = SettingsCredentialStore::new(settings);
+        let debug_str = format!("{:?}", store);
+        assert!(!debug_str.contains("gsk_super_secret_value"));
+        assert!(debug_str.contains("apiKey_groq"));
+    }
+
+    #[test]
+    fn test_no_generic_apikey_cross_provider_fallback() {
+        let mut settings = HashMap::new();
+        settings.insert("apiKey".to_string(), "gsk_generic_secret".to_string());
+        let store = SettingsCredentialStore::new(settings);
+        assert_eq!(store.get_credential("openai").unwrap(), None);
     }
 }

@@ -396,7 +396,14 @@ impl DomainExecutor for EdithDomainExecutor {
                         }
                     }
 
-                    // B: Task belongs to the same active session
+                    // B: Caller is executing within the same task
+                    if let Some(ref caller_task) = correlation.task_id {
+                        if caller_task == task_id_str {
+                            authorized = true;
+                        }
+                    }
+
+                    // C: Task belongs to the same active session
                     if let Some(ref caller_session) = correlation.conversation_id {
                         if target_task.correlation.conversation_id.as_deref()
                             == Some(caller_session)
@@ -405,17 +412,11 @@ impl DomainExecutor for EdithDomainExecutor {
                         }
                     }
 
-                    // C: System-owned or protected tasks require operator confirmation
-                    if target_task.owner == TaskOwner::System
-                        || target_task.owner == TaskOwner::User
-                    {
-                        // If not within caller turn/session, reject unauthorized mutation
-                        if !authorized {
-                            return Err(ToolExecutionError::DomainError(format!(
-                                "Authorization Violation: Task '{}' belongs to {:?} and cannot be cancelled from an unrelated scope.",
-                                task_id_str, target_task.owner
-                            )));
-                        }
+                    if !authorized {
+                        return Err(ToolExecutionError::DomainError(format!(
+                            "Authorization Violation: Task '{}' belongs to {:?} and cannot be cancelled from an unrelated scope.",
+                            task_id_str, target_task.owner
+                        )));
                     }
 
                     state
@@ -450,15 +451,36 @@ impl DomainExecutor for EdithDomainExecutor {
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
 
-                    // Verify the execution is currently registered as in-flight
-                    if !state
+                    // Verify the execution is currently registered as in-flight and inspect its owning scope
+                    let scope = state
                         .tool_router()
                         .cancellation()
-                        .is_execution_active(exec_id)
+                        .execution_scope(exec_id)
                         .await
-                    {
+                        .ok_or_else(|| {
+                            ToolExecutionError::DomainError(format!(
+                                "Tool execution '{}' is not actively running or already completed.",
+                                exec_id
+                            ))
+                        })?;
+
+                    let (exec_session, exec_turn, exec_task) = scope;
+                    let authorized = correlation
+                        .conversation_id
+                        .as_deref()
+                        .is_some_and(|s| exec_session.as_deref() == Some(s))
+                        || correlation
+                            .turn_id
+                            .as_deref()
+                            .is_some_and(|t| exec_turn.as_deref() == Some(t))
+                        || correlation
+                            .task_id
+                            .as_deref()
+                            .is_some_and(|k| exec_task.as_deref() == Some(k));
+
+                    if !authorized {
                         return Err(ToolExecutionError::DomainError(format!(
-                            "Tool execution '{}' is not actively running or already completed.",
+                            "Authorization Violation: Tool execution '{}' belongs to a different session, turn, or task and cannot be cancelled.",
                             exec_id
                         )));
                     }

@@ -75,12 +75,56 @@ impl Default for RecoveryReport {
 
 /// Validates that a profile path is strictly confined within the E.D.I.T.H. profile root.
 /// Rejects `..` path traversal, external drives, system folders, and UNC paths.
+/// Fails closed if canonicalization fails.
 pub fn validate_profile_dir(profile_dir: &str, root: &Path) -> Result<PathBuf, String> {
-    let p = Path::new(profile_dir);
+    use std::path::Component;
 
-    // Reject obvious traversal attempts
-    let dir_str = profile_dir.replace('\\', "/");
-    if dir_str.contains("../") || dir_str.contains("/..") || dir_str.starts_with("../") {
+    let trimmed = profile_dir.trim();
+    if trimmed.is_empty() {
+        return Err("SECURITY_VIOLATION: Profile directory cannot be empty".to_string());
+    }
+
+    // Reject UNC paths and exact traversal token
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(format!(
+            "SECURITY_VIOLATION: UNC path rejected in profile directory '{}'",
+            profile_dir
+        ));
+    }
+
+    if trimmed == ".." {
+        return Err(format!(
+            "SECURITY_VIOLATION: Path traversal detected in profile directory '{}'",
+            profile_dir
+        ));
+    }
+
+    let p = Path::new(trimmed);
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(format!(
+                    "SECURITY_VIOLATION: Path traversal detected in profile directory '{}'",
+                    profile_dir
+                ));
+            }
+            Component::Prefix(_) if !p.is_absolute() => {
+                return Err(format!(
+                    "SECURITY_VIOLATION: Drive-relative prefix rejected in profile directory '{}'",
+                    profile_dir
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // Normalize slash check as additional guard against mixed separators
+    let dir_str = trimmed.replace('\\', "/");
+    if dir_str == ".."
+        || dir_str.contains("../")
+        || dir_str.contains("/..")
+        || dir_str.starts_with("../")
+    {
         return Err(format!(
             "SECURITY_VIOLATION: Path traversal detected in profile directory '{}'",
             profile_dir
@@ -94,19 +138,62 @@ pub fn validate_profile_dir(profile_dir: &str, root: &Path) -> Result<PathBuf, S
         root.join(p)
     };
 
-    // Canonicalize if root exists
-    if let Ok(canonical_root) = root.canonicalize() {
-        if let Ok(canonical_candidate) = candidate.canonicalize() {
-            if !canonical_candidate.starts_with(&canonical_root) {
+    // Fail closed: root must canonicalize cleanly
+    let canonical_root = root.canonicalize().map_err(|e| {
+        format!(
+            "SECURITY_VIOLATION: Failed to canonicalize profile root '{}': {}",
+            root.display(),
+            e
+        )
+    })?;
+
+    // Canonicalize candidate if it exists; otherwise canonicalize the nearest existing ancestor
+    let canonical_candidate = if candidate.exists() {
+        candidate.canonicalize().map_err(|e| {
+            format!(
+                "SECURITY_VIOLATION: Failed to canonicalize profile directory '{}': {}",
+                profile_dir, e
+            )
+        })?
+    } else {
+        let mut ancestor = candidate.as_path();
+        let mut tail = Vec::new();
+        while !ancestor.exists() {
+            let Some(name) = ancestor.file_name() else {
                 return Err(format!(
-                    "SECURITY_VIOLATION: Profile directory '{}' escapes root directory",
+                    "SECURITY_VIOLATION: Profile directory '{}' has no existing ancestor within root",
                     profile_dir
                 ));
-            }
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = ancestor.parent() else {
+                return Err(format!(
+                    "SECURITY_VIOLATION: Profile directory '{}' has no existing ancestor within root",
+                    profile_dir
+                ));
+            };
+            ancestor = parent;
         }
+        let mut resolved = ancestor.canonicalize().map_err(|e| {
+            format!(
+                "SECURITY_VIOLATION: Failed to canonicalize ancestor of '{}': {}",
+                profile_dir, e
+            )
+        })?;
+        for seg in tail.into_iter().rev() {
+            resolved.push(seg);
+        }
+        resolved
+    };
+
+    if !canonical_candidate.starts_with(&canonical_root) {
+        return Err(format!(
+            "SECURITY_VIOLATION: Profile directory '{}' escapes root directory",
+            profile_dir
+        ));
     }
 
-    Ok(candidate)
+    Ok(canonical_candidate)
 }
 
 // ============================================================================
@@ -114,8 +201,8 @@ pub fn validate_profile_dir(profile_dir: &str, root: &Path) -> Result<PathBuf, S
 // ============================================================================
 
 /// Validates a persisted URL prior to tab restoration.
-/// Allows standard web schemes (https, http, about:blank, data:image, edge:, edith:).
-/// Rejects dangerous schemes like javascript:, vbscript:, raw file:, shell:, chrome:.
+/// Allows standard web schemes (https, http, about:blank, safe non-SVG data:image, joren:, edith:).
+/// Rejects dangerous schemes like javascript:, vbscript:, raw file:, shell:, chrome:, edge:.
 pub fn validate_url_for_recovery(raw_url: &str) -> Result<String, String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || trimmed == "about:blank" {
@@ -134,7 +221,6 @@ pub fn validate_url_for_recovery(raw_url: &str) -> Result<String, String> {
                 Err(format!("UNSAFE_ABOUT_URL: '{}'", trimmed))
             }
         }
-        "edge" => Ok(trimmed.to_string()),
         "joren" => {
             let lower = trimmed.to_lowercase();
             let cleaned = if lower.ends_with('/') {
@@ -172,15 +258,19 @@ pub fn validate_url_for_recovery(raw_url: &str) -> Result<String, String> {
             }
         }
         "data" => {
-            // Only allow safe data URI image or plain text
-            let spec = parsed.as_str();
-            if spec.starts_with("data:image/") || spec.starts_with("data:text/plain") {
+            // Only allow safe non-SVG data URI images or plain text
+            let spec_lower = parsed.as_str().to_lowercase();
+            if spec_lower.starts_with("data:image/svg+xml") {
+                Err(format!("DISALLOWED_DATA_SCHEME: '{}'", trimmed))
+            } else if spec_lower.starts_with("data:image/")
+                || spec_lower.starts_with("data:text/plain")
+            {
                 Ok(trimmed.to_string())
             } else {
                 Err(format!("DISALLOWED_DATA_SCHEME: '{}'", trimmed))
             }
         }
-        "javascript" | "vbscript" | "file" | "shell" | "chrome" | "opera" => Err(format!(
+        "javascript" | "vbscript" | "file" | "shell" | "chrome" | "opera" | "edge" => Err(format!(
             "DISALLOWED_SCHEME: Scheme '{}' is prohibited in restored sessions.",
             parsed.scheme()
         )),

@@ -27,12 +27,14 @@ export const MemoryBankView: React.FC = () => {
   const { showToast } = useApp();
   const [memories, setMemories] = useState<MemoryChunk[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
+  const [lastSearchedQuery, setLastSearchedQuery] = useState('');
   const [searchResults, setSearchResults] = useState<MemoryChunk[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [newText, setNewText] = useState('');
   const [newSource, setNewSource] = useState('user_knowledge');
   const [isAdding, setIsAdding] = useState(false);
   const [activeSourceFilter, setActiveSourceFilter] = useState<string>('all');
+  const [confirmDeleteSource, setConfirmDeleteSource] = useState<string | null>(null);
 
   useEffect(() => {
     loadMemories();
@@ -48,14 +50,17 @@ export const MemoryBankView: React.FC = () => {
   };
 
   const handleSearch = async () => {
-    if (!searchQuery.trim()) {
+    const q = searchQuery.trim();
+    if (!q) {
       setSearchResults([]);
+      setLastSearchedQuery('');
       return;
     }
     try {
       setIsSearching(true);
-      const res = await tauriService.searchMemory(searchQuery.trim());
+      const res = await tauriService.searchMemory(q);
       setSearchResults(res);
+      setLastSearchedQuery(q);
     } catch (e: any) {
       showToast('Search error: ' + (e.message || e), 'error');
     } finally {
@@ -81,9 +86,10 @@ export const MemoryBankView: React.FC = () => {
   const handleDelete = async (source: string) => {
     try {
       await tauriService.deleteMemory(source);
+      setConfirmDeleteSource(null);
       showToast("Memories from '" + source + "' deleted", 'info');
       loadMemories();
-      if (searchResults.length > 0) {
+      if (lastSearchedQuery) {
         handleSearch();
       }
     } catch (e: any) {
@@ -91,7 +97,8 @@ export const MemoryBankView: React.FC = () => {
     }
   };
 
-  const baseList = searchQuery.trim() ? searchResults : memories;
+  const isShowingSearchResults = Boolean(searchQuery.trim() && lastSearchedQuery === searchQuery.trim());
+  const baseList = isShowingSearchResults ? searchResults : memories;
   const filteredList = baseList.filter((m) => {
     if (activeSourceFilter === 'all') return true;
     return m.source.toLowerCase().includes(activeSourceFilter.toLowerCase());
@@ -285,13 +292,35 @@ export const MemoryBankView: React.FC = () => {
                       )}
                     </div>
 
-                    <button
-                      onClick={() => handleDelete(chunk.source)}
-                      className="opacity-0 group-hover:opacity-100 p-1 text-slate-500 hover:text-rose-400 transition"
-                      title="Delete source memories"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {confirmDeleteSource === chunk.source ? (
+                      <div className="flex items-center gap-1.5 text-[10px]">
+                        <span className="text-rose-300 font-mono">Delete all &ldquo;{chunk.source}&rdquo;?</span>
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(chunk.source)}
+                          className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold transition"
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSource(null)}
+                          className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-slate-300 transition"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteSource(chunk.source)}
+                        className="opacity-0 group-hover:opacity-100 px-2 py-0.5 rounded text-[10px] text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 flex items-center gap-1 transition"
+                        title={`Delete all memories from source "${chunk.source}"`}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Delete source</span>
+                      </button>
+                    )}
                   </div>
 
                   <p className="text-xs text-slate-300 leading-relaxed font-sans select-text">

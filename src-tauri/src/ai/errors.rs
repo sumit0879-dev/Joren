@@ -87,22 +87,57 @@ impl fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
+fn find_bounded_needle(lower: &str, needle: &str, allow_preceding_underscore: bool) -> Option<usize> {
+    let mut cursor = 0usize;
+    while cursor < lower.len() {
+        let rel = lower[cursor..].find(needle)?;
+        let pos = cursor + rel;
+        let prev = lower[..pos].chars().next_back();
+        let boundary_ok = match prev {
+            None => true,
+            Some('_') => allow_preceding_underscore,
+            Some(c) if c.is_ascii_alphanumeric() => false,
+            Some(_) => true,
+        };
+        if boundary_ok {
+            return Some(pos);
+        }
+        cursor = pos + needle.len();
+    }
+    None
+}
+
 /// Redacts potential secrets, keys, or bearer tokens from error strings
 /// to prevent leaking credentials to logs or higher UI layers.
 pub fn sanitize_error_message(raw: &str) -> String {
-    let lower = raw.to_lowercase();
-    if lower.contains("bearer")
-        || lower.contains("gsk_")
-        || lower.contains("sk-")
-        || lower.contains("aiza")
-    {
+    let lower = raw.to_ascii_lowercase();
+
+    let has_bearer = find_bounded_needle(&lower, "bearer", false).map_or(false, |pos| {
+        let next = lower[pos + "bearer".len()..].chars().next();
+        matches!(next, None | Some(' ') | Some(':') | Some('-') | Some('_') | Some('\t'))
+    });
+
+    let has_token_prefix = ["gsk_", "hf_", "xai-", "sk-", "aiza", "tvly-"]
+        .iter()
+        .any(|prefix| find_bounded_needle(&lower, prefix, false).is_some());
+
+    let has_secret_kv = ["api_key=", "apikey=", "access_token=", "refresh_token=", "token=", "password="]
+        .iter()
+        .any(|kv| find_bounded_needle(&lower, kv, true).is_some());
+
+    if has_bearer || has_token_prefix || has_secret_kv {
         return "Authentication failed: Invalid or expired credentials. Please verify your provider settings.".to_string();
     }
 
-    // Strip key=... query parameter patterns
-    if let Some(pos) = raw.find("key=") {
+    // Strip bounded key=... query parameter patterns without matching words like "monkey="
+    if let Some(pos) = find_bounded_needle(&lower, "key=", false) {
         let prefix = &raw[..pos];
-        return format!("{}key=[REDACTED]", prefix);
+        let val_start = pos + "key=".len();
+        let val_end = raw[val_start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
+            .map(|p| val_start + p)
+            .unwrap_or(raw.len());
+        return format!("{}key=[REDACTED]{}", prefix, &raw[val_end..]);
     }
 
     raw.to_string()
@@ -178,6 +213,29 @@ mod tests {
         let sanitized2 = sanitize_error_message(msg2);
         assert!(!sanitized2.contains("secret_token_xyz"));
         assert!(sanitized2.contains("Authentication failed"));
+
+        for secret_sample in [
+            "Bad key hf_abc123",
+            "Bad key xai-abc123",
+            "GET /api?token=supersecret",
+            "GET /api?api_key=supersecret",
+        ] {
+            let s = sanitize_error_message(secret_sample);
+            assert!(
+                s.contains("Authentication failed"),
+                "Expected redaction for: {}",
+                secret_sample
+            );
+        }
+
+        // Verify common words do not false-positive
+        for benign in [
+            "task-123 failed to execute",
+            "risk-level is elevated",
+            "monkey=banana",
+        ] {
+            assert_eq!(sanitize_error_message(benign), benign);
+        }
     }
 
     #[test]

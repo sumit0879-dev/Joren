@@ -161,6 +161,12 @@ impl JorenResourceHandler {
                 ),
             );
         }
+        if data_out.is_null() || bytes_to_read <= 0 {
+            if !bytes_read.is_null() {
+                *bytes_read = 0;
+            }
+            return 0;
+        }
         if this.read_offset >= this.response_data.len() {
             if !bytes_read.is_null() {
                 *bytes_read = 0;
@@ -240,8 +246,8 @@ impl JorenSchemeHandlerFactory {
 
     unsafe extern "C" fn create(
         _self: *mut _cef_scheme_handler_factory_t,
-        _browser: *mut _cef_browser_t,
-        _frame: *mut _cef_frame_t,
+        browser: *mut _cef_browser_t,
+        frame: *mut _cef_frame_t,
         _scheme_name: *const _cef_string_utf16_t,
         request: *mut _cef_request_t,
     ) -> *mut _cef_resource_handler_t {
@@ -274,13 +280,82 @@ impl JorenSchemeHandlerFactory {
             }
         };
 
-        if method.eq_ignore_ascii_case("OPTIONS") {
-            return JorenResourceHandler::new(Vec::new(), "text/plain".to_string(), 204);
-        }
-
         if parsed.host != "app" {
             crate::cef::log_startup("SECURITY", &format!("Rejecting untrusted joren host: {}", parsed.host));
             return JorenResourceHandler::new(b"Forbidden".to_vec(), "text/plain".to_string(), 403);
+        }
+
+        // Unforgeable host-side IPC origin check:
+        // On custom schemes, Chromium may send Origin: null with empty Referer/Sec-Fetch-Site.
+        // Restrict /api/invoke and OPTIONS preflight strictly to the main UI browser's main frame
+        // loaded at joren://app, and still reject any explicit foreign Origin header.
+        let origin_allowed = {
+            let is_main_shell_browser =
+                !browser.is_null() && crate::cef::is_main_browser(browser);
+            let is_main_app_frame = if !frame.is_null() {
+                let f = frame.as_ref().unwrap();
+                let is_main_f = f.is_main.map(|cb| cb(frame) != 0).unwrap_or(false);
+                let f_url = if let Some(get_url) = f.get_url {
+                    let raw = get_url(frame);
+                    cef_string_userfree_to_string_and_free(raw)
+                } else {
+                    String::new()
+                };
+                let frame_is_app = parse_joren_url(&f_url)
+                    .map(|p| p.host == "app")
+                    .unwrap_or(false);
+                is_main_f && frame_is_app
+            } else {
+                false
+            };
+
+            let header_ok = if let Some(get_header) = req.get_header_by_name {
+                let origin_name = cef_string_from_str("Origin");
+                let origin_ptr = get_header(request, &origin_name);
+                let origin = cef_string_userfree_to_string_and_free(origin_ptr);
+                let referer_name = cef_string_from_str("Referer");
+                let referer_ptr = get_header(request, &referer_name);
+                let referer = cef_string_userfree_to_string_and_free(referer_ptr);
+                let referer_ok = referer.is_empty()
+                    || parse_joren_url(&referer)
+                        .map(|p| p.host == "app")
+                        .unwrap_or(false);
+                let origin_ok = origin.is_empty()
+                    || origin == "joren://app"
+                    || origin.eq_ignore_ascii_case("null");
+                if !(origin_ok && referer_ok) {
+                    crate::cef::log_startup(
+                        "SECURITY",
+                        &format!(
+                            "Disallowed IPC header origin='{}' referer='{}'",
+                            origin, referer
+                        ),
+                    );
+                }
+                origin_ok && referer_ok
+            } else {
+                true
+            };
+
+            let allowed = is_main_shell_browser && is_main_app_frame && header_ok;
+            if !allowed && (parsed.path == "/api/invoke" || method.eq_ignore_ascii_case("OPTIONS")) {
+                crate::cef::log_startup(
+                    "SECURITY",
+                    &format!(
+                        "Rejecting IPC: main_browser={} main_app_frame={} header_ok={}",
+                        is_main_shell_browser, is_main_app_frame, header_ok
+                    ),
+                );
+            }
+            allowed
+        };
+
+        if method.eq_ignore_ascii_case("OPTIONS") {
+            if !origin_allowed {
+                crate::cef::log_startup("SECURITY", "Rejecting cross-origin OPTIONS preflight");
+                return JorenResourceHandler::new(b"Forbidden".to_vec(), "text/plain".to_string(), 403);
+            }
+            return JorenResourceHandler::new(Vec::new(), "text/plain".to_string(), 204);
         }
 
         if parsed.path == "/api/invoke" {
@@ -288,14 +363,9 @@ impl JorenSchemeHandlerFactory {
                 crate::cef::log_startup("SECURITY", &format!("Rejecting {} /api/invoke", method));
                 return JorenResourceHandler::new(b"Method Not Allowed".to_vec(), "text/plain".to_string(), 405);
             }
-            if let Some(get_header) = req.get_header_by_name {
-                let origin_name = cef_string_from_str("Origin");
-                let origin_ptr = get_header(request, &origin_name);
-                let origin = cef_string_userfree_to_string_and_free(origin_ptr);
-                if !origin.is_empty() && origin != "joren://app" && origin != "null" {
-                    crate::cef::log_startup("SECURITY", &format!("Rejecting IPC from origin {}", origin));
-                    return JorenResourceHandler::new(b"Forbidden".to_vec(), "text/plain".to_string(), 403);
-                }
+            if !origin_allowed {
+                crate::cef::log_startup("SECURITY", "Rejecting IPC from disallowed or null origin");
+                return JorenResourceHandler::new(b"Forbidden".to_vec(), "text/plain".to_string(), 403);
             }
             let mut post_bytes = Vec::new();
             if let Some(get_post_data) = req.get_post_data {
@@ -327,8 +397,14 @@ impl JorenSchemeHandlerFactory {
                                         post_bytes.extend_from_slice(&buf);
                                     }
                                 }
+                                if let Some(release) = (*el).base.release {
+                                    release(&mut (*el).base);
+                                }
                             }
                         }
+                    }
+                    if let Some(release) = (*post_data).base.release {
+                        release(&mut (*post_data).base);
                     }
                     crate::cef::log_startup("IPC_POST", &format!("Read {} POST bytes from {} elements", post_bytes.len(), count));
                 }
@@ -350,8 +426,8 @@ impl JorenSchemeHandlerFactory {
                         tab_id = Some(t.to_string());
                     }
 
-                    let guard = DISPATCHER.lock().unwrap();
-                    if let Some(dispatcher) = guard.as_ref() {
+                    let dispatcher_opt = DISPATCHER.lock().unwrap().clone();
+                    if let Some(dispatcher) = dispatcher_opt {
                         match dispatcher(cmd, args) {
                             Ok(res) => {
                                 response_body = res;

@@ -10,23 +10,32 @@ export function asApprovalId(id: string): ApprovalId {
   return id as ApprovalId;
 }
 
-export type RiskLevel = 'safe' | 'low' | 'medium' | 'high' | 'critical';
+export type RiskLevel = 'SAFE' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 
-export type PolicyOutcome = 'allow' | 'confirmation_required' | 'restricted' | 'blocked';
+export type PolicyOutcome = 'ALLOW' | 'CONFIRMATION_REQUIRED' | 'RESTRICTED' | 'BLOCKED';
 
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled' | 'consumed';
 
-export type SecurityMode = 'autonomous' | 'standard' | 'restricted';
+export type SecurityMode = 'autonomous' | 'standard' | 'restricted' | 'strict' | 'developer';
+
+export type ActionSource =
+  | 'user_initiated'
+  | 'ai_autonomous'
+  | 'autonomous_agent'
+  | 'background_task'
+  | 'browser_agent'
+  | 'test_runner';
 
 export type ActionTarget =
-  | { type: 'command'; program: string; args: string[] }
-  | { type: 'path'; path: string; is_write: boolean }
-  | { type: 'url'; url: string }
-  | { type: 'browser_element'; selector: string; tag?: string; role?: string; text?: string }
-  | { type: 'system_target'; target: string }
-  | { type: 'none' };
+  | { type: 'Command'; value: { program: string; args: string[]; working_dir?: string | null } }
+  | { type: 'Path'; value: string }
+  | { type: 'Url'; value: string }
+  | { type: 'BrowserElement'; value: { selector?: string | null; element_id?: string | null; text?: string | null } }
+  | { type: 'SystemTarget'; value: string }
+  | { type: 'None' };
 
 export interface ActionRequest {
+  action_id?: string;
   domain: string;
   operation: string;
   target: ActionTarget;
@@ -34,18 +43,26 @@ export interface ActionRequest {
 }
 
 export interface PolicyConstraints {
+  allowed_paths?: string[];
+  blocked_paths?: string[];
+  allowed_programs?: string[];
+  blocked_programs?: string[];
+  allowed_domains?: string[];
+  blocked_domains?: string[];
+  max_execution_time_ms?: number | null;
+  max_output_bytes?: number | null;
+  read_only?: boolean;
   allow_command_execution: boolean;
-  allow_filesystem_write: boolean;
   allow_network_access: boolean;
   allow_external_services: boolean;
-  sandbox_workspace_only: boolean;
 }
 
 export interface PolicyContext {
   session_id?: string;
+  conversation_id?: string;
   turn_id?: string;
   task_id?: string;
-  source: 'autonomous_agent' | 'user_turn' | 'background_task' | 'test_runner';
+  source: ActionSource;
   security_mode: SecurityMode;
   workspace_roots: string[];
   active_approval_id?: ApprovalId;
@@ -55,8 +72,13 @@ export interface PolicyDecision {
   outcome: PolicyOutcome;
   risk_level: RiskLevel;
   reason: string;
+  policy_code?: string;
+  rule_id?: string | null;
+  requires_user_approval?: boolean;
   approval_id?: ApprovalId;
   constraints?: PolicyConstraints;
+  policy_version?: number;
+  evaluated_at_ms?: number;
 }
 
 export interface ApprovalRequest {
@@ -108,8 +130,8 @@ export async function evaluatePolicyAction(
       request.domain === 'system' &&
       (request.operation.includes('rm') || request.operation.includes('delete'));
     return {
-      outcome: isDangerous ? 'confirmation_required' : 'allow',
-      risk_level: isDangerous ? 'high' : 'low',
+      outcome: isDangerous ? 'CONFIRMATION_REQUIRED' : 'ALLOW',
+      risk_level: isDangerous ? 'HIGH' : 'LOW',
       reason: isDangerous ? 'Mock confirmation required' : 'Mock allowed in dev browser',
       approval_id: isDangerous ? asApprovalId('mock-approval-1') : undefined,
     };

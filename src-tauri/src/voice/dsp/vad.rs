@@ -96,13 +96,25 @@ impl VoiceActivityDetector for EnergyVad {
         let rms = Self::calculate_rms(samples);
         let zcr = Self::calculate_zcr(samples);
 
-        let energy_ratio = (rms / self.config.energy_threshold).clamp(0.0, 1.0);
-        let zcr_ratio = (zcr / self.config.zcr_threshold).clamp(0.0, 1.0);
+        let energy_ratio = if self.config.energy_threshold > 0.0 {
+            (rms / self.config.energy_threshold).clamp(0.0, 1.0)
+        } else if rms > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        let zcr_ratio = if self.config.zcr_threshold > 0.0 {
+            (zcr / self.config.zcr_threshold).clamp(0.0, 1.0)
+        } else if zcr > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
 
         // Weighted confidence score
         let confidence = (energy_ratio * 0.75) + (zcr_ratio * 0.25);
 
-        if rms >= self.config.energy_threshold {
+        if rms >= self.config.energy_threshold.max(f32::EPSILON) {
             self.consecutive_silent_frames = 0;
             self.is_in_speech = true;
             confidence

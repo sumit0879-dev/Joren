@@ -52,12 +52,93 @@ pub struct BrowserDownloadManager {
     pub http_client: Client,
 }
 
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+                || octets == [169, 254, 169, 254]
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            if segs[0..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
+                let octets = v6.octets();
+                let mapped =
+                    std::net::Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
+                return is_disallowed_ip(std::net::IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Validates that a URL uses http/https (case-insensitive) and does not target
+/// loopback, private, link-local, or cloud metadata addresses (SSRF protection).
+pub fn is_safe_fetch_url(raw_url: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("INVALID_URL: Malformed URL '{}': {}", trimmed, e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "INVALID_URL: Only http:// and https:// URLs are permitted (got '{}:').",
+                other
+            ));
+        }
+    }
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| "INVALID_URL: URL is missing a host.".to_string())?;
+    let host_lower = host_str.trim_matches(['[', ']']).to_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower == "metadata.google.internal"
+        || host_lower == "metadata.goog"
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return Err(format!(
+            "SSRF_BLOCKED: Host '{}' is not permitted for outbound fetches.",
+            host_str
+        ));
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return Err(format!(
+                "SSRF_BLOCKED: IP address '{}' is restricted.",
+                ip
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
 impl Default for BrowserDownloadManager {
     fn default() -> Self {
         Self {
             active_downloads: Mutex::new(HashMap::new()),
             http_client: Client::builder()
                 .timeout(Duration::from_secs(300))
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 10 {
+                        attempt.error("Too many redirects")
+                    } else if let Err(err) = is_safe_fetch_url(attempt.url().as_str()) {
+                        attempt.error(err)
+                    } else {
+                        attempt.follow()
+                    }
+                }))
                 .build()
                 .unwrap_or_default(),
         }
@@ -129,9 +210,13 @@ pub fn sanitize_filename(suggested: &str) -> String {
         .collect();
     cleaned = cleaned.trim_matches(['.', ' ']).to_string();
 
-    // Check against Windows reserved device names
+    // Check against Windows reserved device names (trimming trailing spaces/dots on stem too)
     let upper = cleaned.to_uppercase();
-    let base_stem = upper.split('.').next().unwrap_or("");
+    let base_stem = upper
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.']);
     let reserved = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -193,11 +278,8 @@ impl BrowserDownloadManager {
         suggested_name: Option<String>,
     ) -> Result<BrowserDownloadRecord, String> {
         let url_trimmed = url.trim().to_string();
-        if !url_trimmed.starts_with("http://") && !url_trimmed.starts_with("https://") {
-            return Err(
-                "INVALID_URL: Only http:// and https:// URLs can be downloaded.".to_string(),
-            );
-        }
+        let validated_url = is_safe_fetch_url(&url_trimmed)?;
+        let url_trimmed = validated_url.to_string();
 
         let raw_name = suggested_name
             .filter(|s| !s.trim().is_empty())
@@ -245,7 +327,10 @@ impl BrowserDownloadManager {
         // Register cancellation token
         let cancel_flag = Arc::new(AtomicBool::new(false));
         {
-            let mut active = self.active_downloads.lock().unwrap();
+            let mut active = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             active.insert(
                 download_id.clone(),
                 ActiveDownloadHandle {
@@ -263,6 +348,8 @@ impl BrowserDownloadManager {
         let url_clone = url_trimmed.clone();
         let tab_id_clone = tab_id.clone();
         let initial_record_clone = initial_record.clone();
+        let progress_state = Arc::new(Mutex::new((0u64, None::<u64>)));
+        let progress_state_worker = progress_state.clone();
 
         // Spawn async streaming worker
         tokio::spawn(async move {
@@ -276,17 +363,34 @@ impl BrowserDownloadManager {
                     temp_path.clone(),
                     final_path.clone(),
                     cancel_flag,
+                    progress_state_worker,
                 )
                 .await;
 
             // Remove from active list
             {
-                let mut active = mgr.active_downloads.lock().unwrap();
+                let mut active = mgr
+                    .active_downloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 active.remove(&id_clone);
             }
 
             if let Err(e) = res {
-                let _ = std::fs::remove_file(&temp_path);
+                let temp_remove = temp_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(&temp_remove);
+                })
+                .await;
+
+                let (received_bytes, total_bytes) = *progress_state
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                let progress = total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|total| (received_bytes as f64 / total as f64).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+
                 let fail_now = current_timestamp_ms();
                 let failed_record = BrowserDownloadRecord {
                     id: id_clone.clone(),
@@ -294,9 +398,9 @@ impl BrowserDownloadManager {
                     filename: initial_record_clone.filename.clone(),
                     suggested_filename: initial_record_clone.suggested_filename.clone(),
                     destination: initial_record_clone.destination.clone(),
-                    total_bytes: initial_record_clone.total_bytes,
-                    received_bytes: 0,
-                    progress: 0.0,
+                    total_bytes: total_bytes.or(initial_record_clone.total_bytes),
+                    received_bytes,
+                    progress,
                     status: if e.contains("CANCELLED") {
                         DownloadStatus::Cancelled.as_str().to_string()
                     } else {
@@ -330,6 +434,7 @@ impl BrowserDownloadManager {
         temp_path: PathBuf,
         final_path: PathBuf,
         cancel_flag: Arc<AtomicBool>,
+        progress_state: Arc<Mutex<(u64, Option<u64>)>>,
     ) -> Result<(), String> {
         let mut resp = self
             .http_client
@@ -346,8 +451,17 @@ impl BrowserDownloadManager {
         }
 
         let total_bytes = resp.content_length();
-        let mut file = File::create(&temp_path)
+        {
+            let mut st = progress_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.1 = total_bytes;
+        }
+
+        let create_path = temp_path.clone();
+        let file = tokio::task::spawn_blocking(move || File::create(&create_path))
+            .await
+            .map_err(|e| format!("IO_ERROR: File creation task failed: {}", e))?
             .map_err(|e| format!("IO_ERROR: Failed to create temp file: {}", e))?;
+        let mut file_opt = Some(file);
 
         let mut received_bytes: u64 = 0;
         let mut last_emit = Instant::now();
@@ -362,14 +476,29 @@ impl BrowserDownloadManager {
                 return Err("CANCELLED: Download was cancelled by operator.".to_string());
             }
 
-            file.write_all(&chunk)
-                .map_err(|e| format!("IO_ERROR: Failed to write to disk: {}", e))?;
+            let chunk_len = chunk.len() as u64;
+            let mut f = file_opt
+                .take()
+                .ok_or_else(|| "IO_ERROR: File handle unavailable.".to_string())?;
+            let (f_back, write_res) = tokio::task::spawn_blocking(move || {
+                let r = f.write_all(&chunk);
+                (f, r)
+            })
+            .await
+            .map_err(|e| format!("IO_ERROR: Disk write task failed: {}", e))?;
+            file_opt = Some(f_back);
+            write_res.map_err(|e| format!("IO_ERROR: Failed to write to disk: {}", e))?;
 
-            received_bytes += chunk.len() as u64;
+            received_bytes += chunk_len;
+            {
+                let mut st = progress_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.0 = received_bytes;
+            }
 
             // Throttle progress events to once every 200ms
             if last_emit.elapsed() >= Duration::from_millis(200) {
                 let progress = total_bytes
+                    .filter(|&t| t > 0)
                     .map(|total| (received_bytes as f64 / total as f64).clamp(0.0, 1.0))
                     .unwrap_or(0.0);
                 let update = BrowserDownloadRecord {
@@ -393,12 +522,19 @@ impl BrowserDownloadManager {
             }
         }
 
-        file.flush()
-            .map_err(|e| format!("IO_ERROR: Flush failed: {}", e))?;
-        drop(file);
+        if let Some(mut f) = file_opt.take() {
+            tokio::task::spawn_blocking(move || f.flush())
+                .await
+                .map_err(|e| format!("IO_ERROR: Flush task failed: {}", e))?
+                .map_err(|e| format!("IO_ERROR: Flush failed: {}", e))?;
+        }
 
         // Step 20: Atomic rename from .joren-download to target filename
-        std::fs::rename(&temp_path, &final_path)
+        let src_path = temp_path.clone();
+        let dst_path = final_path.clone();
+        tokio::task::spawn_blocking(move || std::fs::rename(&src_path, &dst_path))
+            .await
+            .map_err(|e| format!("IO_ERROR: Finalize task failed: {}", e))?
             .map_err(|e| format!("IO_ERROR: Failed to finalize download file: {}", e))?;
 
         let complete_time = current_timestamp_ms();
@@ -434,7 +570,10 @@ impl BrowserDownloadManager {
 
     /// Cancels an active download
     pub fn cancel_download(&self, download_id: &str) -> bool {
-        let active = self.active_downloads.lock().unwrap();
+        let active = self
+            .active_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = active.get(download_id) {
             handle.cancel_flag.store(true, Ordering::Relaxed);
             true
@@ -509,11 +648,24 @@ pub fn browser_download_show_in_folder(
     if let Some(record) =
         db::get_browser_download(&conn, &download_id).map_err(|e| e.to_string())?
     {
+        let safe_dir = get_safe_downloads_dir()
+            .canonicalize()
+            .map_err(|e| format!("SECURITY_ERROR: Downloads directory unavailable: {}", e))?;
         let path = PathBuf::from(&record.destination);
-        if let Some(parent) = path.parent() {
-            let _ = open::that(parent);
-            return Ok(true);
+        let parent = path
+            .parent()
+            .ok_or_else(|| "INVALID_PATH: Download path has no parent directory.".to_string())?;
+        let canon_parent = parent
+            .canonicalize()
+            .map_err(|e| format!("FILE_NOT_FOUND: Download folder inaccessible: {}", e))?;
+        if !canon_parent.starts_with(&safe_dir) {
+            return Err(
+                "SECURITY_VIOLATION: Download path is outside the safe downloads directory."
+                    .to_string(),
+            );
         }
+        open::that(&canon_parent).map_err(|e| format!("OPEN_FAILED: {}", e))?;
+        return Ok(true);
     }
     Err("DOWNLOAD_NOT_FOUND: Record or file not found.".to_string())
 }
@@ -527,31 +679,46 @@ pub fn browser_download_open_file(
     if let Some(record) =
         db::get_browser_download(&conn, &download_id).map_err(|e| e.to_string())?
     {
+        let safe_dir = get_safe_downloads_dir()
+            .canonicalize()
+            .map_err(|e| format!("SECURITY_ERROR: Downloads directory unavailable: {}", e))?;
         let path = PathBuf::from(&record.destination);
+        if !path.exists() {
+            return Err("FILE_NOT_FOUND: Downloaded file does not exist on disk.".to_string());
+        }
+        let canon_path = path
+            .canonicalize()
+            .map_err(|e| format!("FILE_NOT_FOUND: Failed to resolve file path: {}", e))?;
+        if !canon_path.starts_with(&safe_dir) {
+            return Err(
+                "SECURITY_VIOLATION: Download path is outside the safe downloads directory."
+                    .to_string(),
+            );
+        }
 
-        // Security Check (Step 9 & 15): Block automatic execution of executable binaries/scripts
-        let ext = path
+        // Security Check (Step 9 & 15): Block automatic execution of executable binaries/scripts/active content
+        let ext = canon_path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_lowercase();
         let dangerous_exts = [
-            "exe", "msi", "bat", "cmd", "ps1", "scr", "dll", "vbs", "sh", "reg",
+            "exe", "msi", "bat", "cmd", "ps1", "scr", "dll", "vbs", "sh", "reg", "js", "jse",
+            "wsf", "wsh", "hta", "lnk", "jar", "py", "pif", "com", "cpl", "msc", "url", "dmg",
+            "pkg", "command", "svg", "html", "htm",
         ];
         if dangerous_exts.contains(&ext.as_str()) {
             // For security, reveal in folder instead of direct execution
-            if let Some(parent) = path.parent() {
-                let _ = open::that(parent);
+            if let Some(parent) = canon_path.parent() {
+                open::that(parent).map_err(|e| format!("OPEN_FAILED: {}", e))?;
                 return Ok(true);
             }
+            return Err("SECURITY_VIOLATION: Opening potentially dangerous file is blocked."
+                .to_string());
         }
 
-        if path.exists() {
-            let _ = open::that(&path);
-            return Ok(true);
-        } else {
-            return Err("FILE_NOT_FOUND: Downloaded file does not exist on disk.".to_string());
-        }
+        open::that(&canon_path).map_err(|e| format!("OPEN_FAILED: {}", e))?;
+        return Ok(true);
     }
     Err("DOWNLOAD_NOT_FOUND: Record not found.".to_string())
 }
