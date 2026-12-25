@@ -183,12 +183,12 @@ async fn test_scenario_9_runtime_self_knowledge_grounding() {
 
     // Verify system prompt incorporates self-knowledge and identity
     let assembler = ContextAssembler::default();
-    let prompt = assembler.build_system_prompt_with_identity(&[], Some("groq"), Some("llama-3.3-70b"));
+    let prompt = assembler.build_system_prompt_with_identity(&[], Some("gemini"), Some("gemini-2.5-flash"));
 
     assert!(prompt.contains("Joren"), "Must identify as Joren");
     assert!(prompt.contains("CEF Chromium"), "Must identify CEF engine");
     assert!(prompt.contains("100% offline"), "Must identify local offline storage");
     assert!(prompt.contains("Programmatic Self-Control"), "Must declare self-control capabilities");
-    assert!(prompt.contains("groq"), "Must ground runtime provider");
-    assert!(prompt.contains("llama-3.3-70b"), "Must ground runtime model");
+    assert!(prompt.contains("gemini"), "Must ground runtime provider");
+    assert!(prompt.contains("gemini-2.5-flash"), "Must ground runtime model");
 }

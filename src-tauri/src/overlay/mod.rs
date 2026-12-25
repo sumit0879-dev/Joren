@@ -18,7 +18,19 @@
 //! - `clear`
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+static OVERLAY_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the current overlay mutation generation (bumped on every draw/clear/pointer update).
+pub fn current_generation() -> u64 {
+    OVERLAY_GEN.load(Ordering::SeqCst)
+}
+
+fn bump_generation() -> u64 {
+    OVERLAY_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
 
 pub const DEFAULT_ACCENT_COLOR: u32 = 0xFF6E_7BFF;
 pub const NUMBER_BADGE_COLOR: u32 = 0xFF1F_2937;
@@ -99,10 +111,13 @@ pub enum OverlayCommand {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OverlayStatus {
     pub active: bool,
+    pub visible: bool,
     pub hwnd_valid: bool,
     pub excluded_from_capture: bool,
     pub affinity: u32,
     pub shape_count: usize,
+    pub active_shapes: usize,
+    pub numbers_shown: bool,
     pub pointer: Option<(i32, i32, bool)>,
     pub virtual_bounds: (i32, i32, i32, i32),
 }
@@ -1001,8 +1016,14 @@ fn apply_commands_to_state(state: &mut OverlayState, commands: Vec<OverlayComman
         }
     }
     state.status.shape_count = state.shapes.len();
+    state.status.active_shapes = state.shapes.len();
     state.status.pointer = state.pointer;
     state.status.active = !state.shapes.is_empty() || state.pointer.is_some();
+    state.status.visible = state.status.active;
+    state.status.numbers_shown = state
+        .shapes
+        .iter()
+        .any(|(_, cmd)| matches!(cmd, OverlayCommand::Number { .. }));
     applied
 }
 
@@ -1423,6 +1444,7 @@ pub fn draw_parsed(commands: Vec<OverlayCommand>) -> Result<usize, String> {
             .map_err(|e| format!("Overlay state lock failed: {}", e))?;
         apply_commands_to_state(&mut guard, commands)
     };
+    bump_generation();
     #[cfg(target_os = "windows")]
     win32_overlay::request_render()?;
     Ok(applied)
@@ -1437,9 +1459,13 @@ pub fn clear() -> Result<(), String> {
         guard.shapes.clear();
         guard.pointer = None;
         guard.status.shape_count = 0;
+        guard.status.active_shapes = 0;
         guard.status.pointer = None;
         guard.status.active = false;
+        guard.status.visible = false;
+        guard.status.numbers_shown = false;
     }
+    bump_generation();
     #[cfg(target_os = "windows")]
     win32_overlay::request_render()?;
     Ok(())
@@ -1473,7 +1499,9 @@ pub fn move_pointer(x: i32, y: i32, tap: bool) -> Result<(), String> {
         guard.pointer = Some((x, y, tap));
         guard.status.pointer = Some((x, y, tap));
         guard.status.active = true;
+        guard.status.visible = true;
     }
+    bump_generation();
     #[cfg(target_os = "windows")]
     win32_overlay::request_render()?;
     Ok(())

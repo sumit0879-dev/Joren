@@ -650,6 +650,33 @@ fn parse_color(val: Option<&Value>) -> u32 {
     }
 }
 
+fn schedule_auto_clear(ttl_ms: u64) {
+    let clamped = ttl_ms.clamp(100, 300_000);
+    let gen = crate::overlay::current_generation();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(clamped)).await;
+            if crate::overlay::current_generation() == gen {
+                let _ = crate::overlay::clear();
+            }
+        });
+    }
+}
+
+fn overlay_result_with_status(applied: usize) -> Value {
+    let st = crate::overlay::status();
+    json!({
+        "ok": true,
+        "applied": applied,
+        "visible": st.visible,
+        "active": st.active,
+        "shape_count": st.shape_count,
+        "active_shapes": st.active_shapes,
+        "numbers_shown": st.numbers_shown,
+        "excluded_from_capture": st.excluded_from_capture
+    })
+}
+
 /// Applies overlay draw commands expressed either as declarative grammar strings
 /// or as structured JSON objects (`box`, `circle`, `line`, `arrow`, `step`, `label`, `number`, `pointer`, `erase`, `clear`).
 pub fn apply_overlay_commands(commands: &Value) -> Result<Value, String> {
@@ -657,7 +684,7 @@ pub fn apply_overlay_commands(commands: &Value) -> Result<Value, String> {
         Value::Array(a) => a,
         Value::String(line) => {
             let count = crate::overlay::draw(vec![line.clone()])?;
-            return Ok(json!({ "ok": true, "applied": count }));
+            return Ok(overlay_result_with_status(count));
         }
         other => {
             return Err(format!(
@@ -684,37 +711,45 @@ pub fn apply_overlay_commands(commands: &Value) -> Result<Value, String> {
                 let color = parse_color(obj.get("color"));
                 let id = obj.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let i32_field = |k: &str| obj.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let i32_any = |keys: &[&str]| -> i32 {
+                    for k in keys {
+                        if let Some(v) = obj.get(*k).and_then(|v| v.as_i64()) {
+                            return v as i32;
+                        }
+                    }
+                    0
+                };
 
                 let cmd = match kind.as_str() {
                     "box" => crate::overlay::OverlayCommand::Box {
                         x: i32_field("x"),
                         y: i32_field("y"),
-                        w: i32_field("w"),
-                        h: i32_field("h"),
+                        w: i32_any(&["w", "width"]),
+                        h: i32_any(&["h", "height"]),
                         color,
                         id,
                         label: obj.get("label").and_then(|v| v.as_str()).map(|s| s.to_string()),
                     },
                     "circle" => crate::overlay::OverlayCommand::Circle {
-                        cx: obj.get("cx").or_else(|| obj.get("x")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        cy: obj.get("cy").or_else(|| obj.get("y")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        cx: i32_any(&["cx", "x"]),
+                        cy: i32_any(&["cy", "y"]),
                         r: obj.get("r").or_else(|| obj.get("radius")).and_then(|v| v.as_i64()).unwrap_or(18) as i32,
                         color,
                         id,
                     },
                     "line" => crate::overlay::OverlayCommand::Line {
-                        x1: obj.get("x1").or_else(|| obj.get("from_x")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        y1: obj.get("y1").or_else(|| obj.get("from_y")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        x2: obj.get("x2").or_else(|| obj.get("to_x")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        y2: obj.get("y2").or_else(|| obj.get("to_y")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        x1: i32_any(&["x1", "from_x", "x"]),
+                        y1: i32_any(&["y1", "from_y", "y"]),
+                        x2: i32_any(&["x2", "to_x", "targetX", "target_x"]),
+                        y2: i32_any(&["y2", "to_y", "targetY", "target_y"]),
                         color,
                         id,
                     },
                     "arrow" => crate::overlay::OverlayCommand::Arrow {
-                        x1: obj.get("x1").or_else(|| obj.get("from_x")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        y1: obj.get("y1").or_else(|| obj.get("from_y")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        x2: obj.get("x2").or_else(|| obj.get("to_x")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        y2: obj.get("y2").or_else(|| obj.get("to_y")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        x1: i32_any(&["x1", "from_x", "x"]),
+                        y1: i32_any(&["y1", "from_y", "y"]),
+                        x2: i32_any(&["x2", "to_x", "targetX", "target_x"]),
+                        y2: i32_any(&["y2", "to_y", "targetY", "target_y"]),
                         color,
                         id,
                     },
@@ -733,20 +768,33 @@ pub fn apply_overlay_commands(commands: &Value) -> Result<Value, String> {
                         color,
                         id,
                     },
-                    "number" => crate::overlay::OverlayCommand::Number {
-                        n: obj.get("n").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
-                        x: i32_field("x"),
-                        y: i32_field("y"),
-                        label: obj.get("label").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    },
+                    "number" => {
+                        let n_raw = obj.get("n").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if !(1..=crate::overlay::MAX_VOICE_PICK_NUMBER as u64).contains(&n_raw) {
+                            return Err(format!(
+                                "Overlay number badge must be in 1..={}, got {}",
+                                crate::overlay::MAX_VOICE_PICK_NUMBER, n_raw
+                            ));
+                        }
+                        crate::overlay::OverlayCommand::Number {
+                            n: n_raw as u32,
+                            x: i32_field("x"),
+                            y: i32_field("y"),
+                            label: obj.get("label").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        }
+                    }
                     "pointer" => crate::overlay::OverlayCommand::Pointer {
                         x: i32_field("x"),
                         y: i32_field("y"),
                         tap: obj.get("tap").and_then(|v| v.as_bool()).unwrap_or(false),
                     },
-                    "erase" => crate::overlay::OverlayCommand::Erase {
-                        id: id.unwrap_or_default(),
-                    },
+                    "erase" => {
+                        let target_id = id
+                            .map(|s| s.trim().trim_start_matches('@').to_string())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| "Overlay erase command requires a non-empty 'id'".to_string())?;
+                        crate::overlay::OverlayCommand::Erase { id: target_id }
+                    }
                     "clear" => crate::overlay::OverlayCommand::Clear,
                     other => return Err(format!("Unsupported overlay command kind '{}'", other)),
                 };
@@ -765,7 +813,7 @@ pub fn apply_overlay_commands(commands: &Value) -> Result<Value, String> {
     if !parsed_cmds.is_empty() {
         total += crate::overlay::draw_parsed(parsed_cmds)?;
     }
-    Ok(json!({ "ok": true, "applied": total }))
+    Ok(overlay_result_with_status(total))
 }
 
 fn parse_mode(mode: &str) -> Result<crate::tools::domains::computer_vision::ControlMode, String> {
@@ -858,9 +906,20 @@ async fn execute_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value
             let app_clone = app.clone();
             let tid_clone = task_id.clone();
             tokio::spawn(async move {
+                let rt_state = app_clone.try_state::<crate::task::TaskRuntime>();
+                if let Some(ref rt) = rt_state {
+                    let _ = rt.start_task(&tid_clone).await;
+                }
                 let router = match app_clone.try_state::<crate::tools::ToolRouter>() {
                     Some(r) => (*r).clone(),
-                    None => return,
+                    None => {
+                        if let Some(ref rt) = rt_state {
+                            let _ = rt
+                                .fail_task(&tid_clone, "ToolRouter not initialized")
+                                .await;
+                        }
+                        return;
+                    }
                 };
                 let req = crate::tools::ToolRequest::new(
                     "computer.run_vision_task".to_string(),
@@ -870,7 +929,25 @@ async fn execute_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value
                         ..Default::default()
                     },
                 );
-                let _ = router.execute(req).await;
+                let result = router.execute(req).await;
+                if let Some(ref rt) = rt_state {
+                    if result.is_success() {
+                        let summary = result
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("summary"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Task completed")
+                            .to_string();
+                        let _ = rt.complete_task(&tid_clone, summary).await;
+                    } else {
+                        let err = result
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "Task execution failed".to_string());
+                        let _ = rt.fail_task(&tid_clone, err).await;
+                    }
+                }
             });
 
             Ok(json!({
@@ -986,6 +1063,14 @@ async fn execute_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value
             }
             let _ = crate::overlay::draw_parsed(cmds)?;
             let _ = crate::overlay::move_pointer(x, y, true)?;
+            if let Some(dur) = args
+                .get("duration_ms")
+                .or_else(|| args.get("durationMs"))
+                .and_then(|v| v.as_u64())
+                .filter(|&ms| ms > 0)
+            {
+                schedule_auto_clear(dur);
+            }
             Ok(json!({ "ok": true, "x": x, "y": y }))
         }
 
@@ -994,7 +1079,16 @@ async fn execute_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value
                 .get("commands")
                 .cloned()
                 .ok_or_else(|| "Missing required 'commands' array".to_string())?;
-            apply_overlay_commands(&cmds)
+            let res = apply_overlay_commands(&cmds)?;
+            if let Some(ttl) = args
+                .get("ttl_ms")
+                .or_else(|| args.get("ttlMs"))
+                .and_then(|v| v.as_u64())
+                .filter(|&ms| ms > 0)
+            {
+                schedule_auto_clear(ttl);
+            }
+            Ok(res)
         }
 
         "joren_stop" => {

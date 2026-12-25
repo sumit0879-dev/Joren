@@ -155,7 +155,7 @@ export function normalizeBrowserUrl(input: string, engineId?: SearchEngineId): s
 }
 
 export type ClippingRect = { x: number; y: number; width: number; height: number };
-export type ClippingSource = 'browser' | 'topbar' | 'visualhub';
+export type ClippingSource = 'browser' | 'topbar' | 'visualhub' | 'livedock';
 
 export type BrowserStateListener = (state: BrowserMultiStateInfo) => void;
 

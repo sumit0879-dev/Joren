@@ -20,6 +20,7 @@ use std::sync::OnceLock;
 pub const MAX_NODES: usize = 1500;
 pub const MAX_DEPTH: usize = 30;
 pub const DEFAULT_MAX_CONTROLS: usize = 48;
+pub const MAX_SCAN_CONTROLS: usize = 500;
 pub const UIA_TIMEOUT_MS: u64 = 2000;
 
 /// Process identity binding verified via `GetProcessTimes` to guard against PID reuse.
@@ -502,6 +503,7 @@ mod win32_uia {
     struct StoredElement {
         element: IUIAutomationElement,
         control: UiaControl,
+        scan_tag: u64,
     }
 
     enum WorkerCmd {
@@ -629,7 +631,7 @@ mod win32_uia {
             .map_err(|e| format!("ControlViewWalker failed: {}", e))?;
 
         let scan_tag = SCAN_SEQ.fetch_add(1, Ordering::Relaxed);
-        let capped = max_controls.clamp(1, DEFAULT_MAX_CONTROLS);
+        let capped = max_controls.clamp(1, MAX_SCAN_CONTROLS);
 
         let mut controls: Vec<UiaControl> = Vec::new();
         let mut new_store: HashMap<String, StoredElement> = HashMap::new();
@@ -728,6 +730,7 @@ mod win32_uia {
                                 StoredElement {
                                     element: el.clone(),
                                     control: candidate.clone(),
+                                    scan_tag,
                                 },
                             );
                             controls.push(candidate);
@@ -757,7 +760,10 @@ mod win32_uia {
             }
         }
 
-        *store = new_store;
+        // Preserve previously scanned cached ref_ids so joren_observe refs stay valid
+        // across interleaved scans, while bounding retention to recent scans.
+        store.extend(new_store);
+        store.retain(|_, v| v.scan_tag.saturating_add(16) >= scan_tag);
         Ok(controls)
     }
 

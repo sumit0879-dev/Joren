@@ -225,34 +225,8 @@ export const SettingsView: React.FC = () => {
     const nextIdx = Math.min(3, (wakeEnrollment.samplesCount || 0) + 1);
     setIsEnrolling(true);
     try {
-      showToast(`Recording sample ${nextIdx}/3 — say "Joren"`, 'info');
-      let samples: number[] | undefined;
-      let sampleRate: number | undefined;
-      if (navigator.mediaDevices?.getUserMedia) {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const chunks: Blob[] = [];
-        const recorder = new MediaRecorder(stream);
-        await new Promise<void>((resolve, reject) => {
-          recorder.ondataavailable = (ev) => ev.data.size > 0 && chunks.push(ev.data);
-          recorder.onerror = reject;
-          recorder.onstop = () => resolve();
-          recorder.start();
-          setTimeout(() => recorder.state !== 'inactive' && recorder.stop(), 1500);
-        });
-        stream.getTracks().forEach((t) => t.stop());
-        try {
-          const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-          if (AudioCtx && chunks.length > 0) {
-            const ctx = new AudioCtx();
-            const buf = await new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }).arrayBuffer();
-            const decoded = await ctx.decodeAudioData(buf);
-            samples = Array.from(decoded.getChannelData(0));
-            sampleRate = decoded.sampleRate;
-            await ctx.close();
-          }
-        } catch {}
-      }
-      const res = await tauriService.wakeWordEnrollSample(nextIdx, samples, sampleRate);
+      showToast("Listening for 'Joren' (2.5s)...", 'info');
+      const res = await tauriService.wakeWordEnrollSample(nextIdx);
       await refreshWakeEnrollment();
       if (res.enrolled) {
         showToast('Wake word "Joren" enrolled (3/3)', 'success');
@@ -267,16 +241,37 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleClearWake = async () => {
-    await tauriService.wakeWordClearEnrollment();
-    await refreshWakeEnrollment();
-    showToast('Wake word enrollment cleared', 'info');
+    try {
+      await tauriService.wakeWordClearEnrollment();
+      await refreshWakeEnrollment();
+      showToast('Wake word enrollment cleared', 'info');
+    } catch (err: any) {
+      showToast('Failed to clear wake word: ' + (err?.message || err), 'error');
+    }
   };
 
   const handleTestOverlayDraw = async () => {
     try {
       await tauriService.overlayDraw([
-        { kind: 'box', x: 180, y: 140, width: 280, height: 110, label: 'Joren Guide Preview', color: '#6E7BFF', ttlMs: 4000 },
-        { kind: 'arrow', x: 110, y: 90, targetX: 185, targetY: 145, color: '#F5A524', ttlMs: 4000 },
+        {
+          kind: 'box',
+          x: 180,
+          y: 140,
+          w: 280,
+          h: 110,
+          label: 'Joren Guide Preview',
+          color: '#6E7BFF',
+          ttlMs: 4000,
+        },
+        {
+          kind: 'arrow',
+          x1: 110,
+          y1: 90,
+          x2: 185,
+          y2: 145,
+          color: '#F5A524',
+          ttlMs: 4000,
+        },
       ]);
       await refreshOverlayStatus();
       showToast('Test overlay drawn (auto-clears in 4s)', 'success');
@@ -301,11 +296,20 @@ export const SettingsView: React.FC = () => {
   const handleCopyToken = async () => {
     if (!mcpInfo?.bearerToken) return;
     try {
+      if (!navigator.clipboard?.writeText) {
+        showToast('Clipboard API unavailable — copy token manually', 'warning');
+        return;
+      }
       await navigator.clipboard.writeText(mcpInfo.bearerToken);
       setCopiedToken(true);
       setTimeout(() => setCopiedToken(false), 1800);
       showToast('Bearer token copied', 'success');
-    } catch {}
+    } catch (err: any) {
+      showToast(
+        'Could not copy token (clipboard permission denied): ' + (err?.message || err),
+        'warning'
+      );
+    }
   };
 
   const handleAddApp = async () => {
@@ -313,19 +317,31 @@ export const SettingsView: React.FC = () => {
       showToast('Enter both app name and path', 'warning');
       return;
     }
-    await tauriService.addCustomApp(newAppName.trim(), newAppPath.trim(), newAppKeywords.trim());
-    setNewAppName('');
-    setNewAppPath('');
-    setNewAppKeywords('');
-    const apps = await tauriService.getCustomApps();
-    setCustomApps(apps);
-    showToast('App added', 'success');
+    try {
+      await tauriService.addCustomApp(
+        newAppName.trim(),
+        newAppPath.trim(),
+        newAppKeywords.trim()
+      );
+      setNewAppName('');
+      setNewAppPath('');
+      setNewAppKeywords('');
+      const apps = await tauriService.getCustomApps();
+      setCustomApps(apps);
+      showToast('App added', 'success');
+    } catch (err: any) {
+      showToast('Failed to add app: ' + (err?.message || err), 'error');
+    }
   };
 
   const handleDeleteApp = async (id: number) => {
-    await tauriService.deleteCustomApp(id);
-    setCustomApps((prev) => prev.filter((a) => a.id !== id));
-    showToast('App removed', 'info');
+    try {
+      await tauriService.deleteCustomApp(id);
+      setCustomApps((prev) => prev.filter((a) => a.id !== id));
+      showToast('App removed', 'info');
+    } catch (err: any) {
+      showToast('Failed to remove app: ' + (err?.message || err), 'error');
+    }
   };
 
   const tabs: Array<{ id: SettingsTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
@@ -556,9 +572,13 @@ export const SettingsView: React.FC = () => {
                     type="button"
                     onClick={async () => {
                       const next = !wakeEnrollment.enabled;
-                      await tauriService.setWakeWordEnabled(next).catch(() => {});
-                      await refreshWakeEnrollment();
-                      showToast(next ? 'Wake word listening enabled' : 'Wake word paused', 'info');
+                      try {
+                        await tauriService.setWakeWordEnabled(next);
+                        await refreshWakeEnrollment();
+                        showToast(next ? 'Wake word listening enabled' : 'Wake word paused', 'info');
+                      } catch (err: any) {
+                        showToast('Failed to update wake word: ' + (err?.message || err), 'error');
+                      }
                     }}
                     className={`h-8 px-3.5 rounded-full text-[12px] font-medium border transition cursor-pointer ${
                       wakeEnrollment.enabled
@@ -1032,12 +1052,13 @@ export const SettingsView: React.FC = () => {
               <div className="rounded-2xl bg-[#14161B] border border-white/[0.07] p-5 space-y-4">
                 <h2 className="text-[15px] font-semibold">Custom apps</h2>
 
-                <div className="grid sm:grid-cols-4 gap-2">
+                <div className="grid sm:grid-cols-5 gap-2">
                   <input
                     type="text"
                     value={newAppName}
                     onChange={(e) => setNewAppName(e.target.value)}
                     placeholder="Name"
+                    aria-label="App name"
                     className="h-9 px-3 rounded-lg bg-[#1C1F26] border border-white/[0.08] text-[13px] text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#6E7BFF]"
                   />
                   <input
@@ -1045,7 +1066,16 @@ export const SettingsView: React.FC = () => {
                     value={newAppPath}
                     onChange={(e) => setNewAppPath(e.target.value)}
                     placeholder="Executable path"
+                    aria-label="Executable path"
                     className="h-9 px-3 rounded-lg bg-[#1C1F26] border border-white/[0.08] text-[13px] font-mono text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#6E7BFF] sm:col-span-2"
+                  />
+                  <input
+                    type="text"
+                    value={newAppKeywords}
+                    onChange={(e) => setNewAppKeywords(e.target.value)}
+                    placeholder="Keywords (optional)"
+                    aria-label="App keywords"
+                    className="h-9 px-3 rounded-lg bg-[#1C1F26] border border-white/[0.08] text-[13px] text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#6E7BFF]"
                   />
                   <button
                     type="button"
@@ -1064,6 +1094,9 @@ export const SettingsView: React.FC = () => {
                         <div className="min-w-0">
                           <div className="text-[13px] font-medium text-[#F3F4F6] truncate">{app.name}</div>
                           <div className="text-[11px] font-mono text-[#6B7280] truncate">{app.path}</div>
+                          {app.keywords && (
+                            <div className="text-[11px] text-[#9CA3AF] truncate">{app.keywords}</div>
+                          )}
                         </div>
                         <button
                           type="button"

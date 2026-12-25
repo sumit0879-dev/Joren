@@ -88,7 +88,6 @@ export const VoiceStageView: React.FC = () => {
   const [isComposerOpen, setIsComposerOpen] = useState(false);
   const [typedInput, setTypedInput] = useState('');
   const [isEnrolling, setIsEnrolling] = useState(false);
-  const [enrollProgress, setEnrollProgress] = useState(0);
   const transcriptEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -100,6 +99,51 @@ export const VoiceStageView: React.FC = () => {
     : 'gemini';
   const activeMeta = PROVIDER_META[activeProviderId] || PROVIDER_META.gemini;
   const hasActiveKey = Boolean(settings[activeMeta.keyField]?.trim());
+
+  const wakeHandlerStateRef = useRef({
+    active: liveStatus.active,
+    hasActiveKey,
+    activeProviderId,
+    activeShort: activeMeta.short,
+    startLive,
+    sendLiveText,
+    setActiveTab,
+    showToast,
+  });
+  wakeHandlerStateRef.current = {
+    active: liveStatus.active,
+    hasActiveKey,
+    activeProviderId,
+    activeShort: activeMeta.short,
+    startLive,
+    sendLiveText,
+    setActiveTab,
+    showToast,
+  };
+
+  useEffect(() => {
+    const onVoiceWake = (e: Event) => {
+      const custom = e as CustomEvent<tauriService.WakeWordEvent>;
+      const trailing = custom.detail?.trailingCommand?.trim();
+      const s = wakeHandlerStateRef.current;
+
+      if (trailing) {
+        s.sendLiveText(trailing);
+      } else if (!s.active) {
+        if (!s.hasActiveKey) {
+          s.showToast(
+            `Add your ${s.activeShort} API key in Settings to start live voice.`,
+            'warning'
+          );
+          s.setActiveTab('settings');
+        } else {
+          s.startLive(s.activeProviderId);
+        }
+      }
+    };
+    window.addEventListener('joren-voice-wake', onVoiceWake);
+    return () => window.removeEventListener('joren-voice-wake', onVoiceWake);
+  }, []);
 
   const orbStatus: VoiceOrbStatus = (() => {
     if (liveStatus.state === 'error') return 'error';
@@ -143,60 +187,14 @@ export const VoiceStageView: React.FC = () => {
     await sendLiveText(trimmed);
   };
 
-  const captureWakeSample = async (nextIndex: number) => {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      // Fallback sample call when mic API unavailable
-      const st = await tauriService.wakeWordEnrollSample(nextIndex);
-      setEnrollProgress(st.samplesCount);
-      await refreshWakeEnrollment();
-      return st;
-    }
-
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const chunks: Blob[] = [];
-    const recorder = new MediaRecorder(stream);
-
-    await new Promise<void>((resolve, reject) => {
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunks.push(ev.data);
-      };
-      recorder.onerror = (ev) => reject(ev);
-      recorder.onstop = () => resolve();
-      recorder.start();
-      setTimeout(() => {
-        if (recorder.state !== 'inactive') recorder.stop();
-      }, 1500);
-    });
-
-    stream.getTracks().forEach((t) => t.stop());
-
-    let samples: number[] | undefined;
-    let sampleRate: number | undefined;
-    try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      if (AudioCtx && chunks.length > 0) {
-        const ctx = new AudioCtx();
-        const buf = await new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }).arrayBuffer();
-        const decoded = await ctx.decodeAudioData(buf);
-        samples = Array.from(decoded.getChannelData(0));
-        sampleRate = decoded.sampleRate;
-        await ctx.close();
-      }
-    } catch {}
-
-    const status = await tauriService.wakeWordEnrollSample(nextIndex, samples, sampleRate);
-    setEnrollProgress(status.samplesCount);
-    await refreshWakeEnrollment();
-    return status;
-  };
-
   const handleEnrollTap = async () => {
     if (isEnrolling) return;
-    const nextIndex = Math.min(3, (wakeEnrollment.samplesCount || enrollProgress) + 1);
+    const nextIndex = Math.min(3, (wakeEnrollment.samplesCount || 0) + 1);
     setIsEnrolling(true);
     try {
-      showToast(`Recording sample ${nextIndex}/3 — say "Joren"`, 'info');
-      const status = await captureWakeSample(nextIndex);
+      showToast("Listening for 'Joren' (2.5s)...", 'info');
+      const status = await tauriService.wakeWordEnrollSample(nextIndex);
+      await refreshWakeEnrollment();
       if (status.enrolled) {
         showToast('Offline wake word "Joren" is ready', 'success');
       } else {
@@ -215,7 +213,7 @@ export const VoiceStageView: React.FC = () => {
   };
 
   const recentTranscript = liveTranscript.slice(-6);
-  const currentSamples = wakeEnrollment.samplesCount || enrollProgress;
+  const currentSamples = wakeEnrollment.samplesCount || 0;
 
   return (
     <div className="flex-1 flex flex-col bg-[#0D0E11] text-[#F3F4F6] overflow-hidden relative min-h-0">
@@ -333,7 +331,7 @@ export const VoiceStageView: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleOrbClick}
-                  className="h-10 px-5 rounded-full bg-[#6E7BFF] hover:bg-[#7D89FF] text-white text-[13px] font-medium flex items-center gap-2 transition cursor-pointer shadow-cyan-glow-sm"
+                  className="h-10 px-5 rounded-full bg-[#6E7BFF] hover:bg-[#7D89FF] text-white text-[13px] font-medium flex items-center gap-2 transition cursor-pointer shadow-lg shadow-indigo-500/20"
                 >
                   <Radio className="w-4 h-4" />
                   <span>Start Live</span>

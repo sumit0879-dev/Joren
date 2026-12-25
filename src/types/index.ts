@@ -294,14 +294,24 @@ export type ViewTab =
 // --- Obsidian Studio & Skydive Suite Types ---
 export type ControlMode = 'guide' | 'background' | 'execute';
 
+export interface LiveTranscriptEntry {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  text: string;
+  timestamp: string;
+}
+
 export interface LiveSessionStatus {
   active: boolean;
   state: 'idle' | 'connecting' | 'listening' | 'speaking' | 'acting' | 'error';
   provider: string;
   model?: string | null;
+  mode?: string | null;
   screenShare: boolean;
   sessionId?: string | null;
   latencyMs?: number | null;
+  framesSent?: number;
+  framesSkipped?: number;
   lastError?: string | null;
 }
 
@@ -323,6 +333,7 @@ export interface McpServerStatus {
   endpointUrl: string;
   bearerToken?: string | null;
   connectedClients?: number;
+  toolCount?: number;
   error?: string | null;
 }
 
@@ -330,23 +341,49 @@ export interface UiaControlInfo {
   id: string;
   index?: number;
   name: string;
+  role?: string;
   controlType: string;
   automationId?: string;
   enabled: boolean;
+  isPassword?: boolean;
   offscreen?: boolean;
   bounds?: { x: number; y: number; width: number; height: number };
 }
 
 export interface OverlayDrawShape {
-  kind: 'arrow' | 'box' | 'label' | 'badge' | 'highlight';
-  x: number;
-  y: number;
+  kind:
+    | 'box'
+    | 'circle'
+    | 'line'
+    | 'arrow'
+    | 'step'
+    | 'label'
+    | 'number'
+    | 'pointer'
+    | 'erase'
+    | 'clear';
+  id?: string;
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
   width?: number;
   height?: number;
+  cx?: number;
+  cy?: number;
+  r?: number;
+  x1?: number;
+  y1?: number;
+  x2?: number;
+  y2?: number;
   targetX?: number;
   targetY?: number;
+  k?: number;
+  n?: number;
+  text?: string;
   label?: string;
   color?: string;
+  tap?: boolean;
   ttlMs?: number;
 }
 

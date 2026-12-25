@@ -423,10 +423,18 @@ impl RealtimeVoiceEngine {
         self.frames_skipped.store(0, Ordering::Relaxed);
         self.screen_share_enabled
             .store(screen_share, Ordering::Relaxed);
+        crate::voice::wake_word::GLOBAL_WAKE_WORD_SVC.set_paused(true);
 
-        let session_id = self
+        let session_id = match self
             .start_session(conversation_id, prov.clone(), Arc::clone(&adapter))
-            .await?;
+            .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                crate::voice::wake_word::GLOBAL_WAKE_WORD_SVC.set_paused(false);
+                return Err(e);
+            }
+        };
 
         {
             let mut meta = self.live_meta.write().await;
@@ -510,6 +518,7 @@ impl RealtimeVoiceEngine {
                             VoicePayload::TranscriptDelta {
                                 text: text.clone(),
                                 is_final,
+                                role: Some("user".to_string()),
                             },
                         );
                     }
@@ -528,7 +537,11 @@ impl RealtimeVoiceEngine {
                             self.emit_voice_event(
                                 &session,
                                 Some(&active_tid),
-                                VoicePayload::TranscriptDelta { text, is_final },
+                                VoicePayload::TranscriptDelta {
+                                    text,
+                                    is_final,
+                                    role: Some("assistant".to_string()),
+                                },
                             );
                         }
                     }
@@ -701,6 +714,7 @@ impl RealtimeVoiceEngine {
             }
             let _ = self.capture_driver.cancel_capture();
             let _ = self.audio_output.stop();
+            crate::voice::wake_word::GLOBAL_WAKE_WORD_SVC.set_paused(false);
         }
     }
 
@@ -840,6 +854,7 @@ impl RealtimeVoiceEngine {
             lock.take()
         };
         self.screen_share_enabled.store(false, Ordering::Relaxed);
+        crate::voice::wake_word::GLOBAL_WAKE_WORD_SVC.set_paused(false);
         {
             let mut meta = self.live_meta.write().await;
             meta.state = "idle".to_string();
@@ -1080,7 +1095,7 @@ async fn run_live_mic_pump(
         drop(stream);
     });
 
-    while !session.cancellation_token.is_cancelled() {
+    'pump: while !session.cancellation_token.is_cancelled() {
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let pending_err = {
@@ -1124,7 +1139,8 @@ async fn run_live_mic_pump(
                 .await
                 .is_err()
             {
-                return;
+                session.cancellation_token.cancel();
+                break 'pump;
             }
         }
     }

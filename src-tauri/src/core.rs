@@ -1408,7 +1408,12 @@ impl JorenCore {
                     .or_else(|| args.get("max_controls"))
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize);
-                crate::uia_list_controls(hwnd, max_controls)
+                let window_title = args
+                    .get("windowTitle")
+                    .or_else(|| args.get("window_title"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                crate::uia_list_controls(hwnd, max_controls, window_title)
             }
 
             "uia_act_control" => {

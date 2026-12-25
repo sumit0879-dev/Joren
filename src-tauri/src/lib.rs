@@ -80,7 +80,7 @@ pub async fn transcribe_audio(
         return Ok(transcript.text);
     }
 
-    Err("No OpenAI API key configured. Please add an OpenAI API key in Settings -> Models & Providers for speech recognition.".to_string())
+    Err("No OpenAI API key configured. Please add an OpenAI API key in Settings -> Providers & Models.".to_string())
 }
 
 #[tauri::command]
@@ -855,14 +855,34 @@ pub fn overlay_draw(commands: serde_json::Value) -> Result<serde_json::Value, St
 #[tauri::command]
 pub fn overlay_clear() -> Result<serde_json::Value, String> {
     overlay::clear()?;
-    Ok(serde_json::json!({ "ok": true }))
+    let st = overlay::status();
+    Ok(serde_json::json!({
+        "ok": true,
+        "visible": st.visible,
+        "active": st.active,
+        "shape_count": st.shape_count,
+        "active_shapes": st.active_shapes,
+        "numbers_shown": st.numbers_shown,
+        "excluded_from_capture": st.excluded_from_capture
+    }))
 }
 
 #[tauri::command]
 pub fn overlay_show_numbers(max_controls: Option<usize>) -> Result<serde_json::Value, String> {
     let controls = uia::uia_list_controls(None, max_controls.unwrap_or(overlay::MAX_VOICE_PICK_NUMBER as usize))?;
     let count = overlay::show_numbers(&controls)?;
-    Ok(serde_json::json!({ "ok": true, "count": count, "controls": controls }))
+    let st = overlay::status();
+    Ok(serde_json::json!({
+        "ok": true,
+        "count": count,
+        "controls": controls,
+        "visible": st.visible,
+        "active": st.active,
+        "shape_count": st.shape_count,
+        "active_shapes": st.active_shapes,
+        "numbers_shown": st.numbers_shown,
+        "excluded_from_capture": st.excluded_from_capture
+    }))
 }
 
 #[tauri::command]
@@ -874,8 +894,37 @@ pub fn overlay_status() -> Result<serde_json::Value, String> {
 pub fn uia_list_controls(
     hwnd: Option<isize>,
     max_controls: Option<usize>,
+    window_title: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let controls = uia::uia_list_controls(hwnd, max_controls.unwrap_or(uia::DEFAULT_MAX_CONTROLS))?;
+    let mut target_hwnd = hwnd;
+    #[cfg(target_os = "windows")]
+    if target_hwnd.is_none() {
+        if let Some(title) = window_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            use crate::tools::domains::computer_platform::ComputerPlatform;
+            let needle = title.to_ascii_lowercase();
+            let windows =
+                crate::tools::domains::computer_platform::WindowsPlatformAdapter::new()
+                    .list_windows()
+                    .unwrap_or_default();
+            if let Some(matched) = windows
+                .into_iter()
+                .find(|w| w.title.to_ascii_lowercase().contains(&needle))
+            {
+                target_hwnd = Some(matched.handle as isize);
+            } else {
+                return Err(format!("No open window matching title '{}'", title));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = &window_title;
+
+    let controls =
+        uia::uia_list_controls(target_hwnd, max_controls.unwrap_or(uia::DEFAULT_MAX_CONTROLS))?;
     serde_json::to_value(controls).map_err(|e| e.to_string())
 }
 
@@ -886,7 +935,7 @@ pub fn uia_act_control(
     value: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let msg = uia::uia_act_control(&ref_id, &action, value.as_deref())?;
-    Ok(serde_json::json!({ "ok": true, "message": msg }))
+    Ok(serde_json::json!({ "ok": true, "success": true, "message": msg }))
 }
 
 #[tauri::command]

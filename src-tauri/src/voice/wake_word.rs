@@ -107,6 +107,8 @@ impl Default for WakeWordService {
     }
 }
 
+pub static WAKE_PAUSED_BY_VOICE: AtomicBool = AtomicBool::new(false);
+
 lazy_static::lazy_static! {
     pub static ref GLOBAL_WAKE_WORD_SVC: Arc<WakeWordService> = Arc::new(WakeWordService::default());
 }
@@ -582,6 +584,17 @@ impl WakeWordService {
         }
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        WAKE_PAUSED_BY_VOICE.store(paused, Ordering::SeqCst);
+        if paused {
+            self.listening.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        WAKE_PAUSED_BY_VOICE.load(Ordering::SeqCst)
+    }
+
     pub fn set_enabled(&self, enabled: bool) -> WakeWordStatus {
         self.enabled.store(enabled, Ordering::SeqCst);
         if !enabled {
@@ -672,11 +685,16 @@ impl WakeWordService {
                     .lock()
                     .map_err(|_| "Failed to lock SQLite connection".to_string())?;
                 snapshot.save_to_conn(&conn)?;
+                if snapshot.is_enrolled() {
+                    crate::db::save_setting(&conn, "wakeWordEnabled", "true")
+                        .map_err(|e| format!("Failed to persist wakeWordEnabled: {}", e))?;
+                }
             }
         }
 
         if snapshot.is_enrolled() {
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            GLOBAL_WAKE_WORD_SVC.set_enabled(true);
         }
         Ok(self.get_status())
     }
@@ -701,7 +719,9 @@ pub fn start_wake_word_watcher(app: AppHandle, rt_handle: tokio::runtime::Handle
 
     rt_handle.spawn(async move {
         loop {
-            if !GLOBAL_WAKE_WORD_SVC.enabled.load(Ordering::SeqCst) {
+            if !GLOBAL_WAKE_WORD_SVC.enabled.load(Ordering::SeqCst)
+                || WAKE_PAUSED_BY_VOICE.load(Ordering::SeqCst)
+            {
                 GLOBAL_WAKE_WORD_SVC.listening.store(false, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(600)).await;
                 continue;
@@ -911,7 +931,9 @@ fn run_offline_wake_loop(app: &AppHandle) {
     let mut utterance: Vec<f32> = Vec::with_capacity(max_utterance + frame_len);
     let mut last_trigger_at = Instant::now() - Duration::from_secs(10);
 
-    while GLOBAL_WAKE_WORD_SVC.enabled.load(Ordering::SeqCst) {
+    while GLOBAL_WAKE_WORD_SVC.enabled.load(Ordering::SeqCst)
+        && !WAKE_PAUSED_BY_VOICE.load(Ordering::SeqCst)
+    {
         std::thread::sleep(Duration::from_millis(20));
 
         // Drain complete 20ms frames locally

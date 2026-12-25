@@ -333,7 +333,7 @@ async fn run_agent_llm(
     let creds = cred_store
         .get_credential(&provider_id)
         .map_err(|e| crate::ai::errors::sanitize_error_message(&e.to_string()))?;
-    if creds.is_none() && provider_id != "local" {
+    if creds.is_none() {
         return Err(format!(
             "No API key configured for provider '{}'. Configure it in Settings.",
             provider_id

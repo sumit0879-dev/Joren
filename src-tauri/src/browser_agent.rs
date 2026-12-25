@@ -446,10 +446,6 @@ pub async fn run_autonomous_browser_loop(
         crate::db::get_all_settings(&conn).unwrap_or_default()
     };
 
-    let ai_mode = settings
-        .get("aiMode")
-        .cloned()
-        .unwrap_or_else(|| "api".to_string());
     let provider_id = settings
         .get("selectedProvider")
         .cloned()
@@ -468,7 +464,7 @@ pub async fn run_autonomous_browser_loop(
     let cred_store = crate::ai::SettingsCredentialStore::new(settings.clone());
     let creds = cred_store.get_credential(&provider_id).ok().flatten();
 
-    if ai_mode != "local" && creds.is_none() && provider_id != "local" {
+    if creds.is_none() {
         let err_msg = "API Key is missing for selected provider.".to_string();
         current_task.status = BrowserTaskStatus::Failed;
         current_task.last_error = Some(err_msg.clone());
@@ -710,11 +706,7 @@ Output ONLY ONE tool call per turn. Wait for the tool result before taking the n
             .collect();
 
         let gen_req = crate::ai::GenerateRequest {
-            model: if ai_mode == "local" {
-                "local-model".to_string()
-            } else {
-                model.clone()
-            },
+            model: model.clone(),
             messages: ai_messages,
             temperature: 0.2,
             max_tokens: None,

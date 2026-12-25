@@ -64,7 +64,7 @@ impl OpenAIRealtimeAdapter {
         tools: Vec<ToolDefinition>,
     ) -> Result<Self, VoiceError> {
         let model_id = if model.trim().is_empty() {
-            "gpt-4o-realtime-preview".to_string()
+            crate::ai::registry::default_realtime_model("openai").to_string()
         } else {
             model.trim().to_string()
         };
@@ -80,7 +80,7 @@ impl OpenAIRealtimeAdapter {
         tools: Vec<ToolDefinition>,
     ) -> Result<Self, VoiceError> {
         let model_id = if model.trim().is_empty() {
-            "openai/gpt-4o-realtime-preview".to_string()
+            crate::ai::registry::default_realtime_model("openrouter").to_string()
         } else {
             model.trim().to_string()
         };
@@ -481,6 +481,7 @@ pub fn build_session_update_payload(system_prompt: &str, tools: &[ToolDefinition
             "audio": {
                 "input": {
                     "format": { "type": "audio/pcm", "rate": 24000 },
+                    "transcription": { "model": "gpt-4o-mini-transcribe" },
                     "turn_detection": {
                         "type": "server_vad",
                         "silence_duration_ms": 270,
@@ -636,6 +637,10 @@ mod tests {
         assert_eq!(v["session"]["type"], "realtime");
         assert_eq!(v["session"]["output_modalities"][0], "audio");
         assert_eq!(v["session"]["audio"]["input"]["format"]["rate"], 24000);
+        assert_eq!(
+            v["session"]["audio"]["input"]["transcription"]["model"],
+            "gpt-4o-mini-transcribe"
+        );
         assert_eq!(
             v["session"]["audio"]["input"]["turn_detection"]["silence_duration_ms"],
             270

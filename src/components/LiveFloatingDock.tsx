@@ -1,7 +1,8 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Monitor, MonitorOff, Eraser, Square, ArrowUpRight } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import * as tauriService from '../services/tauri';
+import { browserController, type ClippingSource } from '../services/browserController';
 
 export const LiveFloatingDock: React.FC = () => {
   const {
@@ -21,6 +22,38 @@ export const LiveFloatingDock: React.FC = () => {
   const isDesktopActive = computerControl?.control_state === 'AI_CONTROLLED';
   const shouldShow =
     activeTab !== 'voice' && (liveStatus.active || liveStatus.screenShare || isDesktopActive);
+  const dockRef = useRef<HTMLDivElement>(null);
+
+  // Sync airspace clipping cutout when floating over the native Browser CEF HWND
+  useEffect(() => {
+    const clipSource = 'livedock' as ClippingSource;
+    if (!shouldShow || activeTab !== 'browser' || !dockRef.current) {
+      browserController.setClippingRegion([], clipSource);
+      return;
+    }
+
+    const updateClip = () => {
+      if (!dockRef.current) return;
+      const r = dockRef.current.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        browserController.setClippingRegion(
+          [{ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }],
+          clipSource
+        );
+      }
+    };
+
+    updateClip();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateClip) : null;
+    ro?.observe(dockRef.current);
+    window.addEventListener('resize', updateClip);
+
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', updateClip);
+      browserController.setClippingRegion([], clipSource);
+    };
+  }, [shouldShow, activeTab, isDesktopActive, liveStatus.state, liveStatus.screenShare, overlayState.visible, overlayState.numbersShown]);
 
   // Double-Esc global stop shortcut when dock is active
   useEffect(() => {
@@ -87,6 +120,7 @@ export const LiveFloatingDock: React.FC = () => {
 
   return (
     <div
+      ref={dockRef}
       className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-2rem)]"
       role="region"
       aria-label="Active live session controls"

@@ -759,11 +759,21 @@ pub async fn run_vision_task(
             }
         }
 
-        // Enforce Guide Mode strictly: never synthesize clicks/keys/typing
+        // Enforce Guide Mode strictly: never synthesize clicks/keys/typing/cursor movement/scrolling/focus stealing
         if mode == ControlMode::Guide
             && matches!(
                 action_name.as_str(),
-                "click" | "double_click" | "right_click" | "drag" | "type" | "press_key" | "hotkey" | "uia_act"
+                "click"
+                    | "double_click"
+                    | "right_click"
+                    | "drag"
+                    | "move"
+                    | "scroll"
+                    | "focus_window"
+                    | "type"
+                    | "press_key"
+                    | "hotkey"
+                    | "uia_act"
             )
         {
             if let Some(cmds) = plan.overlay_commands.clone() {
@@ -870,20 +880,30 @@ pub async fn run_vision_task(
             }
             "click" => {
                 if mode == ControlMode::Background {
-                    if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
-                        if let Some(ctrl) = uia_controls
-                            .iter()
-                            .find(|c| cx >= c.x && cx <= c.x + c.width && cy >= c.y && cy <= c.y + c.height)
-                        {
-                            let _ = crate::uia::uia_act_control(&ctrl.ref_id, "invoke", None);
-                            ledger.push(format!("#{step} bg-invoke {} ({},{})", ctrl.ref_id, cx, cy));
-                            mutated = true;
-                        } else {
-                            platform
-                                .click("left", mapped_x, mapped_y)
-                                .map_err(ToolExecutionError::DomainError)?;
-                            mutated = true;
+                    let matched_ctrl = if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
+                        uia_controls.iter().find(|c| {
+                            cx >= c.x && cx <= c.x + c.width && cy >= c.y && cy <= c.y + c.height
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(ctrl) = matched_ctrl {
+                        match crate::uia::uia_act_control(&ctrl.ref_id, "invoke", None) {
+                            Ok(msg) => {
+                                ledger.push(format!("#{step} bg-invoke {}: {msg}", ctrl.ref_id));
+                                mutated = true;
+                            }
+                            Err(e) => {
+                                ledger.push(format!(
+                                    "#{step} bg-invoke failed on {}: {e} — use uia_act or ask_user to switch to Execute mode",
+                                    ctrl.ref_id
+                                ));
+                            }
                         }
+                    } else {
+                        ledger.push(format!(
+                            "#{step} refused physical click in Background mode — use uia_act with a valid ref_id or ask_user to switch to Execute mode"
+                        ));
                     }
                 } else {
                     if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
@@ -896,22 +916,34 @@ pub async fn run_vision_task(
                 }
             }
             "double_click" => {
-                if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
-                    let _ = crate::overlay::move_pointer(cx, cy, true);
+                if mode == ControlMode::Background {
+                    ledger.push(format!(
+                        "#{step} refused physical double_click in Background mode — use uia_act or ask_user to switch to Execute mode"
+                    ));
+                } else {
+                    if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
+                        let _ = crate::overlay::move_pointer(cx, cy, true);
+                    }
+                    platform
+                        .double_click(mapped_x, mapped_y)
+                        .map_err(ToolExecutionError::DomainError)?;
+                    mutated = true;
                 }
-                platform
-                    .double_click(mapped_x, mapped_y)
-                    .map_err(ToolExecutionError::DomainError)?;
-                mutated = true;
             }
             "right_click" => {
-                if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
-                    let _ = crate::overlay::move_pointer(cx, cy, true);
+                if mode == ControlMode::Background {
+                    ledger.push(format!(
+                        "#{step} refused physical right_click in Background mode — use uia_act or ask_user to switch to Execute mode"
+                    ));
+                } else {
+                    if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
+                        let _ = crate::overlay::move_pointer(cx, cy, true);
+                    }
+                    platform
+                        .right_click(mapped_x, mapped_y)
+                        .map_err(ToolExecutionError::DomainError)?;
+                    mutated = true;
                 }
-                platform
-                    .right_click(mapped_x, mapped_y)
-                    .map_err(ToolExecutionError::DomainError)?;
-                mutated = true;
             }
             "move" => {
                 if let (Some(cx), Some(cy)) = (mapped_x, mapped_y) {
@@ -922,34 +954,50 @@ pub async fn run_vision_task(
                 }
             }
             "scroll" => {
-                let dir = plan.direction.as_deref().unwrap_or("down");
-                let amt = plan.amount.unwrap_or(3);
-                platform
-                    .scroll(dir, amt, mapped_x, mapped_y)
-                    .map_err(ToolExecutionError::DomainError)?;
-                mutated = true;
-            }
-            "drag" => {
-                let (ex, ey) = match (plan.end_x, plan.end_y) {
-                    (Some(vx), Some(vy)) if norm => {
-                        let (px, py) =
-                            zoom.map_to_screen(vx, vy, metrics.primary_width, metrics.primary_height);
-                        (Some(px), Some(py))
-                    }
-                    (px, py) => (
-                        px.map(|v| scale_coord(v, metrics.primary_width, norm)),
-                        py.map(|v| scale_coord(v, metrics.primary_height, norm)),
-                    ),
-                };
-                if let (Some(sx), Some(sy), Some(ex), Some(ey)) = (mapped_x, mapped_y, ex, ey) {
+                if mode == ControlMode::Background {
+                    ledger.push(format!(
+                        "#{step} refused physical scroll in Background mode — use uia_act or ask_user to switch to Execute mode"
+                    ));
+                } else {
+                    let dir = plan.direction.as_deref().unwrap_or("down");
+                    let amt = plan.amount.unwrap_or(3);
                     platform
-                        .drag(sx, sy, ex, ey)
+                        .scroll(dir, amt, mapped_x, mapped_y)
                         .map_err(ToolExecutionError::DomainError)?;
                     mutated = true;
                 }
             }
+            "drag" => {
+                if mode == ControlMode::Background {
+                    ledger.push(format!(
+                        "#{step} refused physical drag in Background mode — use uia_act or ask_user to switch to Execute mode"
+                    ));
+                } else {
+                    let (ex, ey) = match (plan.end_x, plan.end_y) {
+                        (Some(vx), Some(vy)) if norm => {
+                            let (px, py) =
+                                zoom.map_to_screen(vx, vy, metrics.primary_width, metrics.primary_height);
+                            (Some(px), Some(py))
+                        }
+                        (px, py) => (
+                            px.map(|v| scale_coord(v, metrics.primary_width, norm)),
+                            py.map(|v| scale_coord(v, metrics.primary_height, norm)),
+                        ),
+                    };
+                    if let (Some(sx), Some(sy), Some(ex), Some(ey)) = (mapped_x, mapped_y, ex, ey) {
+                        platform
+                            .drag(sx, sy, ex, ey)
+                            .map_err(ToolExecutionError::DomainError)?;
+                        mutated = true;
+                    }
+                }
+            }
             "type" => {
-                if let Some(ref t) = plan.text {
+                if mode == ControlMode::Background {
+                    ledger.push(format!(
+                        "#{step} refused physical type in Background mode — use uia_act (action=\"set_value\") or ask_user to switch to Execute mode"
+                    ));
+                } else if let Some(ref t) = plan.text {
                     platform
                         .type_text(t)
                         .map_err(ToolExecutionError::DomainError)?;
@@ -957,7 +1005,11 @@ pub async fn run_vision_task(
                 }
             }
             "press_key" => {
-                if let Some(ref k) = plan.key {
+                if mode == ControlMode::Background {
+                    ledger.push(format!(
+                        "#{step} refused physical press_key in Background mode — use uia_act or ask_user to switch to Execute mode"
+                    ));
+                } else if let Some(ref k) = plan.key {
                     platform
                         .press_key(k)
                         .map_err(ToolExecutionError::DomainError)?;
@@ -965,7 +1017,11 @@ pub async fn run_vision_task(
                 }
             }
             "hotkey" => {
-                if let Some(ref keys) = plan.keys {
+                if mode == ControlMode::Background {
+                    ledger.push(format!(
+                        "#{step} refused physical hotkey in Background mode — use uia_act or ask_user to switch to Execute mode"
+                    ));
+                } else if let Some(ref keys) = plan.keys {
                     if let Some(blocked) = is_blocked_vision_hotkey(keys) {
                         return Err(ToolExecutionError::DomainError(format!(
                             "Blocked unsafe hotkey '{}' in autonomous vision loop.",

@@ -504,6 +504,13 @@ async fn run_gemini_io_loop(
                         .await;
                 }
             }
+        } else if go_away_received && handle_opt.is_none() {
+            let _ = inbound_tx
+                .send(Ok(RealtimeProviderEvent::Error {
+                    message: "Gemini Live session ended (goAway without resumption handle)."
+                        .to_string(),
+                }))
+                .await;
         }
 
         closed.store(true, Ordering::SeqCst);
@@ -641,6 +648,9 @@ pub fn sanitize_gemini_schema(value: &Value) -> Value {
                     }
                     "anyOf" | "oneOf" | "allOf" => {
                         if let Value::Array(arr) = v {
+                            let had_null = arr.iter().any(|item| {
+                                item.get("type").and_then(|t| t.as_str()) == Some("null")
+                            });
                             let cleaned: Vec<Value> = arr
                                 .iter()
                                 .filter(|item| {
@@ -649,9 +659,17 @@ pub fn sanitize_gemini_schema(value: &Value) -> Value {
                                 .map(sanitize_gemini_schema)
                                 .collect();
                             if cleaned.len() == 1 {
-                                return cleaned.into_iter().next().unwrap_or(Value::Object(out));
+                                if had_null {
+                                    nullable = true;
+                                }
+                                if let Some(Value::Object(branch_map)) = cleaned.into_iter().next() {
+                                    for (bk, bv) in branch_map {
+                                        out.entry(bk).or_insert(bv);
+                                    }
+                                }
+                            } else {
+                                out.insert(k.clone(), Value::Array(cleaned));
                             }
-                            out.insert(k.clone(), Value::Array(cleaned));
                         }
                     }
                     _ => {
@@ -912,6 +930,20 @@ mod tests {
         assert_eq!(city.get("type").unwrap().as_str(), Some("string"));
         assert_eq!(city.get("nullable").unwrap().as_bool(), Some(true));
         assert!(city.get("default").is_none());
+
+        let any_of_schema = json!({
+            "description": "Optional count",
+            "anyOf": [
+                { "type": "integer", "minimum": 1 },
+                { "type": "null" }
+            ]
+        });
+        let merged = sanitize_gemini_schema(&any_of_schema);
+        assert_eq!(merged.get("description").and_then(|v| v.as_str()), Some("Optional count"));
+        assert_eq!(merged.get("type").and_then(|v| v.as_str()), Some("integer"));
+        assert_eq!(merged.get("minimum").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(merged.get("nullable").and_then(|v| v.as_bool()), Some(true));
+        assert!(merged.get("anyOf").is_none());
     }
 
     #[test]

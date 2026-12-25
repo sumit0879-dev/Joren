@@ -180,7 +180,12 @@ pub enum VoicePayload {
     RealtimeConnected { provider: String, transport: String },
 
     #[serde(rename = "transcript_delta")]
-    TranscriptDelta { text: String, is_final: bool },
+    TranscriptDelta {
+        text: String,
+        is_final: bool,
+        #[serde(default)]
+        role: Option<String>,
+    },
 
     #[serde(rename = "assistant_audio_delta")]
     AssistantAudioDelta { sequence: u64, duration_ms: u64 },

@@ -759,7 +759,7 @@ export async function getMemories(): Promise<MemoryChunk[]> {
     return getStoredJson<MemoryChunk[]>('joren_memory', [
       { id: '1', text: 'Joren is an advanced desktop assistant for high-productivity workflows.', source: 'system_core', score: 0.08 },
       { id: '2', text: 'Project built with Tauri 2, Rust backend and React frontend.', source: 'project_docs', score: 0.15 },
-      { id: '3', text: 'Tactical intelligence with custom AI providers support.', source: 'chat:session_1', score: 0.22 },
+      { id: '3', text: 'Voice-first desktop AI studio with Gemini Live, OpenAI Realtime, and OpenRouter.', source: 'chat:session_1', score: 0.22 },
     ]);
   }
   try {
@@ -2767,10 +2767,13 @@ export async function realtimeVoiceStatus(): Promise<LiveSessionStatus> {
       state: raw?.state || (raw?.is_active ? 'listening' : 'idle'),
       provider: raw?.provider || raw?.realtime_provider || 'gemini',
       model: raw?.model || null,
+      mode: raw?.mode ?? null,
       screenShare: Boolean(raw?.screenShare ?? raw?.screen_share ?? false),
       sessionId: raw?.sessionId ?? raw?.session_id ?? null,
       latencyMs: raw?.latencyMs ?? raw?.latency_ms ?? null,
-      lastError: raw?.lastError ?? raw?.last_error ?? null,
+      framesSent: Number(raw?.framesSent ?? raw?.frames_sent ?? 0),
+      framesSkipped: Number(raw?.framesSkipped ?? raw?.frames_skipped ?? 0),
+      lastError: raw?.lastError ?? raw?.last_error ?? raw?.error ?? null,
     };
   } catch {
     const fallback = await realtimeVoiceGetStatus();
@@ -2818,10 +2821,23 @@ export async function overlayDraw(shapes: OverlayDrawShape[]): Promise<OverlaySt
   }
   const res = await invoke<any>('overlay_draw', { commands: shapes });
   return {
-    visible: Boolean(res?.visible ?? shapes.length > 0),
-    activeShapes: Number(res?.activeShapes ?? res?.active_shapes ?? res?.drawn ?? shapes.length),
+    visible: Boolean(res?.visible ?? res?.active ?? shapes.length > 0),
+    activeShapes: Number(
+      res?.activeShapes ??
+        res?.active_shapes ??
+        res?.shape_count ??
+        res?.applied ??
+        res?.count ??
+        res?.drawn ??
+        shapes.length
+    ),
     numbersShown: Boolean(res?.numbersShown ?? res?.numbers_shown ?? false),
-    excludedFromCapture: Boolean(res?.excludedFromCapture ?? res?.exclude_from_capture ?? res?.excluded_from_capture ?? true),
+    excludedFromCapture: Boolean(
+      res?.excludedFromCapture ??
+        res?.excluded_from_capture ??
+        res?.exclude_from_capture ??
+        true
+    ),
     error: res?.error ?? null,
   };
 }
@@ -2838,10 +2854,22 @@ export async function overlayClear(): Promise<OverlayStatus> {
   try {
     const res = await invoke<any>('overlay_clear');
     return {
-      visible: Boolean(res?.visible ?? false),
-      activeShapes: Number(res?.activeShapes ?? res?.active_shapes ?? 0),
+      visible: Boolean(res?.visible ?? res?.active ?? false),
+      activeShapes: Number(
+        res?.activeShapes ??
+          res?.active_shapes ??
+          res?.shape_count ??
+          res?.applied ??
+          res?.count ??
+          0
+      ),
       numbersShown: Boolean(res?.numbersShown ?? res?.numbers_shown ?? false),
-      excludedFromCapture: Boolean(res?.excludedFromCapture ?? res?.excluded_from_capture ?? true),
+      excludedFromCapture: Boolean(
+        res?.excludedFromCapture ??
+          res?.excluded_from_capture ??
+          res?.exclude_from_capture ??
+          true
+      ),
       error: res?.error ?? null,
     };
   } catch {
@@ -2868,10 +2896,22 @@ export async function overlayShowNumbers(enabled: boolean, maxCount = 48): Promi
   }
   const res = await invoke<any>('overlay_show_numbers', { maxControls: maxCount });
   return {
-    visible: Boolean(res?.visible ?? enabled),
-    activeShapes: Number(res?.activeShapes ?? res?.active_shapes ?? res?.count ?? (enabled ? maxCount : 0)),
+    visible: Boolean(res?.visible ?? res?.active ?? enabled),
+    activeShapes: Number(
+      res?.activeShapes ??
+        res?.active_shapes ??
+        res?.shape_count ??
+        res?.applied ??
+        res?.count ??
+        (enabled ? maxCount : 0)
+    ),
     numbersShown: Boolean(res?.numbersShown ?? res?.numbers_shown ?? enabled),
-    excludedFromCapture: Boolean(res?.excludedFromCapture ?? res?.exclude_from_capture ?? res?.excluded_from_capture ?? true),
+    excludedFromCapture: Boolean(
+      res?.excludedFromCapture ??
+        res?.excluded_from_capture ??
+        res?.exclude_from_capture ??
+        true
+    ),
     error: res?.error ?? null,
   };
 }
@@ -2888,10 +2928,22 @@ export async function overlayStatus(): Promise<OverlayStatus> {
   try {
     const res = await invoke<any>('overlay_status');
     return {
-      visible: Boolean(res?.visible ?? false),
-      activeShapes: Number(res?.activeShapes ?? res?.active_shapes ?? 0),
+      visible: Boolean(res?.visible ?? res?.active ?? false),
+      activeShapes: Number(
+        res?.activeShapes ??
+          res?.active_shapes ??
+          res?.shape_count ??
+          res?.applied ??
+          res?.count ??
+          0
+      ),
       numbersShown: Boolean(res?.numbersShown ?? res?.numbers_shown ?? false),
-      excludedFromCapture: Boolean(res?.excludedFromCapture ?? res?.excluded_from_capture ?? true),
+      excludedFromCapture: Boolean(
+        res?.excludedFromCapture ??
+          res?.excluded_from_capture ??
+          res?.exclude_from_capture ??
+          true
+      ),
       error: res?.error ?? null,
     };
   } catch {
@@ -2908,10 +2960,34 @@ export async function overlayStatus(): Promise<OverlayStatus> {
 export async function uiaListControls(windowTitle?: string): Promise<UiaControlInfo[]> {
   if (!isTauri()) return [];
   try {
-    const res = await invoke<UiaControlInfo[]>('uia_list_controls', {
+    const res = await invoke<any[]>('uia_list_controls', {
       windowTitle: windowTitle || null,
     });
-    return Array.isArray(res) ? res : [];
+    if (!Array.isArray(res)) return [];
+    return res.map((raw) => {
+      const role = raw?.role ?? raw?.controlType ?? raw?.control_type ?? 'control';
+      return {
+        id: String(raw?.id ?? raw?.ref_id ?? ''),
+        index: typeof raw?.index === 'number' ? raw.index : undefined,
+        name: String(raw?.name ?? ''),
+        role,
+        controlType: role,
+        automationId: raw?.automationId ?? raw?.automation_id ?? '',
+        enabled: Boolean(raw?.enabled ?? raw?.is_enabled ?? true),
+        isPassword: Boolean(raw?.isPassword ?? raw?.is_password ?? false),
+        offscreen: typeof raw?.offscreen === 'boolean' ? raw.offscreen : undefined,
+        bounds:
+          raw?.bounds ??
+          (typeof raw?.x === 'number' && typeof raw?.y === 'number'
+            ? {
+                x: Number(raw.x),
+                y: Number(raw.y),
+                width: Number(raw.width ?? 0),
+                height: Number(raw.height ?? 0),
+              }
+            : undefined),
+      };
+    });
   } catch (e) {
     console.warn('uia_list_controls failed:', e);
     return [];
@@ -2926,11 +3002,15 @@ export async function uiaActControl(
   if (!isTauri()) {
     return { success: true, message: `Simulated ${action} on ${controlId}` };
   }
-  return await invoke<{ success: boolean; message?: string }>('uia_act_control', {
+  const res = await invoke<any>('uia_act_control', {
     refId: controlId,
     action,
     value: value ?? null,
   });
+  return {
+    success: Boolean(res?.success ?? res?.ok),
+    message: res?.message,
+  };
 }
 
 // --- Computer Control Mode (Guide / Background / Execute) ---
@@ -3098,6 +3178,7 @@ export async function mcpStart(port = 8766): Promise<McpServerStatus> {
       endpointUrl: `http://127.0.0.1:${port}/mcp`,
       bearerToken: 'jrn_preview_local_token_0000',
       connectedClients: 0,
+      toolCount: 0,
     };
   }
   const res = await invoke<any>('mcp_start', { port });
@@ -3105,9 +3186,11 @@ export async function mcpStart(port = 8766): Promise<McpServerStatus> {
     running: Boolean(res?.running ?? true),
     host: res?.host || '127.0.0.1',
     port: Number(res?.port ?? port),
-    endpointUrl: res?.endpointUrl || res?.endpoint_url || `http://127.0.0.1:${port}/mcp`,
+    endpointUrl:
+      res?.endpointUrl || res?.endpoint_url || res?.endpoint || `http://127.0.0.1:${port}/mcp`,
     bearerToken: res?.bearerToken ?? res?.bearer_token ?? res?.token ?? res?.token_preview ?? null,
     connectedClients: Number(res?.connectedClients ?? res?.connected_clients ?? 0),
+    toolCount: Number(res?.toolCount ?? res?.tool_count ?? 0),
     error: res?.error ?? null,
   };
 }
@@ -3121,6 +3204,7 @@ export async function mcpStop(): Promise<McpServerStatus> {
       endpointUrl: 'http://127.0.0.1:8766/mcp',
       bearerToken: null,
       connectedClients: 0,
+      toolCount: 0,
     };
   }
   const res = await invoke<any>('mcp_stop');
@@ -3128,9 +3212,11 @@ export async function mcpStop(): Promise<McpServerStatus> {
     running: Boolean(res?.running ?? false),
     host: res?.host || '127.0.0.1',
     port: Number(res?.port ?? 8766),
-    endpointUrl: res?.endpointUrl || res?.endpoint_url || 'http://127.0.0.1:8766/mcp',
+    endpointUrl:
+      res?.endpointUrl || res?.endpoint_url || res?.endpoint || 'http://127.0.0.1:8766/mcp',
     bearerToken: res?.bearerToken ?? res?.bearer_token ?? null,
     connectedClients: 0,
+    toolCount: Number(res?.toolCount ?? res?.tool_count ?? 0),
     error: res?.error ?? null,
   };
 }
@@ -3144,6 +3230,7 @@ export async function mcpStatus(): Promise<McpServerStatus> {
       endpointUrl: 'http://127.0.0.1:8766/mcp',
       bearerToken: null,
       connectedClients: 0,
+      toolCount: 0,
     };
   }
   try {
@@ -3152,9 +3239,11 @@ export async function mcpStatus(): Promise<McpServerStatus> {
       running: Boolean(res?.running ?? false),
       host: res?.host || '127.0.0.1',
       port: Number(res?.port ?? 8766),
-      endpointUrl: res?.endpointUrl || res?.endpoint_url || 'http://127.0.0.1:8766/mcp',
+      endpointUrl:
+        res?.endpointUrl || res?.endpoint_url || res?.endpoint || 'http://127.0.0.1:8766/mcp',
       bearerToken: res?.bearerToken ?? res?.bearer_token ?? res?.token ?? res?.token_preview ?? null,
       connectedClients: Number(res?.connectedClients ?? res?.connected_clients ?? 0),
+      toolCount: Number(res?.toolCount ?? res?.tool_count ?? 0),
       error: res?.error ?? null,
     };
   } catch {
@@ -3165,6 +3254,7 @@ export async function mcpStatus(): Promise<McpServerStatus> {
       endpointUrl: 'http://127.0.0.1:8766/mcp',
       bearerToken: null,
       connectedClients: 0,
+      toolCount: 0,
     };
   }
 }

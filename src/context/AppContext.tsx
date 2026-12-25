@@ -9,18 +9,14 @@ import type {
   AppSettings,
   ControlMode,
   LiveSessionStatus,
+  LiveTranscriptEntry,
   WakeEnrollmentStatus,
   OverlayStatus,
 } from '../types';
 import * as tauriService from '../services/tauri';
 import { eventRouter } from '../events';
 
-export interface LiveTranscriptEntry {
-  id: string;
-  role: 'user' | 'assistant' | 'system';
-  text: string;
-  timestamp: string;
-}
+export type { LiveTranscriptEntry };
 
 interface Toast {
   id: string;
@@ -371,16 +367,91 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const unsubVoice = eventRouter.onCategory('voice', (envelope) => {
       const data = envelope.payload?.data;
       if (!data) return;
+
       if (data.voice_event === 'duplex_state_changed') {
-        const duplex = data.data;
+        const duplex = (data.data as any)?.state ?? data.data;
         setLiveStatus((prev) => {
           if (!prev.active) return prev;
-          if (duplex.output === 'assistant_speaking') return { ...prev, state: 'speaking' };
-          if (duplex.input === 'user_speaking') return { ...prev, state: 'listening' };
-          if (duplex.processing === 'tool_executing') return { ...prev, state: 'acting' };
-          if (duplex.session === 'error') return { ...prev, state: 'error' };
+          if (duplex?.output === 'assistant_speaking') return { ...prev, state: 'speaking' };
+          if (duplex?.input === 'user_speaking') return { ...prev, state: 'listening' };
+          if (duplex?.processing === 'tool_executing') return { ...prev, state: 'acting' };
+          if (duplex?.session === 'error') return { ...prev, state: 'error' };
           return prev;
         });
+      } else if (data.voice_event === 'transcript_delta') {
+        const text = data.data?.text?.trim();
+        if (!text) return;
+        const role: LiveTranscriptEntry['role'] =
+          data.data?.role === 'user' ? 'user' : 'assistant';
+        const isFinal = Boolean(data.data?.is_final);
+        setLiveTranscript((prev) => {
+          const last = prev[prev.length - 1];
+          // Merge incremental deltas for the same active speaker turn
+          if (last && last.role === role && !last.id.endsWith('_final')) {
+            const updatedText = isFinal && text.length >= last.text.length
+              ? text
+              : text.startsWith(last.text)
+              ? text
+              : `${last.text}${last.text.endsWith(' ') || text.startsWith(' ') ? '' : ' '}${text}`;
+            const updated: LiveTranscriptEntry = {
+              ...last,
+              id: isFinal ? `${last.id}_final` : last.id,
+              text: updatedText.trim(),
+              timestamp: formatNow(),
+            };
+            return [...prev.slice(0, -1), updated];
+          }
+          const next: LiveTranscriptEntry[] = [
+            ...prev,
+            {
+              id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}${isFinal ? '_final' : ''}`,
+              role,
+              text,
+              timestamp: formatNow(),
+            },
+          ];
+          return next.slice(-60);
+        });
+      } else if (data.voice_event === 'realtime_error') {
+        const errMsg = data.data?.error || 'Realtime voice error';
+        setLiveStatus((prev) => ({
+          ...prev,
+          state: 'error',
+          lastError: errMsg,
+        }));
+        showToast(errMsg, 'error');
+      } else if (data.voice_event === 'realtime_interrupted') {
+        setLiveStatus((prev) =>
+          prev.active ? { ...prev, state: 'listening' } : prev
+        );
+      } else if (
+        data.voice_event === 'realtime_fallback_triggered' ||
+        data.voice_event === 'session_ended'
+      ) {
+        setLiveStatus((prev) => ({
+          ...prev,
+          active: false,
+          state: 'idle',
+          screenShare: false,
+          sessionId: null,
+        }));
+        setLastLiveAction(null);
+      } else if (data.voice_event === 'session_started') {
+        setLiveStatus((prev) => ({
+          ...prev,
+          active: true,
+          state: prev.state === 'idle' || prev.state === 'connecting' ? 'listening' : prev.state,
+          sessionId: data.data?.session_id ?? prev.sessionId,
+          lastError: null,
+        }));
+      } else if (data.voice_event === 'realtime_connected') {
+        setLiveStatus((prev) => ({
+          ...prev,
+          active: true,
+          state: prev.state === 'idle' || prev.state === 'connecting' ? 'listening' : prev.state,
+          provider: data.data?.provider || prev.provider,
+          lastError: null,
+        }));
       }
     });
     unsubs.push(unsubVoice);
@@ -389,7 +460,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       cancelled = true;
       unsubs.forEach((fn) => fn());
     };
-  }, []);
+  }, [showToast]);
 
   const updateSetting = useCallback(
     async (key: string, value: string) => {

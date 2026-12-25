@@ -803,7 +803,7 @@ export const BrowserView: React.FC = () => {
     setIsDownloadsDrawerOpen(false);
   }, []);
 
-  // --- Keyboard Shortcuts Matrix Dispatcher ---
+  // --- Keyboard Shortcuts Dispatcher ---
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Check if user is typing inside an editable field outside omnibox
@@ -2383,7 +2383,7 @@ export const BrowserView: React.FC = () => {
                 onClick={() => handleToggleReaderMode(activeTab?.id)}
                 className={`px-3 py-1 rounded-lg text-xs font-medium transition ${
                   readerTheme === 'light' || readerTheme === 'sepia'
-                    ? 'bg-black/10 hover:bg-black/20 text-slate-900'
+                    ? 'bg-slate-900/10 hover:bg-slate-900/20 text-slate-900'
                     : 'bg-[#1C1F26] hover:bg-white/[0.1] text-[#F3F4F6] border border-white/[0.07]'
                 }`}
               >

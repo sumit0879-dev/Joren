@@ -408,7 +408,7 @@ impl DomainExecutor for JorenDomainExecutor {
                             "capability_tiers".to_string(),
                             json!({
                                 "supported": "All registered tool domains (browser, computer, edith, joren)",
-                                "configured": "Providers with active API keys and local GGUF",
+                                "configured": "Providers with active API keys (Gemini, OpenAI, OpenRouter)",
                                 "currently_available": "CEF browser host active, local SQLite connected, LanceDB ready",
                                 "authorized": "Read-only actions pre-authorized in Standard security mode; mutating actions prompt approval"
                             }),

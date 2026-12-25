@@ -193,19 +193,6 @@ export const ChatView: React.FC = () => {
   const sendMessageRef = useRef<((text: string) => void) | null>(null);
 
   useEffect(() => {
-    const onWakeActivated = (e: Event) => {
-      const detail = (e as CustomEvent).detail || {};
-      const cmd = typeof detail.trailingCommand === 'string' ? detail.trailingCommand.trim() : '';
-      if (cmd) {
-        sendMessageRef.current?.(cmd);
-      } else if (!isRecording) {
-        toggleRecording((transcript) => {
-          if (transcript.trim()) {
-            sendMessageRef.current?.(transcript);
-          }
-        });
-      }
-    };
     const onPrefillChat = (e: Event) => {
       const detail = (e as CustomEvent).detail || {};
       const prompt = typeof detail.prompt === 'string' ? detail.prompt.trim() : '';
@@ -216,13 +203,11 @@ export const ChatView: React.FC = () => {
         setPrefillDraft(prompt);
       }
     };
-    window.addEventListener('joren-wake-word-activated', onWakeActivated);
     window.addEventListener('joren-prefill-chat', onPrefillChat);
     return () => {
-      window.removeEventListener('joren-wake-word-activated', onWakeActivated);
       window.removeEventListener('joren-prefill-chat', onPrefillChat);
     };
-  }, [isRecording, toggleRecording]);
+  }, []);
 
   const handleSendMessage = async (text: string) => {
     if (!text.trim() || isLoading || isSubmittingRef.current) return;

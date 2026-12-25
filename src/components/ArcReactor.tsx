@@ -112,11 +112,11 @@ export const ArcReactor: React.FC<ArcReactorProps> = ({
           );
         }
       } else if (data.voice_event === 'duplex_state_changed') {
-        const duplex = data.data;
-        if (duplex.output === 'assistant_speaking') {
+        const duplex = (data.data as any)?.state ?? data.data;
+        if (duplex?.output === 'assistant_speaking') {
           setVoiceDirection('output');
           setIsSpeechActive(true);
-        } else if (duplex.input === 'user_speaking') {
+        } else if (duplex?.input === 'user_speaking') {
           setVoiceDirection('input');
           setIsSpeechActive(true);
         } else {

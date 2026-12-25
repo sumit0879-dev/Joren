@@ -46,7 +46,7 @@ export const ProactiveHintBanner: React.FC = () => {
     onWakeWord((evt) => {
       if (cancelled) return;
       setWakeBanner(evt);
-      setActiveTabRef.current('chat');
+      setActiveTabRef.current('voice');
       if (activeTabRef.current === 'browser') {
         browserController.hide();
       }
@@ -57,7 +57,7 @@ export const ProactiveHintBanner: React.FC = () => {
         'info'
       );
       window.dispatchEvent(
-        new CustomEvent('joren-wake-word-activated', { detail: evt })
+        new CustomEvent('joren-voice-wake', { detail: evt })
       );
       if (wakeTimer) clearTimeout(wakeTimer);
       wakeTimer = setTimeout(() => {

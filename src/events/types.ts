@@ -124,7 +124,23 @@ export type VoiceEventData =
   | { voice_event: 'state_changed'; data: { state: string; decibel?: number } }
   | { voice_event: 'barge_in'; data: { interrupted_source: string } }
   | { voice_event: 'session_ended'; data: { session_id: string; reason?: string } }
-  | { voice_event: 'duplex_state_changed'; data: DuplexVoiceState }
+  | { voice_event: 'realtime_connected'; data: { provider: string; transport: string } }
+  | {
+      voice_event: 'transcript_delta';
+      data: { text: string; is_final: boolean; role?: string };
+    }
+  | {
+      voice_event: 'assistant_audio_delta';
+      data: { sequence: number; duration_ms: number };
+    }
+  | { voice_event: 'realtime_interrupted'; data: { reason: string } }
+  | {
+      voice_event: 'realtime_reconnecting';
+      data: { attempt: number; max_attempts: number };
+    }
+  | { voice_event: 'realtime_fallback_triggered'; data: { reason: string } }
+  | { voice_event: 'realtime_error'; data: { error: string } }
+  | { voice_event: 'duplex_state_changed'; data: { state: DuplexVoiceState } }
   | { voice_event: 'visualizer_energy'; data: VisualizerEnergyData }
   | { voice_event: 'device_changed'; data: DeviceChangedData };
 

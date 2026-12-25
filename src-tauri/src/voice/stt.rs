@@ -171,7 +171,7 @@ impl STTAdapter for MockSTTAdapter {
     }
 }
 
-/// Cloud STT adapter for Whisper-compatible endpoints (OpenAI default, Groq compatible).
+/// Cloud STT adapter for OpenAI Whisper-compatible endpoints.
 pub struct CloudSTTAdapter {
     provider_id: String,
     #[allow(dead_code)]
@@ -270,19 +270,14 @@ impl STTAdapter for CloudSTTAdapter {
 
             let endpoint = if !self.endpoint_url.trim().is_empty() {
                 self.endpoint_url.trim().to_string()
-            } else if self.provider_id == "groq" {
-                "https://api.groq.com/openai/v1/audio/transcriptions".to_string()
             } else {
                 "https://api.openai.com/v1/audio/transcriptions".to_string()
             };
 
-            let raw_model_name = options.model.clone().unwrap_or_else(|| {
-                if self.provider_id == "groq" {
-                    "whisper-large-v3".to_string()
-                } else {
-                    "whisper-1".to_string()
-                }
-            });
+            let raw_model_name = options
+                .model
+                .clone()
+                .unwrap_or_else(|| "whisper-1".to_string());
             let model_name = strip_crlf(&raw_model_name);
 
             // Construct multipart/form-data payload with boundary
